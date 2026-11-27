@@ -2,6 +2,7 @@
 name = "duplicate_detector"
 version = "0.1.0"
 edition = "2024"
+rust-version.workspace = true
 
 [dependencies]
 image = { version = "0.25.9", features = ["webp", "png", "jpeg", "rayon"], default-features = false }

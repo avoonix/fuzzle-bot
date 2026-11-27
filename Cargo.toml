@@ -4,7 +4,10 @@ members = [
     "duplicate_detector",
     "tag_search_engine",
 ]
-resolver = "2"
+resolver = "3"
+
+[workspace.package]
+rust-version = "1.100"
 
 [profile.release]
 opt-level = 2

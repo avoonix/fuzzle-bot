@@ -1,4 +1,4 @@
-FROM rust:slim-trixie as builder
+FROM rust:1.100.0-slim-trixie as builder
 ARG RUST_TARGET
 WORKDIR /wd
 

@@ -6,6 +6,7 @@ pkg
 *.sqb*
 config.json
 config.toml
+!/.cargo/config.toml
 container-data
 /tags
 /*.sql
