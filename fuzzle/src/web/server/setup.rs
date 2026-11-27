@@ -46,7 +46,6 @@ pub fn setup_public_server(
                 .service(service::favicon)
                 .service(service::asset_folder)
                 .service(service::sticker_files)
-                // .service(service::merge_files)
                 .service(service::sticker_set_thumbnail)
                 .service(service::sticker_comparison_thumbnail)
                 .service(page::index)

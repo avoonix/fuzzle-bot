@@ -37,33 +37,6 @@ pub struct StickerMergeInfo {
 
 use super::download::fetch_sticker_file;
 
-#[tracing::instrument(skip(database, bot))]
-pub async fn generate_merge_image(
-    sticker_id_a: &StickerId,
-    sticker_id_b: &StickerId,
-    database: Database,
-    bot: Bot,
-) -> Result<Vec<u8>, InternalError> {
-    let buf_a = get_sticker_file(database.clone(), bot.clone(), sticker_id_a).await?;
-    let buf_b = get_sticker_file(database.clone(), bot.clone(), sticker_id_b).await?; // TODO: can do in parallel
-
-    let image_a = image::load_from_memory(&buf_a)?;
-    let image_b = image::load_from_memory(&buf_b)?;
-
-    let thread_span =
-        tracing::info_span!("spawn_blocking_generate_merge_image").or_current();
-    let img = tokio::task::spawn_blocking(move || {
-        thread_span.in_scope(|| {
-            duplicate_detector::generate_merge_image(image_a, image_b, &Default::default())
-        })
-    })
-    .await?;
-
-    let mut bytes: Vec<u8> = Vec::new();
-    img.write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png)?;
-    Ok(bytes)
-}
-
 #[tracing::instrument(skip(database, bot), err(Debug))]
 async fn get_sticker_file(
     database: Database,

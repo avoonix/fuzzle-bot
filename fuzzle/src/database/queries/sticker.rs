@@ -596,24 +596,6 @@ impl Database {
             .await
     }
 
-    /// returns 2 file ids
-    #[tracing::instrument(skip(self), err(Debug))]
-    pub async fn get_random_potential_merge_file_ids(
-        &self,
-    ) -> Result<Option<(StickerFileId, StickerFileId)>, DatabaseError> {
-        self
-            .exec(move |conn| {
-        Ok(potentially_similar_file::table
-            .select((potentially_similar_file::file_id_a, potentially_similar_file::file_id_b))
-            .filter(potentially_similar_file::status.eq(MergeStatus::Queued))
-            .order_by(random())
-            .limit(1)
-            .first(conn)
-            .optional()?)
-            })
-            .await
-    }
-
     #[tracing::instrument(skip(self), err(Debug))]
     pub async fn add_or_modify_potential_merge(
         &self,

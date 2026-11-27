@@ -1,104 +1,82 @@
 use anyhow::Result;
 use flate2::read::GzDecoder;
-use std::path::PathBuf;
-use std::{fs, io};
-use tokio::fs::{create_dir_all, File};
-use tokio::io::AsyncWriteExt;
+use serde::de::DeserializeOwned;
+use std::path::{Path, PathBuf};
 
-use super::csv::{TagAliasCsv, TagCsv, TagImplicationCsv};
-
-pub async fn get_tag_implications(
-    dir: PathBuf,
-    base_url: impl Into<String> + Send,
-) -> Result<Vec<TagImplicationCsv>> {
-    let base_url: String = base_url.into();
-    let today = chrono::Local::now();
-    let yesterday = (today - chrono::Duration::days(1)).format("%Y-%m-%d");
-    get_parsed_csv(dir, base_url, yesterday.to_string(), "tag_implications").await
+#[derive(serde::Deserialize)]
+struct DbExport {
+    name: String,
+    checksum: String,
+    url: String,
 }
 
-pub async fn get_tag_aliases(
-    dir: PathBuf,
-    base_url: impl Into<String> + Send,
-) -> Result<Vec<TagAliasCsv>> {
-    let base_url: String = base_url.into();
-    let today = chrono::Local::now();
-    let yesterday = (today - chrono::Duration::days(1)).format("%Y-%m-%d");
-    get_parsed_csv(dir, base_url, yesterday.to_string(), "tag_aliases").await
-}
-
-pub async fn get_tags(dir: PathBuf, base_url: impl Into<String> + Send) -> Result<Vec<TagCsv>> {
-    let base_url: String = base_url.into();
-    let today = chrono::Local::now();
-    let yesterday = (today - chrono::Duration::days(1)).format("%Y-%m-%d");
-    get_parsed_csv(dir, base_url, yesterday.to_string(), "tags").await
-}
-
-pub async fn clean_dir(dir: PathBuf) -> Result<()> {
-    let today = chrono::Local::now();
-    let yesterday = (today - chrono::Duration::days(1)).format("%Y-%m-%d");
-    let yesterday = yesterday.to_string();
-    let paths = fs::read_dir(dir)?;
-    for res in paths {
-        let path = res?.path();
-        let filename = path
-            .file_name()
-            .ok_or(anyhow::anyhow!("file name missing"))?
-            .to_str()
-            .ok_or(anyhow::anyhow!("could not convert filename to string"))?;
-        let is_correct_file_type = filename.ends_with(".csv.gz");
-        let is_old = !filename.contains(yesterday.as_str());
-        if is_correct_file_type && is_old {
-            fs::remove_file(path)?;
+pub async fn sync_e621_exports(dir: &Path, kinds: &[&str]) -> Result<()> {
+    let client = reqwest::Client::builder()
+        .user_agent(concat!("fuzzle-bot/", env!("CARGO_PKG_VERSION")))
+        .build()?;
+    let exports: Vec<DbExport> = client
+        .get("https://e621.net/db_exports.json")
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    tokio::fs::create_dir_all(dir).await?;
+    for kind in kinds {
+        let export = exports
+            .iter()
+            .find(|e| e.name == *kind)
+            .ok_or_else(|| anyhow::anyhow!("{kind} missing in db_exports.json"))?;
+        if !export.checksum.chars().all(|c| c.is_ascii_alphanumeric()) {
+            anyhow::bail!("unexpected checksum for {kind}: {}", export.checksum);
+        }
+        let path = dir.join(format!("{kind}-{}.csv.gz", export.checksum));
+        if path.exists() {
+            continue;
+        }
+        let bytes = client
+            .get(&export.url)
+            .send()
+            .await?
+            .error_for_status()?
+            .bytes()
+            .await?;
+        let partial = path.with_extension("part");
+        tokio::fs::write(&partial, &bytes).await?;
+        tokio::fs::rename(&partial, &path).await?;
+        for old in cached_exports(dir, kind)? {
+            if old != path {
+                tokio::fs::remove_file(old).await?;
+            }
         }
     }
     Ok(())
 }
 
-async fn get_parsed_csv<T>(
-    dir: PathBuf,
-    base_url: impl Into<String> + Send,
-    current_date: impl Into<String> + Send,
-    kind: impl Into<String> + Send,
-) -> Result<Vec<T>>
-where
-    T: serde::de::DeserializeOwned,
-{
-    let current_date: String = current_date.into();
-    let kind: String = kind.into();
-    let path: PathBuf = dir.join(format!(
-        "{}-{}.csv.gz",
-        kind.as_str(),
-        current_date.as_str()
-    ));
-    let url = format!(
-        "{}/db_export/{}-{}.csv.gz",
-        base_url.into(),
-        kind.as_str(),
-        current_date.as_str()
-    );
-    let mut rdr = get_csv_reader(path, url).await?;
-    let mut tags = Vec::new();
-    for result in rdr.deserialize() {
-        let record: T = result?;
-        tags.push(record);
-    }
-    Ok(tags)
+pub fn read_cached_e621_export<T: DeserializeOwned>(dir: &Path, kind: &str) -> Result<Vec<T>> {
+    let newest = cached_exports(dir, kind)?
+        .into_iter()
+        .max_by_key(|path| path.metadata().and_then(|m| m.modified()).ok());
+    let Some(path) = newest else {
+        tracing::warn!("no cached e621 {kind} export");
+        return Ok(vec![]);
+    };
+    let reader = csv::Reader::from_reader(GzDecoder::new(std::fs::File::open(path)?));
+    Ok(reader.into_deserialize().collect::<Result<Vec<T>, csv::Error>>()?)
 }
 
-async fn get_csv_reader(path: PathBuf, url: String) -> Result<csv::Reader<impl io::Read>> {
-    if !path.exists() {
-        let resp = reqwest::get(&url).await?;
-        let bytes = resp.bytes().await?;
-        if let Some(parent) = path.parent() {
-            create_dir_all(parent).await?;
+fn cached_exports(dir: &Path, kind: &str) -> Result<Vec<PathBuf>> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Ok(vec![]);
+    };
+    let prefix = format!("{kind}-");
+    let mut paths = vec![];
+    for entry in entries {
+        let path = entry?.path();
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        if name.starts_with(&prefix) && name.ends_with(".csv.gz") {
+            paths.push(path);
         }
-        let mut file = File::create(path.clone()).await?;
-        file.write_all(&bytes).await?;
-        file.sync_all().await?;
     }
-    let file = std::fs::File::open(path)?;
-    let gz = GzDecoder::new(file);
-    let reader = csv::Reader::from_reader(gz);
-    Ok(reader)
+    Ok(paths)
 }

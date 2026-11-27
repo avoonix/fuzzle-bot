@@ -15,7 +15,7 @@ use itertools::Itertools;
 
 use crate::{
     sticker::{
-        create_historgram_image, create_sticker_thumbnail, fetch_sticker_file, generate_merge_image,
+        create_historgram_image, create_sticker_thumbnail, fetch_sticker_file,
     },
     util::{Required, StickerId, StickerSetId}, web::{server::WebAppInitData, shared::{AppState, HOUR, thumbnail_cache_control_header}},
 };
@@ -47,23 +47,6 @@ async fn sticker_files(
         .insert_header(header::ContentType::png())
         .body(buf))
 }
-
-// #[actix_web::get("/files/merge/{sticker_id_a}/{sticker_id_b}")]
-// #[tracing::instrument(skip(data, user))]
-// async fn merge_files(
-//     Path((sticker_id_a, sticker_id_b)): Path<(String, String)>,
-//     data: Data<AppState>,
-//     user: AuthenticatedUser,
-// ) -> actix_web::Result<impl Responder> {
-//     let buf = generate_merge_image(
-//         &sticker_id_a,
-//         &sticker_id_b,
-//         data.database.clone(),
-//         data.bot.clone(),
-//     )
-//     .await?;
-//     Ok(HttpResponse::Ok().body(buf))
-// }
 
 #[actix_web::get("/thumbnails/sticker-set/{setId}/image.png")]
 #[tracing::instrument(skip(data))]

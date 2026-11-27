@@ -10,7 +10,7 @@ use crate::{
     Config,
     bot::{Bot, BotError, InternalError, UserError, report_periodic_task_error},
     database::{BanReason, Database, DatabaseError, StickerType},
-    fmetrics::TracedMessage,
+    fmetrics::{TracedMessage, sample},
     inference::image_to_clip_embedding,
     qdrant::VectorDatabase,
     services::ExternalTelegramService,
@@ -73,7 +73,7 @@ impl ImportService {
                     //     parent: &received.span,
                     //     "import_sticker_queue_iteration"
                     // ); // TODO: reduce the number of operations and use the parent approach
-                    let span = tracing::info_span!("import_sticker_queue_iteration");
+                    let span = tracing::info_span!("import_sticker_queue_iteration", custom.keep_trace = sample(0.01));
                     span.follows_from(received.span);
                     let service = service.clone();
                     async move {

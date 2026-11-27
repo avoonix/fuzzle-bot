@@ -15,6 +15,7 @@ use opentelemetry_sdk::{
 use pyroscope::pyroscope::PyroscopeAgentRunning;
 use pyroscope::PyroscopeAgent;
 use pyroscope_pprofrs::{pprof_backend, PprofConfig};
+use rand::Rng;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use tower_http::trace::TraceLayer;
@@ -242,4 +243,8 @@ pub async fn setup_observability(
         trace: trace_provider,
         profile: profile_agent,
     })
+}
+
+pub fn sample(rate: f64) -> &'static str {
+    if rand::rng().random_bool(rate) { "true" } else { "false" }
 }

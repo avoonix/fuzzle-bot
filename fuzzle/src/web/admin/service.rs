@@ -18,7 +18,7 @@ use tracing::Instrument;
 
 use crate::{
     bot::{BotError, InternalError}, database::{BanReason, BannedSticker, Sticker, StickerSet}, services::Services, sticker::{
-        create_historgram_image, create_sticker_thumbnail, fetch_sticker_file, generate_merge_image, resolve_file_hashes_to_sticker_ids_and_clean_up_unreferenced_files,
+        create_historgram_image, create_sticker_thumbnail, fetch_sticker_file, resolve_file_hashes_to_sticker_ids_and_clean_up_unreferenced_files,
     }, tags::Category, util::{Required, StickerId, StickerSetId}, web::shared::{AppState, thumbnail_cache_control_header}
 };
 use web::Data;

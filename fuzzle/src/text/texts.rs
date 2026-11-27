@@ -286,7 +286,6 @@ DB: {}
 - {} sets fetched within 24 hours
 - least recently fetched set age: {}
 - {} pending sets
-- merge queue: /mergequeue
 
 user taggings (24 hours):",
             counts.stickers,

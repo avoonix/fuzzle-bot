@@ -7,14 +7,15 @@ use std::sync::Arc;
 use error::SensibleQdrantErrorExt;
 pub use error::VectorDatabaseError;
 use itertools::Itertools;
-use qdrant_client::prelude::*;
+use qdrant_client::{Payload, Qdrant};
 use qdrant_client::qdrant::vector_output::Vector;
 use qdrant_client::qdrant::vectors_config::Config;
 use qdrant_client::qdrant::vectors_output::VectorsOptions;
 use qdrant_client::qdrant::{
-    Condition, CreateCollection, Datatype, Filter, LookupLocation, PayloadIncludeSelector, PointId,
-    PointsIdsList, RecommendPoints, RecommendResponse, RecommendStrategy, ScoredPoint,
-    ScrollPoints, SearchPoints, VectorParams, VectorParamsMap, VectorsConfig, WithPayloadSelector,
+    Condition, CreateCollection, Datatype, DeletePoints, Distance, Filter, GetPoints, LookupLocation,
+    PayloadIncludeSelector, PointId, PointStruct, PointsIdsList, RecommendPoints, RecommendResponse,
+    RecommendStrategy, ScoredPoint, ScrollPoints, SearchPoints, UpsertPoints, VectorParams,
+    VectorParamsMap, VectorsConfig, WithPayloadSelector,
 };
 use serde_json::json;
 use uuid::Uuid;
@@ -47,7 +48,7 @@ const STICKER_COLLECTION_DISTANCE: Distance = Distance::Cosine;
 
 #[derive(Clone)]
 pub struct VectorDatabase {
-    client: Arc<QdrantClient>,
+    client: Arc<Qdrant>,
 }
 
 impl Debug for VectorDatabase {
@@ -59,7 +60,7 @@ impl Debug for VectorDatabase {
 impl VectorDatabase {
     #[tracing::instrument(name = "VectorDatabase::new", err(Debug))]
     pub async fn new(url: &str) -> Result<Self, VectorDatabaseError> {
-        let client = QdrantClient::from_url(url).build()?;
+        let client = Qdrant::from_url(url).build()?;
         let client = Self {
             client: Arc::new(client),
         };
@@ -74,7 +75,7 @@ impl VectorDatabase {
         let exists = self.client.collection_exists(TAG_COLLECTION_NAME).await?;
         if !exists {
             self.client
-                .create_collection(&CreateCollection {
+                .create_collection(CreateCollection {
                     collection_name: TAG_COLLECTION_NAME.to_string(),
                     vectors_config: Some(VectorsConfig {
                         config: Some(Config::ParamsMap(VectorParamsMap {
@@ -104,7 +105,7 @@ impl VectorDatabase {
             .await?;
         if !exists {
             self.client
-                .create_collection(&CreateCollection {
+                .create_collection(CreateCollection {
                     collection_name: STICKER_COLLECTION_NAME.to_string(),
                     vectors_config: Some(VectorsConfig {
                         // config: Some(Config::Params(VectorParams {
@@ -150,7 +151,7 @@ impl VectorDatabase {
             .await?;
         if !exists {
             self.client
-                .create_collection(&CreateCollection {
+                .create_collection(CreateCollection {
                     collection_name: BANNED_STICKER_COLLECTION_NAME.to_string(),
                     vectors_config: Some(VectorsConfig {
                         config: Some(Config::ParamsMap(VectorParamsMap {
@@ -193,8 +194,12 @@ impl VectorDatabase {
             payload,
         )];
         self.client
-            .upsert_points_blocking(TAG_COLLECTION_NAME, None, points, None)
-            // .upsert_points_blocking(TAG_COLLECTION_NAME, None, points, None)
+            .upsert_points(UpsertPoints {
+                collection_name: TAG_COLLECTION_NAME.to_string(),
+                wait: Some(true),
+                points,
+                ..Default::default()
+            })
             .await?;
         Ok(())
     }
@@ -226,7 +231,12 @@ impl VectorDatabase {
             payload,
         )];
         self.client
-            .upsert_points_blocking(STICKER_COLLECTION_NAME, None, points, None)
+            .upsert_points(UpsertPoints {
+                collection_name: STICKER_COLLECTION_NAME.to_string(),
+                wait: Some(true),
+                points,
+                ..Default::default()
+            })
             .await?;
         Ok(())
     }
@@ -247,7 +257,12 @@ impl VectorDatabase {
             payload,
         )];
         self.client
-            .upsert_points_blocking(BANNED_STICKER_COLLECTION_NAME, None, points, None)
+            .upsert_points(UpsertPoints {
+                collection_name: BANNED_STICKER_COLLECTION_NAME.to_string(),
+                wait: Some(true),
+                points,
+                ..Default::default()
+            })
             .await?;
         Ok(())
     }
@@ -278,16 +293,15 @@ impl VectorDatabase {
             .collect_vec();
         let points = PointsIdsList { ids };
         self.client
-            .delete_points(
-                collection_name,
-                None,
-                &qdrant_client::qdrant::PointsSelector {
+            .delete_points(DeletePoints {
+                collection_name: collection_name.to_string(),
+                points: Some(qdrant_client::qdrant::PointsSelector {
                     points_selector_one_of: Some(
                         qdrant_client::qdrant::points_selector::PointsSelectorOneOf::Points(points),
                     ),
-                },
-                None,
-            )
+                }),
+                ..Default::default()
+            })
             .await?;
         Ok(())
     }
@@ -299,7 +313,7 @@ impl VectorDatabase {
     ) -> Result<Option<Vec<String>>, VectorDatabaseError> {
         let search_result = self
             .client
-            .recommend(&RecommendPoints {
+            .recommend(RecommendPoints {
                 collection_name: TAG_COLLECTION_NAME.into(),
                 positive: vec![
                     // vector
@@ -335,7 +349,7 @@ impl VectorDatabase {
             .collect_vec();
         let search_result = self
             .client
-            .recommend(&RecommendPoints {
+            .recommend(RecommendPoints {
                 collection_name: TAG_COLLECTION_NAME.into(),
                 positive: tags,
                 using: Some("clip".to_string()),
@@ -357,7 +371,7 @@ impl VectorDatabase {
     ) -> Result<Vec<String>, VectorDatabaseError> {
         let search_result = self
             .client
-            .search_points(&SearchPoints {
+            .search_points(SearchPoints {
                 collection_name: TAG_COLLECTION_NAME.into(),
                 vector: clip_vector.into(),
                 vector_name: Some("clip".to_string()),
@@ -466,14 +480,13 @@ impl VectorDatabase {
         let point_uuid = file_hash_to_uuid(&file_hash).into();
         let search_result = self
             .client
-            .get_points(
-                collection_name,
-                None,
-                &[point_uuid],
-                Some(true),
-                Some(false),
-                None,
-            )
+            .get_points(GetPoints {
+                collection_name: collection_name.to_string(),
+                ids: vec![point_uuid],
+                with_vectors: Some(true.into()),
+                with_payload: Some(false.into()),
+                ..Default::default()
+            })
             .await
             .convert_to_sensible_error()?;
         let Some(search_result) = search_result else {
@@ -502,7 +515,7 @@ impl VectorDatabase {
         // TODO: this would probably be better as "stream"?
         let result = self
             .client
-            .scroll(&ScrollPoints {
+            .scroll(ScrollPoints {
                 collection_name: STICKER_COLLECTION_NAME.into(),
                 limit: Some(limit as u32),
                 offset: next_offset,
@@ -581,7 +594,7 @@ impl VectorDatabase {
     ) -> Result<Vec<StickerMatch>, VectorDatabaseError> {
         let search_result = self
             .client
-            .search_points(&SearchPoints {
+            .search_points(SearchPoints {
                 collection_name: collection_name.into(),
                 vector: clip_vector.into(),
                 vector_name: Some("clip".to_string()),
@@ -618,7 +631,7 @@ impl VectorDatabase {
         // TODO: create sticker result struct
         let search_result = self
             .client
-            .recommend(&RecommendPoints {
+            .recommend(RecommendPoints {
                 collection_name: STICKER_COLLECTION_NAME.into(),
                 positive: positive_file_ids
                     .into_iter()
@@ -655,14 +668,13 @@ impl VectorDatabase {
 
         let points = self
             .client
-            .get_points(
-                STICKER_COLLECTION_NAME,
-                None,
-                &[a.into(), b.into()],
-                Some(true),
-                Some(false),
-                None,
-            )
+            .get_points(GetPoints {
+                collection_name: STICKER_COLLECTION_NAME.to_string(),
+                ids: vec![a.into(), b.into()],
+                with_vectors: Some(true.into()),
+                with_payload: Some(false.into()),
+                ..Default::default()
+            })
             .await?;
         let vectors = points
             .result
@@ -710,20 +722,19 @@ impl VectorDatabase {
         &self,
         file_hashes: Vec<StickerFileId>,
     ) -> Result<Vec<StickerFileId>, VectorDatabaseError> {
-        let point_uuids = file_hashes
+        let point_uuids: Vec<PointId> = file_hashes
             .iter()
             .map(|hash| file_hash_to_uuid(&hash).into())
             .collect_vec();
         let search_result = self
             .client
-            .get_points(
-                STICKER_COLLECTION_NAME,
-                None,
-                point_uuids.as_slice(),
-                Some(false),
-                Some(false),
-                None,
-            )
+            .get_points(GetPoints {
+                collection_name: STICKER_COLLECTION_NAME.to_string(),
+                ids: point_uuids.clone(),
+                with_vectors: Some(false.into()),
+                with_payload: Some(false.into()),
+                ..Default::default()
+            })
             .await?;
         let zipped = file_hashes
             .into_iter()

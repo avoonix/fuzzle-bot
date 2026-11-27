@@ -1,6 +1,7 @@
 use std::any::Any;
 
 use itertools::Itertools;
+use qdrant_client::QdrantError;
 use thiserror::Error;
 
 #[derive(Error, Debug)]
@@ -20,7 +21,7 @@ pub trait SensibleQdrantErrorExt<T> {
     fn convert_to_sensible_error(self) -> Result<Option<T>, VectorDatabaseError>;
 }
 
-impl<T> SensibleQdrantErrorExt<T> for anyhow::Result<T> {
+impl<T> SensibleQdrantErrorExt<T> for Result<T, QdrantError> {
     fn convert_to_sensible_error(self) -> Result<Option<T>, VectorDatabaseError> {
         match self {
             Ok(value) => Ok(Some(value)),
@@ -35,7 +36,7 @@ impl<T> SensibleQdrantErrorExt<T> for anyhow::Result<T> {
                     Ok(None)
                 } else {
                     tracing::info!("treating error as actual error");
-                    Err(VectorDatabaseError::Other(err))
+                    Err(VectorDatabaseError::Other(err.into()))
                 }
             }
         }
@@ -45,5 +46,11 @@ impl<T> SensibleQdrantErrorExt<T> for anyhow::Result<T> {
 impl From<anyhow::Error> for VectorDatabaseError {
     fn from(err: anyhow::Error) -> Self {
         Self::Other(err)
+    }
+}
+
+impl From<QdrantError> for VectorDatabaseError {
+    fn from(err: QdrantError) -> Self {
+        Self::Other(err.into())
     }
 }

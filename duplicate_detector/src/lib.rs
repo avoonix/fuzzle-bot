@@ -1,4 +1,4 @@
-use image::{DynamicImage, GenericImageView, ImageBuffer, Rgba, RgbaImage};
+use image::{DynamicImage, GenericImageView};
 use itertools::Itertools;
 use rayon::prelude::*;
 
@@ -26,97 +26,6 @@ impl Default for Config {
     fn default() -> Self {
         Self::new(35, 20, 4)
     }
-}
-
-pub fn generate_merge_image(
-    image_a: DynamicImage,
-    image_b: DynamicImage,
-    threshold: &Config,
-) -> ImageBuffer<Rgba<u8>, Vec<u8>> {
-    let width = image_a.width();
-    let height = image_a.height();
-    let image_b = if image_a.dimensions() == image_b.dimensions() {
-        image_b
-    } else {
-        image_b.resize_exact(width, height, image::imageops::FilterType::Gaussian)
-    };
-
-    let mut img = RgbaImage::new(width * 4, height * 2);
-
-    let differences = (0..width * height)
-        .map(|i| {
-            let x = i % width;
-            let y = i / width;
-            get_pixel_and_neighborhood_differences(
-                &image_a,
-                &image_b,
-                x,
-                y,
-                threshold.neighborhood_size,
-            )
-        })
-        .collect_vec();
-    let diff = |x: u32, y: u32| {
-        let i = x + y * width;
-        differences.get(i as usize).copied().unwrap_or_default()
-    };
-
-    for x in 0..img.width() {
-        for y in 0..img.height() {
-            let pixel_color = if y < height {
-                if x < width {
-                    image_a.get_pixel(x, y)
-                } else if x < 2 * width {
-                    let x = x - width;
-                    let diff = diff(x, y);
-                    let col = (diff.max_diff_single_pixel * 4).min(255) as u8;
-                    Rgba([col, col, col, 255])
-                } else if x < 3 * width {
-                    let x = x - 2 * width;
-                    let diff = diff(x, y);
-                    let col = (diff.max_diff_neighborhood * 6.0).min(255.0) as u8;
-                    Rgba([col, col, col, 255])
-                } else {
-                    // let x = x - 3 * width;
-                    Rgba([0, 0, 0, 255])
-                }
-            } else {
-                let y = y - height;
-                if x < width {
-                    image_b.get_pixel(x, y)
-                } else if x < 2 * width {
-                    let x = x - width;
-                    let d = diff(x, y);
-                    if d.max_diff_single_pixel as u8 > threshold.single_pixel_threshold {
-                        Rgba([255, 0, 0, 255])
-                    } else {
-                        Rgba([0, 255, 0, 255])
-                    }
-                } else if x < 3 * width {
-                    let x = x - 2 * width;
-                    let d = diff(x, y);
-                    if d.max_diff_neighborhood as u8 > threshold.neighborhood_threshold {
-                        Rgba([255, 0, 0, 255])
-                    } else {
-                        Rgba([0, 255, 0, 255])
-                    }
-                } else {
-                    let x = x - 3 * width;
-                    let d = diff(x, y);
-                    if d.max_diff_single_pixel as u8 > threshold.single_pixel_threshold
-                        && d.max_diff_neighborhood as u8 > threshold.neighborhood_threshold
-                    {
-                        Rgba([255, 0, 0, 255])
-                    } else {
-                        Rgba([0, 255, 0, 255])
-                    }
-                }
-            };
-            img.put_pixel(x, y, pixel_color);
-        }
-    }
-
-    img
 }
 
 pub fn image_differences_within_thresholds(

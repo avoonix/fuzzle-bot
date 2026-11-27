@@ -777,44 +777,6 @@ impl Keyboard {
     }
 
     #[must_use]
-    pub fn merge(
-        sticker_id_a: &StickerId,
-        sticker_id_b: &StickerId,
-        set_id_a: &StickerSetId,
-        set_id_b: &StickerSetId,
-    ) -> Result<InlineKeyboardMarkup, InternalError> {
-        Ok(InlineKeyboardMarkup::new(vec![
-            if set_id_a == set_id_b {
-                vec![set_button(set_id_a)?]
-            } else {
-                vec![set_button(set_id_a)?, set_button(set_id_b)?]
-            },
-            vec![
-                InlineKeyboardButton::callback(
-                    "👍 Merge",
-                    CallbackData::merge(sticker_id_a.clone(), sticker_id_b.clone(), true),
-                ),
-                InlineKeyboardButton::callback(
-                    "👎 Don't Merge",
-                    CallbackData::merge(sticker_id_a.clone(), sticker_id_b.clone(), false),
-                ),
-            ],
-        ]))
-    }
-
-    #[must_use]
-    pub fn merge_done(
-        set_id_a: &StickerSetId,
-        set_id_b: &StickerSetId,
-    ) -> Result<InlineKeyboardMarkup, InternalError> {
-        Ok(InlineKeyboardMarkup::new(vec![if set_id_a == set_id_b {
-            vec![set_button(set_id_a)?]
-        } else {
-            vec![set_button(set_id_a)?, set_button(set_id_b)?]
-        }]))
-    }
-
-    #[must_use]
     pub fn sticker_set_page(
         sticker_id: &StickerId,
         set_id: &StickerSetId,

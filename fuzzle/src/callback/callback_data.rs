@@ -138,12 +138,6 @@ pub enum CallbackData {
     CreateTagForUser {
         user_id: i64,
     },
-
-    Merge {
-        sticker_id_a: StickerId,
-        sticker_id_b: StickerId,
-        merge: bool,
-    },
 }
 
 impl CallbackData {
@@ -169,14 +163,6 @@ impl CallbackData {
 
     pub fn user_info(user_id: impl Into<u64>) -> Self {
         Self::UserInfo(user_id.into())
-    }
-
-    pub fn merge(
-        sticker_id_a: StickerId,
-        sticker_id_b: StickerId,
-        merge: bool,
-    ) -> Self {
-        Self::Merge { merge, sticker_id_a, sticker_id_b, }
     }
 }
 
@@ -207,7 +193,6 @@ fn parse_callback_data(input: &str) -> IResult<&str, CallbackData> {
                 parse_apply_tags,
                 parse_favorite_sticker_data,
                 parse_tag_list_action,
-                parse_merge_data,
                 parse_create_tag_for_user,
             )),
         )),
@@ -236,24 +221,6 @@ fn parse_simple(input: &str) -> IResult<&str, CallbackData> {
         map(tag("createtag"), |_| CallbackData::CreateTag),
         map(tag("removechannel"), |_| CallbackData::RemoveLinkedChannel),
     )).parse(input)
-}
-
-fn parse_merge_data(input: &str) -> IResult<&str, CallbackData> {
-    map(
-        tuple((
-            tag("merge;"),
-            sticker_id_literal,
-            tag(";"),
-            sticker_id_literal,
-            tag(";"),
-            alt((map(tag("true"), |_| true), map(tag("false"), |_| false))),
-        )),
-        |(_, sticker_id_a, _, sticker_id_b, _, merge)| CallbackData::Merge {
-            sticker_id_a: StickerId::from(sticker_id_a),
-            sticker_id_b: StickerId::from(sticker_id_b),
-            merge,
-        },
-    ).parse(input)
 }
 
 fn parse_create_tag_for_user(input: &str) -> IResult<&str, CallbackData> {
@@ -594,14 +561,6 @@ impl Display for CallbackData {
             } => {
                 let positive = if *positive { "positive" } else { "negative" };
                 write!(f, "rec;{sticker_id};{positive}")
-            }
-            Self::Merge {
-                merge,
-                sticker_id_a,
-                sticker_id_b,
-            } => {
-                let merge = if *merge { "true" } else { "false" };
-                write!(f, "merge;{sticker_id_a};{sticker_id_b};{merge}")
             }
         }
     }

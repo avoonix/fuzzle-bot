@@ -22,12 +22,12 @@ use crate::bot::{
 };
 use crate::callback::TagOperation;
 
-use crate::database::{ContinuousTag, Database, MergeStatus};
+use crate::database::{ContinuousTag, Database};
 use crate::database::{DialogState, TagCreator};
 use crate::fmetrics::TracedMessage;
-use crate::message::{send_merge_queue, send_readonly_message, set_tag_id, Keyboard};
+use crate::message::{send_readonly_message, set_tag_id, Keyboard};
 use crate::services::{ Services};
-use crate::sticker::{determine_canonical_sticker_and_merge, fetch_sticker_file, FileKind};
+use crate::sticker::{fetch_sticker_file, FileKind};
 use crate::tags::{suggest_tags, Category};
 use crate::text::{Markdown, Text};
 use crate::util::{Emoji, Required, StickerId, create_tag_id, teloxide_error_can_safely_be_ignored};
@@ -923,11 +923,6 @@ pub async fn callback_handler(
             )
             .await
         }
-        CallbackData::Merge {
-            sticker_id_a,
-            sticker_id_b,
-            merge,
-        } => handle_sticker_merge(sticker_id_a.into(), sticker_id_b.into(), merge, q, request_context).await,
         CallbackData::RemoveLinkedUser => {
             if handle_readonly(&request_context, &q).await? {
                 return Ok(());
@@ -1109,66 +1104,6 @@ pub async fn callback_handler(
             answer_callback_query(request_context, q, Some(text), Some(keyboard), None).await
         }
     }
-}
-
-#[tracing::instrument(skip(request_context, q), err(Debug))]
-async fn handle_sticker_merge(
-    sticker_id_a: StickerId,
-    sticker_id_b: StickerId,
-    merge: bool,
-    q: CallbackQuery,
-    request_context: RequestContext,
-) -> Result<(), BotError> {
-    if !request_context.is_admin() {
-        return Err(UserError::NoPermissionForAction("merge stickers".to_string()).into());
-    }
-    let done_text = if merge { "merged" } else { "not merged" };
-    let file_a = request_context
-        .database
-        .get_sticker_file_by_sticker_id(&sticker_id_a)
-        .await?
-        .required()?;
-    let file_b = request_context
-        .database
-        .get_sticker_file_by_sticker_id(&sticker_id_b)
-        .await?
-        .required()?;
-    if merge {
-        determine_canonical_sticker_and_merge(
-            sticker_id_a.clone(),
-            sticker_id_b.clone(),
-            request_context.database.clone(),
-        )
-        .await?;
-        request_context
-            .database
-            .add_or_modify_potential_merge(&file_a.id, &file_b.id, MergeStatus::Merged)
-            .await?;
-    } else {
-        request_context
-            .database
-            .add_or_modify_potential_merge(&file_a.id, &file_b.id, MergeStatus::NotMerged)
-            .await?;
-    }
-    let set_a = request_context
-        .database
-        .get_sticker_set_by_sticker_id(&sticker_id_a)
-        .await?
-        .required()?;
-    let set_b = request_context
-        .database
-        .get_sticker_set_by_sticker_id(&sticker_id_b)
-        .await?
-        .required()?;
-    answer_callback_query(
-        request_context.clone(),
-        q,
-        None,
-        Some(Keyboard::merge_done(&set_a.id, &set_b.id)?),
-        None,
-    )
-    .await?;
-    send_merge_queue(request_context.user_id().into(), request_context).await
 }
 
 #[tracing::instrument(skip(request_context), err(Debug))]

@@ -3,11 +3,9 @@ use std::{
     path::PathBuf,
 };
 
-use tokio::try_join;
-
 use crate::{
     bot::InternalError,
-    tags::{clean_dir, get_tag_aliases, get_tag_implications, get_tags},
+    tags::{read_cached_e621_export, sync_e621_exports},
 };
 
 use super::{
@@ -37,11 +35,12 @@ impl E621Tags {
 
 impl E621Tags {
     pub async fn new(dir: PathBuf) -> Result<E621Tags, InternalError> {
-        let tags = get_tags(dir.clone(), "https://e621.net");
-        let aliases = get_tag_aliases(dir.clone(), "https://e621.net");
-        let implications = get_tag_implications(dir.clone(), "https://e621.net");
-        let (tags, aliases, implications) = try_join!(tags, aliases, implications)?;
-        clean_dir(dir).await?;
+        if let Err(err) = sync_e621_exports(&dir, &["tags", "tag_aliases", "tag_implications"]).await {
+            tracing::error!("e621 export sync failed, using cached files: {err:?}");
+        }
+        let tags: Vec<TagCsv> = read_cached_e621_export(&dir, "tags")?;
+        let aliases: Vec<TagAliasCsv> = read_cached_e621_export(&dir, "tag_aliases")?;
+        let implications: Vec<TagImplicationCsv> = read_cached_e621_export(&dir, "tag_implications")?;
 
         let banned_tags = HashSet::from([
             "sticker".to_string(),

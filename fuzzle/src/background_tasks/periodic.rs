@@ -20,7 +20,6 @@ use crate::services::Services;
 use crate::simple_bot_api;
 
 use super::TagManagerService;
-use super::send_daily_report;
 
 pub fn start_periodic_tasks(
     bot: Bot,
@@ -99,25 +98,6 @@ pub fn start_periodic_tasks(
                 // TODO: i should really add a config for the automatic tasks
             }
             offset = new_offset;
-        }
-    });
-
-    let bot = bot_clone.clone();
-    let database = database_clone.clone();
-    tokio::spawn(async move {
-        loop {
-            let span = tracing::info_span!("periodic_daily_report");
-            let bot = bot.clone();
-            let database = database.clone();
-            async move {
-                let result =
-                    send_daily_report(database.clone(), bot.clone(), admin_id)
-                        .await;
-                report_periodic_task_error(result);
-            }
-            .instrument(span)
-            .await;
-            sleep(Duration::from_hours(24)).await;
         }
     });
 
@@ -207,34 +187,38 @@ async fn discover_stickers(
     importer: ImportService,
 ) -> Result<(usize, usize), InternalError> {
     let limit = 100;
-    if importer.is_busy() {
-        tracing::info!("importer is busy, skipping import");
-        return Ok((offset, 0));
-    }
     let Some(result) = tg_service
         .list_discovered_sticker_packs(offset, limit)
         .await
     else {
         return Ok((offset, 0));
     };
-    let mut new_packs = 0;
+    let mut new_packs = vec![];
     for pack in &result.packs {
         let existing = database.get_sticker_set_by_id(&pack.short_name).await?;
         if existing.is_none() {
             let banned = database.is_sticker_set_banned(&pack.short_name).await?;
             if !banned {
-                importer
-                    .queue_sticker_set_import(&pack.short_name, false, None, pack.telegram_pack_id)
-                    .await;
-                new_packs += 1;
+                new_packs.push(pack);
             }
         }
     }
-
+    if result.packs.len() == limit && new_packs.is_empty() {
+        return Ok((offset + limit, 0));
+    }
+    if importer.is_busy() {
+        tracing::info!("importer is busy, skipping import");
+        return Ok((offset, 0));
+    }
+    for pack in &new_packs {
+        importer
+            .queue_sticker_set_import(&pack.short_name, false, None, pack.telegram_pack_id)
+            .await;
+    }
     if result.packs.len() == limit {
-        Ok((offset + limit, new_packs))
+        Ok((offset + limit, new_packs.len()))
     } else {
-        Ok((offset, new_packs))
+        Ok((offset, new_packs.len()))
     }
 }
 
