@@ -1,0 +1,72 @@
+use chrono::{DateTime, TimeDelta, Utc};
+use env::{Clock, Env, testing::TestEnv};
+
+use super::*;
+
+const TOO_MANY: &str = r#"{"ok":false,"error_code":429,"description":"Too Many Requests: retry after 5","parameters":{"retry_after":5}}"#;
+const SENT: &str = r#"{"ok":true,"result":{"message_id":7,"chat":{"id":1,"type":"private"},"date":0}}"#;
+
+fn client(responses: &[&'static str]) -> (TestEnv, Client<TestEnv>) {
+    let env = TestEnv::default();
+    for response in responses {
+        env.respond(200, *response);
+    }
+    (env.clone(), Client::new(env, "https://api.test", "token"))
+}
+
+#[tokio::test]
+async fn retries_after_429() {
+    let (env, client) = client(&[TOO_MANY, TOO_MANY, SENT]);
+    let start = env.clock().now();
+    let message = client.send_sticker(1, "file").await.unwrap();
+    assert_eq!(message.message_id, 7);
+    assert_eq!(env.clock().now() - start, TimeDelta::seconds(10));
+    assert_eq!(env.take_requests()[0].url, "https://api.test/bottoken/sendSticker");
+}
+
+#[tokio::test]
+async fn gives_up_after_three_retries() {
+    let (_, client) = client(&[TOO_MANY; 4]);
+    let error = client.send_sticker(1, "file").await.unwrap_err();
+    assert_eq!(error.to_string(), "sendSticker failed: Too Many Requests: retry after 5");
+}
+
+#[test]
+fn limiter_spaces_messages() {
+    let mut limiter = Limiter::default();
+    let now = DateTime::<Utc>::default() + TimeDelta::days(1);
+    let ms = TimeDelta::milliseconds;
+    assert_eq!(limiter.reserve(1, now), now);
+    assert_eq!(limiter.reserve(1, now), now + ms(1000));
+    assert_eq!(limiter.reserve(2, now), now + ms(66));
+    assert_eq!(limiter.reserve(-5, now), now + ms(99));
+    assert_eq!(limiter.reserve(-5, now), now + ms(3099));
+    assert_eq!(limiter.reserve(1, now + ms(5000)), now + ms(5000));
+}
+
+#[tokio::test]
+async fn reads_sticker_sets_and_downloads_files() {
+    let set = r#"{"ok":true,"result":{"name":"Foxes","title":"Foxes","sticker_type":"regular","stickers":[
+        {"file_id":"f1","file_unique_id":"u1","type":"regular","width":512,"height":512,"is_animated":false,"is_video":true,
+         "thumbnail":{"file_id":"t1","file_unique_id":"tu1","width":128,"height":128},"emoji":"🦊","set_name":"Foxes"}]}}"#;
+    let file = r#"{"ok":true,"result":{"file_id":"f1","file_unique_id":"u1","file_size":3,"file_path":"stickers/file_0.webm"}}"#;
+    let (env, client) = client(&[set, file]);
+    env.respond(200, "abc");
+    let set = client.get_sticker_set("Foxes").await.unwrap();
+    assert!(set.is_regular() && !set.stickers[0].is_raster());
+    assert_eq!(set.stickers[0].thumbnail.as_ref().unwrap().file_id, "t1");
+    let file = client.get_file("f1").await.unwrap();
+    assert_eq!(&client.download(file.file_path.as_deref().unwrap()).await.unwrap()[..], b"abc");
+    let urls: Vec<String> = env.take_requests().into_iter().map(|r| r.url).collect();
+    assert_eq!(urls[2], "https://api.test/file/bottoken/stickers/file_0.webm");
+}
+
+#[tokio::test]
+async fn tells_invalid_sets_and_files() {
+    let (_, client) = client(&[
+        r#"{"ok":false,"error_code":400,"description":"Bad Request: STICKERSET_INVALID"}"#,
+        r#"{"ok":false,"error_code":400,"description":"Bad Request: wrong file_id or the file is temporarily unavailable"}"#,
+    ]);
+    assert!(client.get_sticker_set("Gone").await.unwrap_err().is_sticker_set_invalid());
+    assert!(client.get_file("broken").await.unwrap_err().is_wrong_file_id());
+}

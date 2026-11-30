@@ -1,4 +1,6 @@
 disallowed-methods = [
+    { path = "telegram::Client::send_message", reason = "use send_markdown instead" },
+    { path = "telegram::Client::edit_message_text", reason = "use edit_message_markdown instead" },
     { path = "teloxide::prelude::Requester::send_message", reason = "use send_markdown instead" },
     { path = "teloxide::prelude::Requester::edit_message_text", reason = "use edit_message_markdown instead" },
     { path = "teloxide_core::payloads::send_document::SendDocumentSetters::caption", reason = "use markdown_caption instead" },

@@ -1,0 +1,17 @@
+[package]
+name = "telegram"
+version = "0.1.0"
+edition = "2024"
+rust-version.workspace = true
+
+[dependencies]
+env = { path = "../env" }
+bytes = "1"
+chrono = "0.4.43"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.149"
+thiserror = "2.0.18"
+
+[dev-dependencies]
+env = { path = "../env", features = ["testing"] }
+tokio = { version = "1.49.0", features = ["macros", "rt"] }

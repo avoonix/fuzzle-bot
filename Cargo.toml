@@ -4,6 +4,7 @@ members = [
     "duplicate_detector",
     "env",
     "e621",
+    "telegram",
 ]
 resolver = "3"
 
