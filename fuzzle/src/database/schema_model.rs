@@ -89,7 +89,6 @@ pub struct Sticker {
 pub struct StickerFileTag {
     pub sticker_file_id: StickerFileId,
     pub tag: String,
-    pub added_by_user_id: Option<i64>,
     pub created_at: chrono::NaiveDateTime,
 }
 

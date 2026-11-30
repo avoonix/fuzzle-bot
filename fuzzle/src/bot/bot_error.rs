@@ -11,6 +11,9 @@ pub enum InternalError {
     #[error("teloxide error")]
     Teloxide(#[from] teloxide::RequestError),
 
+    #[error("telegram error: {0}")]
+    Telegram(#[from] telegram::Error),
+
     #[error("teloxide download error")]
     Download(#[from] teloxide::DownloadError),
 
@@ -23,11 +26,8 @@ pub enum InternalError {
     #[error("vector database error: {}", .0)]
     VectorDatabase(#[from] VectorDatabaseError),
 
-    #[error("grpc error")]
-    Grpc(#[from] tonic::Status),
-
-    #[error("grpc transport error")]
-    GrpcTransport(#[from] tonic::transport::Error),
+    #[error("inference error: {0}")]
+    Inference(#[from] crate::inference::InferenceError),
 
     #[error("image error")]
     Image(#[from] image::ImageError),
@@ -55,6 +55,7 @@ impl InternalError {
     pub fn is_timeout_error(&self) -> bool {
         match self {
             Self::Reqwest(reqwest_error) => reqwest_error.is_timeout(),
+            Self::Telegram(error) => error.is_timeout(),
             Self::Teloxide(teloxide::RequestError::Network(network_error)) => network_error.is_timeout(),
             Self::Download(teloxide::DownloadError::Network(network_error)) => network_error.is_timeout(),
             _ => false,
@@ -203,10 +204,10 @@ macro_rules! impl_error {
 
 impl_error!(DatabaseError, Database);
 impl_error!(VectorDatabaseError, VectorDatabase);
-impl_error!(tonic::Status, Grpc);
-impl_error!(tonic::transport::Error, GrpcTransport);
+impl_error!(crate::inference::InferenceError, Inference);
 impl_error!(image::ImageError, Image);
 impl_error!(teloxide::RequestError, Teloxide);
 impl_error!(reqwest::Error, Reqwest);
+impl_error!(telegram::Error, Telegram);
 impl_error!(anyhow::Error, Other);
 impl_error!(teloxide::DownloadError, Download);

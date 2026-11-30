@@ -1,23 +1,25 @@
+use env::Env;
 use teloxide::types::UserId;
 
-use super::{Bot, BotError};
+use super::{Bot, BotError, Telegram};
 use crate::{Config, background_tasks::{ TagManagerService, LiftService}, database::{Database, DialogState, User}, qdrant::VectorDatabase, services::Services, util::Required};
 use std::sync::Arc;
 
 #[derive(Clone)]
-pub struct RequestContext {
+pub struct RequestContext<E: Env> {
     pub config: Arc<Config>,
     pub database: Database,
     pub tag_manager: TagManagerService,
     pub bot: Bot,
+    pub telegram: Telegram<E>,
     pub user: Arc<User>,
     pub lift: LiftService,
     // pub tag_worker: TagWorker,
     pub vector_db: VectorDatabase,
-    pub services: Services,
+    pub services: Services<E>,
 }
 
-impl RequestContext {
+impl<E: Env> RequestContext<E> {
     #[must_use]
     pub fn can_tag_stickers(&self) -> bool {
         self.user.can_tag_stickers
@@ -43,7 +45,7 @@ impl RequestContext {
     pub fn is_recommender_state(&self) -> bool {
             matches!(self.dialog_state(), DialogState::StickerRecommender { .. })
     }
-    pub async fn with_updated_user(&self) -> Result<RequestContext, BotError> {
+    pub async fn with_updated_user(&self) -> Result<Self, BotError> {
         let mut new_context = self.clone();
         new_context.user = Arc::new(self.database.get_user_by_id(self.user.id).await?.required()?);
         Ok(new_context)

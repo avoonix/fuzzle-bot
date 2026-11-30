@@ -1,3 +1,4 @@
+use env::Env;
 use std::{future::IntoFuture, time::Duration};
 
 use itertools::Itertools;
@@ -13,20 +14,21 @@ use teloxide::{
     payloads::{SendMessageSetters, SendPhotoSetters},
     requests::Requester,
     types::{
-        ChatShared, InputFile, LinkPreviewOptions, Message, MessageEntityKind, MessageEntityRef,
-        ReplyMarkup, Sticker, UsersShared,
+        ChatShared, InputFile, Message, MessageEntityKind, MessageEntityRef,
+        Sticker, UsersShared,
     },
     utils::command::{BotCommands, ParseError},
 };
 use tracing::{Instrument, info};
 use url::Url;
 
+use crate::callback::tagging_keyboard;
 use crate::fmetrics::TracedMessage;
 use crate::util::StickerId;
 use crate::util::StickerSetId;
 use crate::{
     bot::{
-        Bot, BotError, BotExt, RequestContext, UserError, report_bot_error, report_internal_error,
+        Bot, BotError, TelegramExt, RequestContext, UserError, report_bot_error, report_internal_error,
         report_internal_error_result,
     },
     callback::TagOperation,
@@ -93,10 +95,10 @@ fn find_sticker_set_urls(msg: &Message) -> Vec<StickerSetId> {
         .collect_vec()
 }
 
-async fn handle_sticker_sets(
+async fn handle_sticker_sets<E: Env>(
     msg: &Message,
     potential_sticker_set_names: Vec<StickerSetId>,
-    request_context: RequestContext,
+    request_context: RequestContext<E>,
 ) -> Result<(), BotError> {
     if potential_sticker_set_names.len() == 1 {
         let sticker = request_context
@@ -112,12 +114,11 @@ async fn handle_sticker_sets(
         }
     }
     for set_name in &potential_sticker_set_names {
-        // TODO: this causes potential loss of sticker packs if bot is restarted before queue is empty
         request_context
             .services
             .import
-            .queue_sticker_set_import(set_name, false, Some(request_context.user_id()), None)
-            .await;
+            .refetch_if_stale(set_name, Some(request_context.user_id()))
+            .await?;
     }
 
     if handle_readonly(&request_context, msg).await? {
@@ -125,12 +126,12 @@ async fn handle_sticker_sets(
     }
 
     request_context
-        .bot
+        .telegram
         .send_markdown(
             msg.chat.id,
             Text::get_processed_sticker_sets_text(potential_sticker_set_names),
         )
-        .reply_to_message_id(msg.id)
+        .reply_to_message_id(msg.id.0)
         .await?;
     Ok(())
 }
@@ -147,13 +148,13 @@ fn emoji_search_command(input: &str) -> Option<Emoji> {
     .ok()
 }
 
-async fn emoji_search_command_execute(
+async fn emoji_search_command_execute<E: Env>(
     msg: &Message,
-    request_context: &RequestContext,
+    request_context: &RequestContext<E>,
     emoji: &Emoji,
 ) -> Result<(), BotError> {
     request_context
-        .bot
+        .telegram
         .send_markdown(
             msg.chat.id,
             Markdown::escaped(format!(
@@ -167,9 +168,9 @@ async fn emoji_search_command_execute(
 }
 
 #[tracing::instrument(skip(request_context, msg))]
-async fn handle_text_message(
+async fn handle_text_message<E: Env>(
     text: &str,
-    request_context: RequestContext,
+    request_context: RequestContext<E>,
     msg: Message,
 ) -> Result<(), BotError> {
     let text = &fix_underline_command_separator_and_normalize(text);
@@ -215,9 +216,9 @@ async fn handle_text_message(
     }
 }
 
-pub async fn message_handler_wrapper(
+pub async fn message_handler_wrapper<E: Env>(
     msg: Message,
-    request_context: TracedMessage<RequestContext>,
+    request_context: TracedMessage<RequestContext<E>>,
 ) -> Result<(), ()> {
     let span = tracing::info_span!(
         parent: request_context.span, 
@@ -236,9 +237,9 @@ pub async fn message_handler_wrapper(
 }
 
 #[tracing::instrument(skip(request_context, msg), err(Debug))]
-pub async fn show_error(
+pub async fn show_error<E: Env>(
     msg: Message,
-    request_context: RequestContext,
+    request_context: RequestContext<E>,
     error: BotError,
 ) -> Result<(), BotError> {
     let error = error.end_user_error();
@@ -247,12 +248,12 @@ pub async fn show_error(
         crate::bot::UserErrorSeverity::Info => "ℹ️",
     };
     request_context
-        .bot
+        .telegram
         .send_markdown(
             msg.chat.id,
             Markdown::escaped(format!("{icon} {}", error.0)),
         )
-        .reply_to_message_id(msg.id)
+        .reply_to_message_id(msg.id.0)
         .allow_sending_without_reply(true)
         .disable_notification(false)
         .await?;
@@ -260,9 +261,9 @@ pub async fn show_error(
 }
 
 #[tracing::instrument(skip(request_context, msg), err(Debug))]
-pub async fn message_handler(
+pub async fn message_handler<E: Env>(
     msg: Message,
-    request_context: RequestContext,
+    request_context: RequestContext<E>,
 ) -> Result<(), BotError> {
     for user in msg.mentioned_users() {
         if let Some(username) = &user.username {
@@ -368,8 +369,8 @@ pub async fn message_handler(
     }
 }
 
-pub async fn handle_readonly(
-    request_context: &RequestContext,
+pub async fn handle_readonly<E: Env>(
+    request_context: &RequestContext<E>,
     msg: &Message,
 ) -> Result<bool, BotError> {
     if !request_context.config.is_readonly {
@@ -388,26 +389,26 @@ pub async fn handle_readonly(
     Ok(true)
 }
 
-pub async fn send_readonly_message(
+pub async fn send_readonly_message<E: Env>(
     id: ChatId,
-    request_context: RequestContext,
+    request_context: RequestContext<E>,
 ) -> Result<(), BotError> {
     request_context
-        .bot
+        .telegram
         .send_markdown(
             id,
             Markdown::escaped("Hi, I am temporarily(?) semi-disabled (you can still search for stickers but not add new ones, nor tag any stickers) - programming was fun, but moderating not so much; not sure if or when I want to continue. 
 
 Thanks to everyone who submitted their sticker packs or helped tagging <3. All packs and taggings can be downloaded with /export and the source code can be found here https://github.com/avoonix/fuzzle-bot"),
         )
-        .link_preview_options(LinkPreviewOptions::new().is_disabled(true))
+        .disable_link_preview()
         .await?;
     Ok(())
 }
 
 #[tracing::instrument(skip(request_context, msg))]
-async fn handle_shared_chat(
-    request_context: &RequestContext,
+async fn handle_shared_chat<E: Env>(
+    request_context: &RequestContext<E>,
     msg: &Message,
     shared_chat: &ChatShared,
 ) -> Result<(), BotError> {
@@ -435,21 +436,21 @@ async fn handle_shared_chat(
         .await?;
 
     request_context
-        .bot
+        .telegram
         .send_markdown(
             msg.chat.id,
             // TODO: better message
             Markdown::escaped(format!("https://t.me/{}", username)),
         )
-        .link_preview_options(LinkPreviewOptions::new().is_disabled(true))
+        .disable_link_preview()
         .reply_markup(Keyboard::tag_creator(&state))
         .await?;
     Ok(())
 }
 
 #[tracing::instrument(skip(request_context, msg))]
-async fn handle_shared_users(
-    request_context: &RequestContext,
+async fn handle_shared_users<E: Env>(
+    request_context: &RequestContext<E>,
     msg: &Message,
     shared_chat: &UsersShared,
 ) -> Result<(), BotError> {
@@ -477,22 +478,22 @@ async fn handle_shared_users(
         .await?;
 
     request_context
-        .bot
+        .telegram
         .send_markdown(
             msg.chat.id,
             // TODO: better message
             Markdown::escaped(format!("https://t.me/{}", username)),
         )
-        .link_preview_options(LinkPreviewOptions::new().is_disabled(true))
+        .disable_link_preview()
         .reply_markup(Keyboard::tag_creator(&state))
         .await?;
     Ok(())
 }
 
 #[tracing::instrument(skip(request_context, sticker, msg), fields(sticker_id = sticker.file.unique_id, set_id = sticker.set_name))]
-async fn handle_sticker_message(
+async fn handle_sticker_message<E: Env>(
     sticker: &Sticker,
-    request_context: RequestContext,
+    request_context: RequestContext<E>,
     msg: Message,
 ) -> Result<(), BotError> {
     // TODO: tell the user how many tags exist for the set/sticker already
@@ -528,18 +529,10 @@ async fn handle_sticker_message(
                 .required()?;
             request_context
                 .database
-                .tag_file(
-                    &file.id,
-                    &continuous_tag.add_tags,
-                    Some(request_context.user.id),
-                )
-                .await?;
-
-            request_context
-                .database
-                .untag_file(
-                    &file.id,
-                    &continuous_tag.remove_tags,
+                .vote_on_files(
+                    vec![file.id],
+                    continuous_tag.add_tags,
+                    continuous_tag.remove_tags,
                     request_context.user.id,
                 )
                 .await?;
@@ -562,7 +555,7 @@ async fn handle_sticker_message(
             let is_favorited = sticker_user.map_or(false, |su| su.is_favorite); // TODO: duplicated code
 
             request_context
-                .bot
+                .telegram
                 .send_markdown(msg.chat.id, Markdown::escaped("UwU"))
                 .reply_markup(Keyboard::recommender(
                     &sticker.id,
@@ -571,7 +564,7 @@ async fn handle_sticker_message(
                     is_favorited,
                 ))
                 .allow_sending_without_reply(true)
-                .reply_to_message_id(msg.id)
+                .reply_to_message_id(msg.id.0)
                 .into_future()
                 .instrument(tracing::info_span!("telegram_bot_send_markdown"))
                 .await?;
@@ -601,11 +594,11 @@ async fn handle_sticker_message(
                 .await?;
 
             request_context
-                .bot
+                .telegram
                 .send_markdown(msg.chat.id, Markdown::escaped("UwU")) // TODO: change message
                 .reply_markup(Keyboard::tag_creator_sticker(&tag_creator, &sticker))
                 .allow_sending_without_reply(true)
-                .reply_to_message_id(msg.id)
+                .reply_to_message_id(msg.id.0)
                 .into_future()
                 .instrument(tracing::info_span!("telegram_bot_send_markdown"))
                 .await?;
@@ -616,43 +609,24 @@ async fn handle_sticker_message(
 }
 
 #[tracing::instrument(skip(request_context, msg, sticker), fields(sticker_id = sticker.file.unique_id))]
-async fn handle_sticker_1(
+async fn handle_sticker_1<E: Env>(
     // TODO: rename
     msg: Message,
     sticker: &Sticker,
-    request_context: RequestContext,
+    request_context: RequestContext<E>,
     is_continuous_tag: bool,
 ) -> Result<(), BotError> {
     let sticker_id = StickerId::from(&sticker.file.unique_id);
-    let tags: Vec<String> = request_context
-        .database
-        .get_sticker_tags(&sticker_id)
-        .await?;
     let set = request_context
         .database
         .get_sticker_set_by_sticker_id(&sticker_id)
         .await?;
-    let suggested_tags = suggest_tags(
-        &sticker_id,
-        request_context.bot.clone(),
-        request_context.tag_manager.clone(),
-        request_context.database.clone(),
-        request_context.lift.clone(),
-        request_context.vector_db.clone(),
-        // request_context.tag_worker.clone(),
-    )
-    .await?;
     let emojis = sticker
         .emoji
         .clone()
         .map(|e| Emoji::new_from_string_single(e));
-    let is_locked = request_context
-        .database
-        .get_sticker_file_by_sticker_id(&sticker_id)
-        .await?
-        .map_or(false, |file| file.tags_locked_by_user_id.is_some());
     request_context
-        .bot
+        .telegram
         .send_markdown(
             msg.chat.id,
             if is_continuous_tag {
@@ -666,16 +640,9 @@ async fn handle_sticker_1(
                 )
             },
         )
-        .reply_markup(Keyboard::tagging(
-            &tags,
-            &sticker_id,
-            &suggested_tags,
-            is_locked,
-            is_continuous_tag,
-            request_context.tag_manager.clone(),
-        )?)
+        .reply_markup(tagging_keyboard(&request_context, &sticker_id, is_continuous_tag).await?)
         .allow_sending_without_reply(true)
-        .reply_to_message_id(msg.id)
+        .reply_to_message_id(msg.id.0)
         .into_future()
         .instrument(tracing::info_span!("telegram_bot_send_markdown"))
         .await?;

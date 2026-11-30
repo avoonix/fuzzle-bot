@@ -41,7 +41,7 @@ async fn sticker_files(
     let file_id = file
         .thumbnail_file_id
         .required()?;
-    let (buf, _) = fetch_sticker_file(file_id, data.bot.clone()) .await?;
+    let (buf, _) = fetch_sticker_file(file_id, &data.services.bot_api).await?;
     Ok(HttpResponse::Ok()
         .insert_header(thumbnail_cache_control_header())
         .insert_header(header::ContentType::png())
@@ -69,7 +69,7 @@ async fn sticker_set_thumbnail(
                 .as_ref(),
         )
         .await?;
-    let buf = create_sticker_thumbnail(files, 400, data.bot.clone(), data.config.clone()).await?;
+    let buf = create_sticker_thumbnail(files, 400, &data.services.bot_api, data.config.clone()).await?;
     Ok(HttpResponse::Ok()
         .insert_header(thumbnail_cache_control_header())
         .insert_header(header::ContentType::png())
@@ -91,7 +91,7 @@ async fn sticker_comparison_thumbnail(
         .filter(|s| file_hashes.contains(s))
         .collect_vec();
     let files = data.database.get_sticker_files_by_ids(&common).await?;
-    let buf = create_sticker_thumbnail(files, 400, data.bot.clone(), data.config.clone()).await?;
+    let buf = create_sticker_thumbnail(files, 400, &data.services.bot_api, data.config.clone()).await?;
     Ok(HttpResponse::Ok()
         .insert_header(thumbnail_cache_control_header())
         .insert_header(header::ContentType::png())

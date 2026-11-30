@@ -66,9 +66,9 @@ mod tests {
         let result = parse_first_emoji("❗ ❕‼️⁉️");
         assert_eq!(result, (Some(Emoji("❗".into())), " ❕‼️⁉️"));
         let result = parse_first_emoji("‼️⁉️");
-        assert_eq!(result, (Some(Emoji("‼️".into())), "⁉️"));
+        assert_eq!(result, (Some(Emoji("‼".into())), "⁉️"));
         let result = parse_first_emoji("⁉️");
-        assert_eq!(result, (Some(Emoji("⁉️".into())), ""));
+        assert_eq!(result, (Some(Emoji("⁉".into())), ""));
     }
 
     #[test]

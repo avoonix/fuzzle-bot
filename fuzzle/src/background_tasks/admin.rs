@@ -1,19 +1,18 @@
+use env::Env;
 use itertools::Itertools;
-use teloxide::{
-    payloads::SendMessageSetters,
-    types::{InlineKeyboardMarkup, UserId},
-};
+use telegram::InlineKeyboardMarkup;
+use teloxide::types::UserId;
 
 use crate::{
-    bot::{Bot, BotExt, InternalError},
+    bot::{Telegram, TelegramExt, InternalError},
     database::{Database, ModerationTask},
     message::Keyboard,
     text::{Markdown, Text},
 };
 
-pub async fn send_daily_report(
+pub async fn send_daily_report<E: Env>(
     database: Database,
-    bot: Bot,
+    bot: &Telegram<E>,
     admin_id: UserId,
 ) -> Result<(), InternalError> {
     let counts = database.get_stats().await?;
@@ -32,9 +31,9 @@ pub async fn send_daily_report(
     Ok(())
 }
 
-pub async fn send_moderation_tasks(
+pub async fn send_moderation_tasks<E: Env>(
     database: Database,
-    bot: Bot,
+    bot: &Telegram<E>,
     admin_id: UserId,
 ) -> Result<(), InternalError> {
     let moderation_tasks = database.get_open_moderation_tasks().await?;

@@ -1,9 +1,10 @@
+use env::Env;
 use crate::background_tasks::{TagManagerService};
 use crate::bot::{
     report_bot_error, report_internal_error, report_internal_error_result, BotError, InternalError,
     UserError,
 };
-use crate::bot::{BotExt, RequestContext};
+use crate::bot::{TelegramExt, RequestContext};
 use crate::database::{self, min_max, DialogState, ReportReason, User};
 use crate::database::{Database, Sticker, StickerSet};
 use crate::fmetrics::TracedMessage;
@@ -152,13 +153,13 @@ pub async fn get_last_input_match_list_and_other_input_closest_matches(
 }
 
 #[tracing::instrument(skip(q, request_context))]
-async fn search_tags_for_sticker_set(
+async fn search_tags_for_sticker_set<E: Env>(
     current_offset: QueryPage,
     tags: Vec<Vec<String>>,
     operation: SetOperation,
     set_name: StickerSetId,
     q: InlineQuery,
-    request_context: RequestContext,
+    request_context: RequestContext<E>,
 ) -> Result<(), BotError> {
     // TODO: suggested tags for untag operation should only contain tags that the set contains
     let (other_tags, suggested_tags) = get_last_input_match_list_and_other_input_closest_matches(
@@ -215,12 +216,12 @@ fn require_some_results(
 }
 
 #[tracing::instrument(skip(q, request_context))]
-async fn search_tags_for_sticker(
+async fn search_tags_for_sticker<E: Env>(
     current_offset: QueryPage,
     tags: Vec<Vec<String>>,
     unique_id: StickerId,
     q: InlineQuery,
-    request_context: RequestContext,
+    request_context: RequestContext<E>,
 ) -> Result<(), BotError> {
     let sticker_tags = request_context
         .database
@@ -362,13 +363,13 @@ pub async fn query_stickers(
 }
 
 #[tracing::instrument(skip(query, q, request_context))]
-async fn handle_similar_sticker_query(
+async fn handle_similar_sticker_query<E: Env>(
     current_offset: QueryPage,
     query: InlineQueryData,
     sticker_unique_id: StickerId,
     aspect: SimilarityAspect,
     q: InlineQuery,
-    request_context: RequestContext,
+    request_context: RequestContext<E>,
 ) -> Result<(), BotError> {
     // TODO: cache?
     // TODO: blacklist?
@@ -406,12 +407,12 @@ async fn handle_similar_sticker_query(
 }
 
 #[tracing::instrument(skip(request_context, q))]
-async fn search_stickers(
+async fn search_stickers<E: Env>(
     current_offset: QueryPage,
     tags: Vec<String>,
     emoji: Vec<Emoji>,
     q: InlineQuery,
-    request_context: RequestContext,
+    request_context: RequestContext<E>,
 ) -> Result<(), BotError> {
     let stickers = query_stickers(
         tags,
@@ -456,11 +457,11 @@ async fn search_stickers(
 }
 
 #[tracing::instrument(skip(q, request_context))]
-async fn search_tags_for_blacklist(
+async fn search_tags_for_blacklist<E: Env>(
     current_offset: QueryPage,
     tags: Vec<String>,
     q: InlineQuery,
-    request_context: RequestContext,
+    request_context: RequestContext<E>,
 ) -> Result<(), BotError> {
     let blacklist = &request_context.user.blacklist;
     let suggested_tags = request_context.tag_manager.find_tags(&tags).await?;
@@ -493,12 +494,12 @@ async fn search_tags_for_blacklist(
 }
 
 #[tracing::instrument(skip(q, request_context))]
-async fn handle_continuous_tag_query(
+async fn handle_continuous_tag_query<E: Env>(
     current_offset: QueryPage,
     tags: Vec<Vec<String>>,
     operation: SetOperation,
     q: InlineQuery,
-    request_context: RequestContext,
+    request_context: RequestContext<E>,
 ) -> Result<(), BotError> {
     let (other_tags, suggested_tags) = get_last_input_match_list_and_other_input_closest_matches(
         tags,
@@ -542,9 +543,9 @@ async fn handle_continuous_tag_query(
 }
 
 #[tracing::instrument(skip(request_context))]
-pub async fn inline_query_handler_wrapper(
+pub async fn inline_query_handler_wrapper<E: Env>(
     q: InlineQuery,
-    request_context: TracedMessage<RequestContext>,
+    request_context: TracedMessage<RequestContext<E>>,
 ) -> Result<(), ()> {
     let span = tracing::info_span!(
         parent: request_context.span, 
@@ -563,9 +564,9 @@ pub async fn inline_query_handler_wrapper(
 }
 
 #[tracing::instrument(skip(request_context, q), err(Debug))]
-pub async fn show_error(
+pub async fn show_error<E: Env>(
     q: InlineQuery,
-    request_context: RequestContext,
+    request_context: RequestContext<E>,
     error: BotError,
 ) -> Result<(), BotError> {
     let error = error.end_user_error();
@@ -605,9 +606,9 @@ pub async fn show_error(
 }
 
 #[tracing::instrument(skip(request_context, q), err(Debug))]
-pub async fn inline_query_handler(
+pub async fn inline_query_handler<E: Env>(
     q: InlineQuery,
-    request_context: RequestContext,
+    request_context: RequestContext<E>,
 ) -> Result<(), BotError> {
     let in_bot_chat = q.chat_type.unwrap_or(teloxide::types::ChatType::Sender)
         == teloxide::types::ChatType::Sender;
@@ -697,11 +698,11 @@ pub async fn inline_query_handler(
 }
 
 #[tracing::instrument(skip(q, request_context))]
-async fn handle_sticker_contained_query(
+async fn handle_sticker_contained_query<E: Env>(
     current_offset: QueryPage,
     sticker_id: StickerId,
     q: InlineQuery,
-    request_context: RequestContext,
+    request_context: RequestContext<E>,
 ) -> Result<(), BotError> {
     let file = request_context
         .database
@@ -741,11 +742,11 @@ async fn handle_sticker_contained_query(
 }
 
 #[tracing::instrument(skip(q, request_context))]
-async fn handle_all_set_tags(
+async fn handle_all_set_tags<E: Env>(
     current_offset: QueryPage,
     sticker_id: StickerId,
     q: InlineQuery,
-    request_context: RequestContext,
+    request_context: RequestContext<E>,
 ) -> Result<(), BotError> {
     let set = request_context
         .database
@@ -783,11 +784,11 @@ async fn handle_all_set_tags(
 }
 
 #[tracing::instrument(skip(q, request_context))]
-async fn handle_overlapping_sets(
+async fn handle_overlapping_sets<E: Env>(
     current_offset: QueryPage,
     sticker_id: StickerId,
     q: InlineQuery,
-    request_context: RequestContext,
+    request_context: RequestContext<E>,
 ) -> Result<(), BotError> {
     let main_set = request_context
         .database
@@ -850,11 +851,11 @@ async fn handle_overlapping_sets(
 }
 
 #[tracing::instrument(skip(q, request_context))]
-async fn handle_embedding_query(
+async fn handle_embedding_query<E: Env>(
     current_offset: QueryPage,
     query: String,
     q: InlineQuery,
-    request_context: RequestContext,
+    request_context: RequestContext<E>,
 ) -> Result<(), BotError> {
     // TODO: cache?
     // TODO: blacklist?
@@ -862,7 +863,7 @@ async fn handle_embedding_query(
         request_context.database.clone(),
         query,
         request_context.vector_db,
-        request_context.config.clone(),
+        &request_context.services.inference,
         current_offset.page_size(),
         current_offset.skip(),
     )
@@ -904,10 +905,10 @@ async fn handle_embedding_query(
 }
 
 #[tracing::instrument(skip(q, request_context))]
-async fn handle_most_used_emojis(
+async fn handle_most_used_emojis<E: Env>(
     current_offset: QueryPage,
     q: InlineQuery,
-    request_context: RequestContext,
+    request_context: RequestContext<E>,
 ) -> Result<(), BotError> {
     let emojis = request_context
         .database
@@ -958,10 +959,10 @@ async fn handle_most_used_emojis(
 }
 
 #[tracing::instrument(skip(q, request_context))]
-async fn handle_most_duplicated_stickers(
+async fn handle_most_duplicated_stickers<E: Env>(
     current_offset: QueryPage,
     q: InlineQuery,
-    request_context: RequestContext,
+    request_context: RequestContext<E>,
 ) -> Result<(), BotError> {
     let stickers = request_context
         .database
@@ -996,10 +997,10 @@ async fn handle_most_duplicated_stickers(
 }
 
 #[tracing::instrument(skip(q, request_context))]
-async fn get_recommended_stickers_in_recommender_mode(
+async fn get_recommended_stickers_in_recommender_mode<E: Env>(
     current_offset: QueryPage,
     q: InlineQuery,
-    request_context: RequestContext,
+    request_context: RequestContext<E>,
 ) -> Result<(), BotError> {
     let (positive_sticker_id, negative_sticker_id) = match request_context.dialog_state() {
         DialogState::Normal | DialogState::ContinuousTag { .. } => {
@@ -1073,9 +1074,9 @@ async fn get_recommended_stickers_in_recommender_mode(
 }
 
 #[tracing::instrument(skip(request_context, q), err(Debug))]
-pub async fn handle_tag_creator(
+pub async fn handle_tag_creator<E: Env>(
     q: InlineQuery,
-    request_context: RequestContext,
+    request_context: RequestContext<E>,
     tag_id: String,
     kind: TagKind,
 ) -> Result<(), BotError> {
@@ -1149,12 +1150,12 @@ pub async fn handle_tag_creator(
 }
 
 #[tracing::instrument(skip(q, request_context))]
-async fn handle_user_sets(
+async fn handle_user_sets<E: Env>(
     current_offset: QueryPage,
     sticker_id: StickerId,
     set_title: Option<String>,
     q: InlineQuery,
-    request_context: RequestContext,
+    request_context: RequestContext<E>,
 ) -> Result<(), BotError> {
     let sets = request_context
         .database
@@ -1184,12 +1185,6 @@ async fn handle_user_sets(
 
     let mut articles = vec![];
     for set in sets {
-        if !request_context.services.import.is_busy() {
-            request_context
-                .services.import
-                .queue_sticker_set_import(&set.id, false, Some(request_context.user_id()), None)
-                .await;
-        }
         // TODO: use futuresunordered
         let url = format!(
             "https://fuzzle-bot.avoonix.com/thumbnails/sticker-set/{}/image.png",
@@ -1273,11 +1268,11 @@ async fn handle_user_sets(
 }
 
 #[tracing::instrument(skip(q, request_context))]
-async fn handle_stickers_by_date(
+async fn handle_stickers_by_date<E: Env>(
     current_offset: QueryPage,
     sticker_id: StickerId,
     q: InlineQuery,
-    request_context: RequestContext,
+    request_context: RequestContext<E>,
 ) -> Result<(), BotError> {
     let set = request_context
         .database
@@ -1325,11 +1320,11 @@ async fn handle_stickers_by_date(
 }
 
 #[tracing::instrument(skip(q, request_context))]
-async fn get_all_sticker_sets_owned_by_a_user(
+async fn get_all_sticker_sets_owned_by_a_user<E: Env>(
     current_offset: QueryPage,
     user_id: i64,
     q: InlineQuery,
-    request_context: RequestContext,
+    request_context: RequestContext<E>,
 ) -> Result<(), BotError> {
     let sets = request_context
         .database
@@ -1364,10 +1359,10 @@ async fn get_all_sticker_sets_owned_by_a_user(
 }
 
 #[tracing::instrument(skip(q, request_context))]
-async fn handle_top_owners(
+async fn handle_top_owners<E: Env>(
     current_offset: QueryPage,
     q: InlineQuery,
-    request_context: RequestContext,
+    request_context: RequestContext<E>,
 ) -> Result<(), BotError> {
     let stats = request_context
         .database
@@ -1422,11 +1417,11 @@ async fn handle_top_owners(
 }
 
 #[tracing::instrument(skip(q, request_context))]
-async fn handle_report(
+async fn handle_report<E: Env>(
     current_offset: QueryPage,
     set_id: StickerSetId,
     q: InlineQuery,
-    request_context: RequestContext,
+    request_context: RequestContext<E>,
 ) -> Result<(), BotError> {
     let reasons = [ReportReason::NotFurry, ReportReason::Other];
     let reasons = reasons
@@ -1458,10 +1453,10 @@ async fn handle_report(
 }
 
 #[tracing::instrument(skip(q, request_context))]
-async fn list_all_sets(
+async fn list_all_sets<E: Env>(
     current_offset: QueryPage,
     q: InlineQuery,
-    request_context: RequestContext,
+    request_context: RequestContext<E>,
 ) -> Result<(), BotError> {
     let sets = request_context
         .database

@@ -5,13 +5,12 @@ use std::{
     path::PathBuf,
     sync::{Mutex, PoisonError},
 };
-use teloxide::{net::Download, requests::Requester};
 use tokio::{
     fs::{create_dir_all, try_exists, File},
     io::{AsyncReadExt, AsyncWriteExt},
 };
 
-use crate::{bot::{Bot, BotError, InternalError}, util::StickerFileId};
+use crate::{bot::{BotError, InternalError, Telegram}, util::StickerFileId};
 
 #[derive(Debug, Clone, Copy)]
 pub enum FileKind {
@@ -39,21 +38,16 @@ impl From<&str> for FileKind {
     }
 }
 
-#[tracing::instrument(skip(bot))]
-pub async fn fetch_sticker_file(
+#[tracing::instrument(skip(telegram))]
+pub async fn fetch_sticker_file<E: env::Env>(
     telegram_file_identifier: String,
-    bot: Bot,
-) -> Result<(Vec<u8>, teloxide::types::File), InternalError> {
-    let file = bot.get_file(telegram_file_identifier).await?;
-    let mut buf = Vec::new();
-    bot.download_file(&file.path, &mut buf).await?;
-    if buf.len() == file.size as usize {
-        Ok((buf, file))
-    } else {
-        Err(anyhow::anyhow!(
-            "file size mismatch: {} != {}",
-            buf.len(),
-            file.size
-        ))?
+    telegram: &Telegram<E>,
+) -> Result<(Vec<u8>, telegram::File), InternalError> {
+    let file = telegram.get_file(telegram_file_identifier).await?;
+    let path = file.file_path.as_deref().ok_or_else(|| anyhow::anyhow!("file {} has no path", file.file_id))?;
+    let buf = telegram.download(path).await?.to_vec();
+    match file.file_size {
+        Some(size) if buf.len() as u64 != size => Err(anyhow::anyhow!("file size mismatch: {} != {size}", buf.len()))?,
+        _ => Ok((buf, file)),
     }
 }

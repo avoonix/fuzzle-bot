@@ -1,3 +1,4 @@
+use env::Env;
 use chrono::NaiveDateTime;
 use itertools::Itertools;
 
@@ -12,14 +13,14 @@ use crate::{
 };
 
 #[derive(Clone)]
-pub struct SimilarityService {
+pub struct SimilarityService<E: Env> {
     database: Database,
     vector_db: VectorDatabase,
-    import: ImportService,
+    import: ImportService<E>,
 }
 
-impl SimilarityService {
-    pub fn new(database: Database, vector_db: VectorDatabase, import: ImportService) -> Self {
+impl<E: Env> SimilarityService<E> {
+    pub fn new(database: Database, vector_db: VectorDatabase, import: ImportService<E>) -> Self {
         Self {
             database,
             vector_db,
@@ -59,11 +60,7 @@ impl SimilarityService {
             Some(hashes) => hashes,
             None => {
                 // dispatch in background - otherwise the query would take too long if the set is large
-                if !self.import.is_busy() {
-                    self.import
-                        .queue_sticker_set_import(&sticker.sticker_set_id, false, None, None)
-                        .await;
-                }
+                self.import.refetch_if_stale(&sticker.sticker_set_id, None).await?;
                 return Err(UserError::VectorNotFound.into());
             }
         };

@@ -6,7 +6,7 @@ use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    bot::{Bot, InternalError},
+    bot::{InternalError, Telegram},
     database::{
 Database, MergeStatus, StickerType
     },
@@ -37,23 +37,23 @@ pub struct StickerMergeInfo {
 
 use super::download::fetch_sticker_file;
 
-#[tracing::instrument(skip(database, bot), err(Debug))]
-async fn get_sticker_file(
+#[tracing::instrument(skip(database, telegram), err(Debug))]
+async fn get_sticker_file<E: env::Env>(
     database: Database,
-    bot: Bot,
+    telegram: &Telegram<E>,
     sticker_id: &StickerId,
 ) -> Result<Vec<u8>, InternalError> {
     let sticker_a = database.get_sticker_by_id(sticker_id).await?.required()?;
-    let (buf, _) = fetch_sticker_file(sticker_a.telegram_file_identifier.clone(), bot.clone()).await?;
+    let (buf, _) = fetch_sticker_file(sticker_a.telegram_file_identifier.clone(), telegram).await?;
     Ok(buf)
 }
 
-#[tracing::instrument(skip(database, vector_db, bot))]
-pub async fn automerge(
+#[tracing::instrument(skip(database, vector_db, telegram))]
+pub async fn automerge<E: env::Env>(
     sticker_id: &StickerId,
     database: Database,
     vector_db: VectorDatabase,
-    bot: Bot,
+    telegram: &Telegram<E>,
 ) -> Result<(), InternalError> {
     let sticker = database.get_sticker_by_id(sticker_id).await?.required()?;
     let similar_sticker_file_hashes_1 = vector_db
@@ -117,7 +117,7 @@ pub async fn automerge(
         return Ok(());
     }
 
-    let buf_a = get_sticker_file(database.clone(), bot.clone(), sticker_id).await?;
+    let buf_a = get_sticker_file(database.clone(), telegram, sticker_id).await?;
     let Some(sticker_a_file) = database.get_sticker_file_by_sticker_id(sticker_id).await? else {
         return Ok(());
     };
@@ -133,7 +133,7 @@ pub async fn automerge(
         if sticker_b_file.sticker_type != StickerType::Static || sticker_a_file.id == sticker_b_file.id {
             continue;
         }
-        let buf_b = get_sticker_file(database.clone(), bot.clone(), &sticker_id_b).await?;
+        let buf_b = get_sticker_file(database.clone(), telegram, &sticker_id_b).await?;
         let buf_a = buf_a.clone();
         
 

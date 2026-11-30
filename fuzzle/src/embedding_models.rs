@@ -39,3 +39,4 @@ pub const BANS: EmbeddingModel = CLIP_L;
 pub const DUPLICATES: EmbeddingModel = CLIP_L;
 pub const TAG_SUGGESTIONS: EmbeddingModel = CLIP_L;
 pub const ACTIVE: &[EmbeddingModel] = &[CLIP_L, SIGLIP2_SO400M];
+pub const QDRANT_SERVER: EmbeddingModel = CLIP_L;

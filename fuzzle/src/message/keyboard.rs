@@ -14,7 +14,8 @@ use crate::{
 };
 use chrono::NaiveDateTime;
 use itertools::Itertools;
-use teloxide::types::{InlineKeyboardButton, InlineKeyboardMarkup, LoginUrl, UserId};
+use telegram::{InlineKeyboardButton, InlineKeyboardMarkup};
+use teloxide::types::UserId;
 use url::Url;
 
 use super::PrivacyPolicy;
@@ -25,6 +26,7 @@ impl Keyboard {
     #[must_use]
     pub fn tagging(
         current_tags: &[String],
+        public_tags: &[String],
         sticker_unique_id: &StickerId,
         suggested_tags: &[String],
         tagging_locked: bool,
@@ -69,6 +71,7 @@ impl Keyboard {
                     button_layout_to_keyboard_layout(
                         button_layout,
                         current_tags,
+                        public_tags,
                         sticker_unique_id,
                         tag_manager,
                     )?,
@@ -129,6 +132,7 @@ impl Keyboard {
             button_layout_to_keyboard_layout(
                 button_layout,
                 current_tags,
+                public_tags,
                 sticker_unique_id,
                 tag_manager,
             )?,
@@ -735,12 +739,7 @@ impl Keyboard {
     pub fn ui(domain_name: String) -> Result<InlineKeyboardMarkup, InternalError> {
         Ok(InlineKeyboardMarkup::new([[InlineKeyboardButton::login(
             "Open",
-            LoginUrl {
-                url: Url::parse(&format!("https://{domain_name}/login"))?,
-                forward_text: None,
-                bot_username: None,
-                request_write_access: None,
-            },
+            Url::parse(&format!("https://{domain_name}/login"))?,
         )]]))
     }
 
@@ -1196,6 +1195,7 @@ fn set_button(set_id: &StickerSetId) -> Result<InlineKeyboardButton, InternalErr
 fn button_layout_to_keyboard_layout(
     button_layout: Vec<Vec<String>>,
     current_tags: &[String],
+    public_tags: &[String],
     sticker_unique_id: &StickerId,
     tag_manager: TagManagerService,
 ) -> Result<Vec<Vec<InlineKeyboardButton>>, InternalError> {
@@ -1203,7 +1203,7 @@ fn button_layout_to_keyboard_layout(
         .iter()
         .map(|row| {
             row.iter()
-                .map(|tag| tag_to_button(tag, current_tags, sticker_unique_id, tag_manager.clone()))
+                .map(|tag| tag_to_button(tag, current_tags, public_tags, sticker_unique_id, tag_manager.clone()))
                 .collect_vec()
         })
         .collect_vec();
@@ -1213,6 +1213,7 @@ fn button_layout_to_keyboard_layout(
 fn tag_to_button(
     tag: &str,
     current_tags: &[String],
+    public_tags: &[String],
     sticker_unique_id: &StickerId,
     tag_manager: TagManagerService,
 ) -> InlineKeyboardButton {
@@ -1231,7 +1232,7 @@ fn tag_to_button(
     } else {
         tag.to_owned()
     };
-    InlineKeyboardButton::callback(text, callback_data.to_string())
+    InlineKeyboardButton::callback(text, callback_data.to_string()).primary(public_tags.contains(&tag.to_string()))
 }
 
 fn favorite_button(is_favorite: bool, sticker_id: &StickerId) -> InlineKeyboardButton {

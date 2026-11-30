@@ -74,7 +74,7 @@ pub fn setup_admin_server(
     lift_service: LiftService,
     // tag_worker: TagWorker,
     vector_db: VectorDatabase,
-    services: Services,
+    services: Services<env::RealEnv>,
 ) {
     tokio::spawn(async move {
         let addr = config.admin_http_listen_address.clone();

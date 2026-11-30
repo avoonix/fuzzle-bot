@@ -123,8 +123,9 @@ qdrant-client = { version = "1.20.0" }
 uuid = { version = "1.20.0", features = ["v5"] }
 duplicate_detector = { path = "../duplicate_detector" }
 env = { path = "../env" }
+bytes = "1"
 e621 = { path = "../e621" }
-prost = "0.14.3"
+telegram = { path = "../telegram" }
 config = { version = "0.15.19", default-features = false, features = ["json"] }
 enum-primitive-derive = "0.3.0"
 num-traits = "0.2.19"
@@ -133,7 +134,6 @@ rust-embed = "8.11.0"
 mime_guess = "2.0.5"
 maud = { version = "0.27.0", features = ["actix-web"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "registry"] }
-tonic = { version = "0.14", features = []}
 tracing-actix-web = { version = "0.7" }
 opentelemetry = "0.33"
 opentelemetry-otlp = { version = "0.33", features = ["grpc-tonic", "http-proto", "reqwest-client"] }
@@ -151,7 +151,6 @@ metrics-util = "0.20.1"
 scc = "3.5.4"
 portable-atomic = { version = "1.13.1", features = ["float"] }
 pyroscope = { version = "2", features = ["backend-pprof-rs"] }
-tonic-prost = "0.14.3"
 deadpool-diesel = { version = "0.7", features = ["sqlite", "tracing"] }
 deadpool = { version = "0.13", features = ["rt_tokio_1"] }
 
@@ -159,7 +158,8 @@ deadpool = { version = "0.13", features = ["rt_tokio_1"] }
 
 
 
-[build-dependencies]
-tonic-prost-build = "0.14.3"
+
+[dev-dependencies]
+env = { path = "../env", features = ["testing"] }
 
 # the docker build script will add the bin-target-triple option below this line

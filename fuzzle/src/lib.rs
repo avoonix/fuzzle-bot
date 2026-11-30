@@ -16,9 +16,13 @@ mod fmetrics;
 mod services;
 mod embedding_models;
 
-pub use bot::{Config, UpdateListener};
+pub use bot::{BotDeps, Config, UpdateListener, handle_update};
+pub use qdrant::VectorDatabase;
 pub use fmetrics::setup_observability;
-pub use background_tasks::TagManagerService;
-pub use database::Database;
-pub use tags::{Category, TagSync, TagSyncError};
+pub use background_tasks::{TagManagerService, discover_step};
+pub use database::{Database, Priority};
+pub use tags::{Category, TagSync, TagSyncError, votes};
+pub use teloxide::types::Update;
 pub use util::StickerFileId;
+pub use services::EmbedStep;
+pub use embedding_models::QDRANT_SERVER;

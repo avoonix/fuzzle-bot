@@ -10,9 +10,9 @@ pub struct Config {
     pub cache_dir_path: String,
     pub db_file_path: String,
 
-    pub periodic_refetch_batch_size: u64,
     pub e621_min_post_count: i64,
     pub e621_min_post_count_character: i64,
+    pub public_tag_min_votes: i64,
 
     pub bot_display_name: String, // TODO: use this instead of hardcoding
     pub greeting_sticker_id: Option<StickerId>,
@@ -20,8 +20,8 @@ pub struct Config {
     pub is_readonly: bool,
 
     pub vector_db_url: String,
-    pub inference_url: String,
-    pub external_telegram_service_base_url: String,
+    pub inference_url: Option<String>,
+    pub external_telegram_service_base_url: Option<String>,
 
     pub domain_name: String,
     pub http_listen_address: String,
@@ -29,6 +29,7 @@ pub struct Config {
 
     pub admin_telegram_user_id: u64,
     pub telegram_bot_token: String,
+    pub telegram_api_url: String,
     pub telegram_bot_username: String,
 }
 

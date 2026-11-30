@@ -91,7 +91,18 @@ diesel::table! {
     sticker_file_tag (sticker_file_id, tag) {
         sticker_file_id -> Text,
         tag -> Text,
-        added_by_user_id -> Nullable<BigInt>,
+        created_at -> Timestamp,
+    }
+}
+
+diesel::table! {
+    use crate::database::sqlite_mapping::*;
+
+    sticker_file_tag_vote (sticker_file_id, tag, user_id) {
+        sticker_file_id -> Text,
+        tag -> Text,
+        user_id -> Nullable<BigInt>,
+        vote -> BigInt,
         created_at -> Timestamp,
     }
 }
@@ -183,7 +194,8 @@ diesel::joinable!(sticker -> sticker_file (sticker_file_id));
 diesel::joinable!(sticker -> sticker_set (sticker_set_id));
 diesel::joinable!(sticker_file -> user (tags_locked_by_user_id));
 diesel::joinable!(sticker_file_tag -> sticker_file (sticker_file_id));
-diesel::joinable!(sticker_file_tag -> user (added_by_user_id));
+diesel::joinable!(sticker_file_tag_vote -> sticker_file (sticker_file_id));
+diesel::joinable!(sticker_file_tag_vote -> user (user_id));
 diesel::joinable!(sticker_file_tag_history -> sticker_file (sticker_file_id));
 diesel::joinable!(sticker_set -> user (added_by_user_id));
 diesel::joinable!(sticker_user -> sticker (sticker_id));
@@ -200,6 +212,7 @@ diesel::allow_tables_to_appear_in_same_query!(
     sticker_file,
     sticker_file_tag,
     sticker_file_tag_history,
+    sticker_file_tag_vote,
     sticker_set,
     sticker_user,
     tag,

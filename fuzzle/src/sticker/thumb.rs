@@ -4,16 +4,16 @@ use futures::{stream::FuturesUnordered, FutureExt};
 use image::{GenericImage, ImageBuffer, Rgba};
 use itertools::Itertools;
 
-use crate::{bot::{Bot, BotError}, database::StickerFile, Config};
+use crate::{bot::{BotError, Telegram}, database::StickerFile, Config};
 
 use super::fetch_sticker_file;
 
 
-#[tracing::instrument(skip(stickers, size, bot, config), err(Debug))]
-pub async fn create_sticker_thumbnail(
+#[tracing::instrument(skip(stickers, size, telegram, config), err(Debug))]
+pub async fn create_sticker_thumbnail<E: env::Env>(
     stickers: Vec<StickerFile>,
     size: u32,
-    bot: Bot,
+    telegram: &Telegram<E>,
     config: Arc<Config>,
 ) -> Result<Vec<u8>, BotError> {
     let stickers = stickers
@@ -26,7 +26,7 @@ pub async fn create_sticker_thumbnail(
         .iter()
         .take(grid_size * grid_size)
         .map(|thumbnail_file_id| {
-            Box::pin(fetch_sticker_file( thumbnail_file_id.clone(), bot.clone()))
+            Box::pin(fetch_sticker_file(thumbnail_file_id.clone(), telegram))
         })
         .collect();
     let thumb_size = size / grid_size as u32;

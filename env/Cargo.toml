@@ -10,3 +10,10 @@ chrono = "0.4.43"
 rand = "0.10"
 reqwest = { version = "0.13.1", default-features = false, features = ["rustls"] }
 thiserror = "2.0.18"
+tokio = { version = "1.49.0", features = ["time"] }
+
+[features]
+testing = []
+
+[dev-dependencies]
+tokio = { version = "1.49.0", features = ["macros", "rt"] }

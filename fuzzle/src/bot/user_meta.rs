@@ -1,3 +1,4 @@
+use env::Env;
 use std::sync::Arc;
 
 use crate::background_tasks::{TagManagerService, LiftService};
@@ -11,19 +12,13 @@ use teloxide::prelude::*;
 use teloxide::types::ChatKind;
 use tracing::Instrument;
 
-use super::{Bot, BotError, RequestContext};
+use super::{Bot, BotDeps, BotError, RequestContext};
 
 // TODO: this should be refactored; we dont need that many separate service structs
-pub async fn handle_incoming_telegram_update(
+pub async fn handle_incoming_telegram_update<E: Env>(
     update: Update,
-    config: Arc<Config>,
-    database: Database,
-    tag_manager: TagManagerService,
-    bot: Bot,
-    lift_service: LiftService,
-    vector_db: VectorDatabase,
-    services: Services,
-) -> Option<TracedMessage<RequestContext>> {
+    deps: BotDeps<E>,
+) -> Option<TracedMessage<RequestContext<E>>> {
     let root_span = tracing::info_span!("handle_incoming_telegram_update");
     let span = tracing::info_span!(
         parent: root_span.clone(),
@@ -32,22 +27,23 @@ pub async fn handle_incoming_telegram_update(
     async move {
         match get_user(
             update.clone(),
-            config.clone(),
-            database.clone(),
-            bot.clone(),
+            deps.config.clone(),
+            deps.database.clone(),
+            deps.bot.clone(),
         )
         .await
         {
             Ok(user) => Some(TracedMessage {
                 message: RequestContext {
-                    bot,
-                    config,
-                    database,
-                    tag_manager,
+                    bot: deps.bot,
+                    telegram: deps.telegram,
+                    config: deps.config,
+                    database: deps.database,
+                    tag_manager: deps.tag_manager,
                     user: Arc::new(user),
-                    lift: lift_service,
-                    vector_db,
-                    services,
+                    lift: deps.lift,
+                    vector_db: deps.vector_db,
+                    services: deps.services,
                 },
                 span: root_span,
             }),

@@ -1,3 +1,6 @@
+#[cfg(feature = "testing")]
+pub mod testing;
+
 use std::{future::Future, sync::Arc, time::Duration};
 
 use bytes::Bytes;
@@ -5,6 +8,29 @@ use chrono::{DateTime, Utc};
 
 pub struct Request {
     pub url: String,
+    pub headers: Vec<(&'static str, String)>,
+    pub body: Option<Body>,
+}
+
+pub struct Body {
+    pub content_type: &'static str,
+    pub bytes: Bytes,
+}
+
+impl Body {
+    pub const fn json(bytes: Bytes) -> Self {
+        Self { content_type: "application/json", bytes }
+    }
+}
+
+impl Request {
+    pub fn get(url: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            headers: vec![],
+            body: None,
+        }
+    }
 }
 
 pub struct Response {
@@ -26,6 +52,7 @@ pub trait Transport: Send + Sync + 'static {
 
 pub trait Clock: Send + Sync + 'static {
     fn now(&self) -> DateTime<Utc>;
+    fn sleep(&self, duration: Duration) -> impl Future<Output = ()> + Send;
 }
 
 pub trait Rng: Send + Sync + 'static {
@@ -48,9 +75,9 @@ pub struct RealEnv {
 }
 
 impl RealEnv {
-    pub fn new(user_agent: &str) -> Result<Self, reqwest::Error> {
+    pub fn new() -> Result<Self, reqwest::Error> {
         let client = reqwest::Client::builder()
-            .user_agent(user_agent)
+            .connect_timeout(Duration::from_secs(20))
             .timeout(Duration::from_mins(10))
             .build()?;
         Ok(Self {
@@ -83,10 +110,17 @@ impl Transport for ReqwestTransport {
             if err.is_timeout() {
                 TransportError::Timeout
             } else {
-                TransportError::Failed(err.to_string())
+                TransportError::Failed(err.without_url().to_string())
             }
         };
-        let response = self.0.get(request.url).send().await.map_err(map_err)?;
+        let mut builder = match request.body {
+            Some(body) => self.0.post(request.url).header("content-type", body.content_type).body(body.bytes),
+            None => self.0.get(request.url),
+        };
+        for (name, value) in request.headers {
+            builder = builder.header(name, value);
+        }
+        let response = builder.send().await.map_err(map_err)?;
         let status = response.status().as_u16();
         let body = response.bytes().await.map_err(map_err)?;
         Ok(Response { status, body })
@@ -99,6 +133,9 @@ impl Clock for SystemClock {
     fn now(&self) -> DateTime<Utc> {
         Utc::now()
     }
+    async fn sleep(&self, duration: Duration) {
+        tokio::time::sleep(duration).await;
+    }
 }
 
 pub struct OsRng;
@@ -106,5 +143,18 @@ pub struct OsRng;
 impl Rng for OsRng {
     fn next_u64(&self) -> u64 {
         rand::random()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn errors_leave_out_the_url_with_the_bot_token() {
+        let transport = &RealEnv::new().unwrap().transport;
+        let Err(error) = transport.send(Request::get("http://127.0.0.1:1/bot123:SECRET/sendMessage")).await else { panic!("port 1 answered") };
+        assert!(matches!(error, TransportError::Failed(_)));
+        assert!(!error.to_string().contains("SECRET"), "{error}");
     }
 }

@@ -10,7 +10,7 @@ mod sqlite_mapping;
 
 pub use error::*;
 pub use model::*;
-pub use queries::{Database, E621Checksums, TagSnapshot};
+pub use queries::{Database, E621Checksums, TagSnapshot, Job, JobKind, Priority, MAX_ATTEMPTS, retry_delay};
 pub use util::*;
 pub use export::*;
 pub use schema_model::*;

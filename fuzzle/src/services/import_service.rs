@@ -1,193 +1,276 @@
-use std::sync::{Arc, atomic::AtomicUsize};
+use env::{Clock, Env};
+use std::sync::Arc;
 
+use chrono::{NaiveDateTime, TimeDelta};
 use itertools::Itertools;
 use regex::Regex;
-use teloxide::{prelude::Requester, types::UserId};
-use tokio::{sync::mpsc::unbounded_channel, task};
+use teloxide::types::UserId;
+use tokio::task;
 use tracing::Instrument;
 
 use crate::{
     Config,
-    bot::{Bot, BotError, InternalError, UserError, report_periodic_task_error},
-    database::{BanReason, Database, DatabaseError, StickerType},
-    fmetrics::{TracedMessage, sample},
-    inference::image_to_clip_embedding,
+    bot::{BotError, InternalError, Telegram, UserError},
+    database::{BanReason, Database, DatabaseError, Job, JobKind, MAX_ATTEMPTS, Priority, StickerType, retry_delay},
+    embedding_models,
+    fmetrics::sample,
+    inference::Inference,
     qdrant::VectorDatabase,
     services::ExternalTelegramService,
-    sticker::{
-        Histogram, automerge, calculate_color_histogram, calculate_sticker_file_hash,
-        fetch_sticker_file,
-    },
-    util::{Emoji, FloatIteratorExt, Required, StickerFileId, StickerId, StickerSetId, decode_sticker_set_id, is_wrong_file_id_error},
+    sticker::{Histogram, automerge, calculate_color_histogram, calculate_sticker_file_hash, fetch_sticker_file},
+    util::{Emoji, FloatIteratorExt, StickerFileId, StickerId, StickerSetId, decode_sticker_set_id},
 };
 
 #[derive(Clone)]
-pub struct ImportService {
+pub struct ImportService<E: Env> {
+    env: E,
     database: Database,
     config: Arc<Config>,
-    bot: Bot,
+    telegram: Telegram<E>,
     vector_db: VectorDatabase,
-    tx: tokio::sync::mpsc::UnboundedSender<TracedMessage<StickerSetFetchRequest>>,
-    tg_service: ExternalTelegramService,
-    queue_len: Arc<AtomicUsize>,
+    tg_service: ExternalTelegramService<E>,
+    inference: Inference<E>,
 }
 
-struct StickerSetFetchRequest {
-    set_id: StickerSetId,
-    ignore_last_fetched: bool,
-    added_by_user_id: Option<UserId>,
-    numeric_set_id: Option<i64>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmbedStep {
+    Idle,
+    Ran,
+    Waiting,
 }
 
-impl ImportService {
-    #[tracing::instrument(skip(database, config, tg_service, bot, vector_db))]
+impl<E: Env> ImportService<E> {
     pub fn new(
+        env: E,
         database: Database,
         config: Arc<Config>,
-        bot: Bot,
+        telegram: Telegram<E>,
         vector_db: VectorDatabase,
-        tg_service: ExternalTelegramService,
+        tg_service: ExternalTelegramService<E>,
+        inference: Inference<E>,
     ) -> Self {
-        metrics::describe_gauge!(
-            "fuzzle_sticker_import_queue_length",
-            metrics::Unit::Count,
-            "Number of sticker sets in the import queue length"
-        );
-        let (tx, mut rx) = unbounded_channel();
-        let service = Self {
+        Self {
+            env,
             database,
             config,
-            bot,
+            telegram,
             vector_db,
-            tx,
             tg_service,
-            queue_len: Arc::new(0.into()),
-        };
-        {
-            let service = service.clone();
-            tokio::spawn(async move {
-                while let Some(received) = rx.recv().await {
-                    service.queue_len.store(rx.len(), std::sync::atomic::Ordering::Relaxed);
-                    metrics::gauge!("fuzzle_sticker_import_queue_length").set(rx.len() as f64);
-                    // let span = tracing::info_span!(
-                    //     parent: &received.span,
-                    //     "import_sticker_queue_iteration"
-                    // ); // TODO: reduce the number of operations and use the parent approach
-                    let span = tracing::info_span!("import_sticker_queue_iteration", custom.keep_trace = sample(0.01));
-                    span.follows_from(received.span);
-                    let service = service.clone();
-                    async move {
-                        let StickerSetFetchRequest {
-                            set_id,
-                            ignore_last_fetched,
-                            added_by_user_id,
-                            numeric_set_id,
-                        } = received.message;
-                        let result = service
-                            .import_all_stickers_from_set(
-                                &set_id,
-                                ignore_last_fetched,
-                                added_by_user_id,
-                                numeric_set_id,
-                            )
-                            .await;
-                        report_periodic_task_error(result);
-                    }
-                    .instrument(span)
-                    .await
-                }
-            });
+            inference,
         }
-        service
     }
 
-    #[tracing::instrument(skip(self))]
-    pub async fn queue_sticker_set_import(
-        &self,
-        set_id: &StickerSetId,
-        ignore_last_fetched: bool,
-        added_by_user_id: Option<UserId>,
-        numeric_set_id: Option<i64>,
-    ) {
-        self.tx
-            .send(TracedMessage {
-                message: StickerSetFetchRequest {
-                    set_id: set_id.clone(),
-                    ignore_last_fetched,
-                    added_by_user_id,
-                    numeric_set_id,
-                },
-                span: tracing::Span::current(),
-            })
-            .expect("channel must be open");
-    }
-
-    /// avoid adding already imported sticker sets to the queue if busy
-    pub fn is_busy(&self) -> bool {
-        self.queue_len.load(std::sync::atomic::Ordering::Relaxed) > 100
+    fn now(&self) -> NaiveDateTime {
+        self.env.clock().now().naive_utc()
     }
 
     #[tracing::instrument(skip(self), err(Debug))]
-    async fn import_all_stickers_from_set(
+    pub async fn queue_fetch(
         &self,
         set_id: &StickerSetId,
-        ignore_last_fetched: bool,
+        priority: Priority,
         user_id: Option<UserId>,
-        numeric_set_id: Option<i64>,
-    ) -> Result<(), InternalError> {
-        if !ignore_last_fetched {
-            let fetched_recently = self
-                .database
-                .get_sticker_set_by_id(&set_id)
-                .await?
-                .and_then(|set| set.last_fetched)
-                .map_or(false, |last_fetched| {
-                    let now = chrono::Utc::now().naive_utc();
-                    let time_since_last_fetch = now - last_fetched;
-                    time_since_last_fetch < chrono::Duration::hours(2)
-                });
-            if fetched_recently {
-                return Ok(());
+        telegram_pack_id: Option<i64>,
+    ) -> Result<(), DatabaseError> {
+        let user_id = user_id.map(|id| id.0 as i64);
+        self.database
+            .queue_job(JobKind::Fetch, set_id.to_string(), "", priority, user_id, telegram_pack_id, self.now())
+            .await
+    }
+
+    async fn queue_embed(&self, file_id: &StickerFileId, priority: Priority, user_id: Option<i64>) -> Result<(), DatabaseError> {
+        self.database
+            .queue_job(JobKind::Embed, file_id.to_string(), embedding_models::QDRANT_SERVER.id, priority, user_id, None, self.now())
+            .await
+    }
+
+    #[tracing::instrument(skip(self), err(Debug))]
+    pub async fn refetch_if_stale(&self, set_id: &StickerSetId, user_id: Option<UserId>) -> Result<(), DatabaseError> {
+        let last_fetched = self.database.get_sticker_set_by_id(set_id).await?.and_then(|set| set.last_fetched);
+        if last_fetched.is_none_or(|last| self.now() - last >= TimeDelta::days(1)) {
+            self.queue_fetch(set_id, Priority::Person, user_id, None).await?;
+        }
+        Ok(())
+    }
+
+    #[tracing::instrument(skip(self), err(Debug))]
+    pub async fn schedule_step(&self) -> Result<usize, DatabaseError> {
+        let queued = self.database.queue_due_refetches(self.now()).await?;
+        let counts = self.database.count_waiting_jobs().await?;
+        for (kind, name) in [(JobKind::Fetch, "fetch"), (JobKind::Embed, "embed")] {
+            for priority in 1..=4 {
+                let count = counts.iter().find(|c| c.0 == kind as i32 && c.1 == priority).map_or(0, |c| c.2);
+                metrics::gauge!("fuzzle_jobs_waiting", "kind" => name, "priority" => priority.to_string()).set(count as f64);
             }
         }
+        Ok(queued)
+    }
 
-        let set = self
-            .bot
-            .get_sticker_set(set_id.to_string())
-            .into_future()
-            .instrument(tracing::info_span!("telegram_bot_get_sticker_set"))
-            .await;
+    pub async fn fetch_step(&self) -> Result<bool, DatabaseError> {
+        if self.config.is_readonly {
+            return Ok(false);
+        }
+        let now = self.now();
+        let Some(job) = self.database.next_job(JobKind::Fetch, now).await? else {
+            return Ok(false);
+        };
+        let span = tracing::info_span!("fetch_job", set_id = job.target, priority = ?job.priority, custom.keep_trace = sample(0.01));
+        match self.fetch_set(&job).instrument(span).await {
+            Ok(()) => self.database.delete_job(job.id).await?,
+            Err(error) => self.retry_or_drop(&job, JobKind::Fetch, &error, now).await?,
+        }
+        Ok(true)
+    }
 
-        let set = match set {
+    pub async fn embed_step(&self) -> Result<EmbedStep, DatabaseError> {
+        let now = self.now();
+        let Some(job) = self.database.next_job(JobKind::Embed, now).await? else {
+            return Ok(EmbedStep::Idle);
+        };
+        let span = tracing::info_span!("embed_job", file_id = job.target, priority = ?job.priority, custom.keep_trace = sample(0.01));
+        match self.embed_file(&job).instrument(span).await {
+            Ok(()) => self.database.delete_job(job.id).await?,
+            Err(InternalError::Inference(error)) if error.is_waiting() => {
+                tracing::info!(%error, "embed jobs wait for the inference service");
+                return Ok(EmbedStep::Waiting);
+            }
+            Err(error) => self.retry_or_drop(&job, JobKind::Embed, &error, now).await?,
+        }
+        Ok(EmbedStep::Ran)
+    }
+
+    async fn retry_or_drop(&self, job: &Job, kind: JobKind, error: &InternalError, now: NaiveDateTime) -> Result<(), DatabaseError> {
+        let attempts = job.attempts + 1;
+        if attempts < MAX_ATTEMPTS {
+            tracing::warn!(?kind, target = job.target, attempts, %error, "job failed, retrying later");
+            return self.database.retry_job(job.id, attempts, now + retry_delay(attempts)).await;
+        }
+        tracing::error!(?kind, target = job.target, attempts, %error, "job dropped");
+        metrics::counter!("fuzzle_jobs_dropped_total", "kind" => format!("{kind:?}")).increment(1);
+        self.database.delete_job(job.id).await?;
+        if kind == JobKind::Fetch {
+            self.database.postpone_fetch(job.target.clone(), now).await?;
+        }
+        Ok(())
+    }
+
+    async fn fetch_set(&self, job: &Job) -> Result<(), InternalError> {
+        let set_id = StickerSetId::from(&job.target);
+        let set = match self.telegram.get_sticker_set(&job.target).await {
             Ok(set) => set,
-            // does not exist error
-            Err(teloxide::RequestError::Api(teloxide::ApiError::InvalidStickersSet)) => {
-                // sticker set has been deleted
-                self.database.delete_sticker_set(&set_id).await?; // TODO: due to case sensitivity, this might not actually delete the set
+            Err(e) if e.is_sticker_set_invalid() => {
+                // TODO: due to case sensitivity, this might not actually delete the set
+                self.database.delete_sticker_set(&set_id).await?;
                 return Ok(());
             }
-            Err(e) => {
-                return Err(e.into());
-            }
+            Err(e) => return Err(e.into()),
         };
-        let has_been_renamed = set_id.to_string() != set.name;
-        let set_id = &StickerSetId::from(&set.name);
+        let has_been_renamed = job.target != set.name;
+        let set_id = StickerSetId::from(&set.name);
         if !set.is_regular() {
-            self.database.delete_sticker_set(set_id).await?;
+            self.database.delete_sticker_set(&set_id).await?;
             return Ok(()); // ignore custom emojis as the bot is unable to send those
         }
-
         if has_been_renamed {
             tracing::info!("set with (almost) same name got recreated");
-            self.database
-                .upsert_sticker_set(set_id, user_id.map(|id| id.0 as i64))
-                .await?;
-            self.database.delete_sticker_set(set_id).await?;
+            self.database.upsert_sticker_set(&set_id, job.user_id).await?;
+            self.database.delete_sticker_set(&set_id).await?;
+        }
+        let changed = self.save_set(&set, job).await?;
+        self.database.set_fetched(set.name, changed, self.now()).await?;
+        Ok(())
+    }
+
+    /// true if changed
+    async fn save_set(&self, set: &telegram::StickerSet, job: &Job) -> Result<bool, InternalError> {
+        let set_id = StickerSetId::from(&set.name);
+        let before = self.database.get_sticker_set_by_id(&set_id).await?;
+        let mut changed = before.as_ref().is_none_or(|before| before.title.as_deref() != Some(&set.title));
+
+        self.database.upsert_sticker_set_with_title(&set_id, &set.title, job.user_id).await?;
+
+        if self.database.get_sticker_set_by_id(&set_id).await?.is_some_and(|set| set.created_by_user_id.is_none()) {
+            // TODO: also periodically check if the owner is still the same (one user could delete a pack and another could create a new one with the same name)
+            let numeric_set_id = match job.telegram_pack_id {
+                Some(id) => Some(id),
+                None => self.tg_service.get_sticker_pack_id(set.name.clone()).await.map(|r| r.telegram_pack_id),
+            };
+            if let Some(telegram_pack_id) = numeric_set_id {
+                let creator_id = decode_sticker_set_id(telegram_pack_id)?.owner_id;
+                self.database.upsert_sticker_set_with_creator(&set_id, creator_id, job.user_id).await?;
+            }
         }
 
-        self.fetch_sticker_set_and_save_to_db(set, user_id, numeric_set_id)
-            .await?;
+        let saved_stickers = self.database.get_all_stickers_in_set(&set_id).await?;
 
+        let re = Regex::new(r"(\W|^)@([_a-zA-Z0-9]+)\b").expect("static regex to compile");
+        for (_, [_, username]) in re.captures_iter(&set.title).map(|c| c.extract()) {
+            self.database.add_username(username).await?;
+        }
+
+        if self.config.is_readonly {
+            return Ok(changed);
+        }
+
+        for sticker in set.stickers.iter().filter(|s| saved_stickers.iter().all(|saved| *saved.id != s.file_unique_id)) {
+            changed = true;
+            self.import_new_sticker(sticker, &set_id, job).await?;
+        }
+        for saved in &saved_stickers {
+            let Some(s) = set.stickers.iter().find(|s| s.file_unique_id == *saved.id) else {
+                continue;
+            };
+            let emoji = s.emoji.as_ref().map(|e| Emoji::new_from_string_single(e).to_string_without_variant());
+            if emoji != saved.emoji {
+                changed = true;
+            }
+            if s.file_id != saved.telegram_file_identifier || emoji != saved.emoji {
+                // TODO: might be updated too frequently
+                self.database.update_sticker(saved.id.clone(), StickerFileId::from(&s.file_id), emoji).await?;
+                self.database.set_file_unavailable(saved.sticker_file_id.to_string(), false).await?;
+            }
+            let files = self.database.get_sticker_files_by_ids(&[saved.sticker_file_id.clone()]).await?;
+            match files.first() {
+                Some(file) if file.thumbnail_file_id.is_some() || s.thumbnail.is_none() => {}
+                Some(_) => {
+                    tracing::info!(set_id = %saved.sticker_set_id, "found previously non-imported thumbnail");
+                    self.import_new_sticker(s, &set_id, job).await?;
+                }
+                None => self.import_new_sticker(s, &set_id, job).await?,
+            }
+        }
+
+        for sticker in saved_stickers.iter().filter(|s| !set.stickers.iter().any(|s2| s2.file_unique_id == *s.id)) {
+            changed = true;
+            self.database.delete_sticker(&sticker.id).await?; // only deletes the sticker, not the file
+        }
+
+        let mut files = vec![];
+        for sticker in &saved_stickers {
+            if !self.database.is_file_unavailable(sticker.sticker_file_id.to_string()).await? {
+                files.push(sticker.sticker_file_id.clone());
+            }
+        }
+        match self.vector_db.find_missing_stickers(files).await {
+            Ok(missing) => {
+                for file_id in missing {
+                    self.queue_embed(&file_id, job.priority, job.user_id).await?;
+                }
+            }
+            Err(error) => tracing::warn!(%error, "skipping the check for files without a vector"),
+        }
+
+        self.possibly_auto_ban_set(&set_id, set.stickers.len()).await?;
+        Ok(changed)
+    }
+
+    async fn import_new_sticker(&self, sticker: &telegram::Sticker, set_id: &StickerSetId, job: &Job) -> Result<(), InternalError> {
+        match self.save_sticker(sticker, set_id).await {
+            Ok(file_id) => self.queue_embed(&file_id, job.priority, job.user_id).await?,
+            Err(InternalError::Telegram(e)) if e.is_wrong_file_id() => tracing::warn!("invalid file_id for a sticker, continuing"),
+            Err(InternalError::Database(DatabaseError::TryingToInsertRemovedSticker)) => tracing::info!("trying to insert removed sticker"),
+            Err(other) => return Err(other),
+        }
         Ok(())
     }
 
@@ -208,27 +291,15 @@ impl ImportService {
         added_by_user_id: UserId,
     ) -> Result<(), BotError> {
         // TODO: should be internal error
-        let set_id = sticker
-            .set_name
-            .clone()
-            .ok_or_else(|| UserError::StickerNotPartOfSet)?
-            .into();
+        let set_id = sticker.set_name.clone().ok_or(UserError::StickerNotPartOfSet)?.into();
         let sticker_id = StickerId::from(&sticker.file.unique_id);
 
         if !sticker.is_regular() {
             return Err(UserError::UnsupportedStickerType.into());
         }
 
-        let sticker_in_database = self
-            .database
-            .get_sticker_by_id(&sticker_id)
-            .await?
-            .is_some();
-        if sticker_in_database {
-            if !self.is_busy() {
-                self.queue_sticker_set_import(&set_id, false, Some(added_by_user_id), None)
-                    .await;
-            }
+        if self.database.get_sticker_by_id(&sticker_id).await?.is_some() {
+            self.refetch_if_stale(&set_id, Some(added_by_user_id)).await?;
             return Ok(());
         }
 
@@ -237,16 +308,10 @@ impl ImportService {
         }
 
         // sticker is not in database; ensure that the set exists before inserting the sticker
-        self.database
-            .upsert_sticker_set(&set_id, Some(added_by_user_id.0 as i64))
-            .await?;
+        self.database.upsert_sticker_set(&set_id, Some(added_by_user_id.0 as i64)).await?;
         tracing::info!("sticker not in database");
 
-        if self
-            .database
-            .is_sticker_banned(&sticker_id)
-            .await?
-        {
+        if self.database.is_sticker_banned(&sticker_id).await? {
             return Err(UserError::StickerBanned.into()); // TODO: handle this even further up?
         }
 
@@ -254,373 +319,118 @@ impl ImportService {
             return Ok(());
         }
 
-        self.fetch_sticker_and_save_to_db(sticker.clone(), set_id.clone())
-            .await?;
-
-        self.queue_sticker_set_import(&set_id, true, Some(added_by_user_id), None)
-            .await;
-
-        self.analyze_sticker_background(sticker_id.clone())
-            .await;
-
+        let file_id = self.save_sticker(&own_sticker(&sticker), &set_id).await?;
+        self.queue_embed(&file_id, Priority::Person, Some(added_by_user_id.0 as i64)).await?;
+        self.queue_fetch(&set_id, Priority::Person, Some(added_by_user_id), None).await?;
         Ok(())
-    }
-
-    #[tracing::instrument(skip(self))]
-    async fn analyze_sticker_background(&self, sticker_unique_id: StickerId) {
-        let service = self.clone();
-        let background_span =
-            tracing::info_span!(parent: tracing::Span::none(), "analyze_sticker_background_task");
-        background_span.follows_from(tracing::Span::current());
-        tokio::spawn(
-            async move {
-                let result = service
-                    .database
-                    .get_sticker_file_by_sticker_id(&sticker_unique_id)
-                    .await;
-                let file = match result {
-                    Ok(None) => return,
-                    Ok(Some(analysis)) => analysis,
-                    Err(err) => {
-                        tracing::error!("database error while getting file info: {err:?}");
-                        return;
-                    }
-                };
-                let result = service.vector_db.find_missing_stickers(vec![file.id]).await;
-                let missing = match result {
-                    Ok(missing) => missing,
-                    Err(err) => {
-                        tracing::error!("vector database error while getting missing files: {err}");
-                        return;
-                    }
-                };
-                if !missing.is_empty() {
-                    let result = service.analyze_sticker(sticker_unique_id).await;
-                    report_periodic_task_error(result);
-                }
-            }
-            .instrument(background_span),
-        );
     }
 
     #[tracing::instrument(skip(self, sticker))]
-    async fn fetch_sticker_and_save_to_db(
-        &self,
-        sticker: teloxide::types::Sticker,
-        set_name: StickerSetId,
-    ) -> Result<(), InternalError> {
-        let emoji = sticker.emoji.map(|e| Emoji::new_from_string_single(&e));
+    async fn save_sticker(&self, sticker: &telegram::Sticker, set_name: &StickerSetId) -> Result<StickerFileId, InternalError> {
+        let emoji = sticker.emoji.as_ref().map(Emoji::new_from_string_single);
 
-        let (buf, file) = fetch_sticker_file(sticker.file.id.clone(), self.bot.clone()).await?;
-        let thread_span =
-            tracing::info_span!("spawn_blocking_calculate_sticker_file_hash").or_current();
-        let file_hash =
-            task::spawn_blocking(move || thread_span.in_scope(|| calculate_sticker_file_hash(buf)))
-                .await??;
+        let (buf, _) = fetch_sticker_file(sticker.file_id.clone(), &self.telegram).await?;
+        let thread_span = tracing::info_span!("spawn_blocking_calculate_sticker_file_hash").or_current();
+        let file_hash = task::spawn_blocking(move || thread_span.in_scope(|| calculate_sticker_file_hash(buf))).await??;
 
-        let canonical_file_hash = self
-            .database
-            .find_canonical_sticker_file_id(&file_hash)
-            .await?;
+        let canonical_file_hash = self.database.find_canonical_sticker_file_id(&file_hash).await?;
 
+        let sticker_type = if sticker.is_animated {
+            StickerType::Animated
+        } else if sticker.is_video {
+            StickerType::Video
+        } else {
+            StickerType::Static
+        };
         self.database
-            .create_file(
-                &canonical_file_hash,
-                sticker.thumb.map(|thumb| thumb.file.id),
-                match sticker.format {
-                    teloxide::types::StickerFormat::Raster => crate::database::StickerType::Static,
-                    teloxide::types::StickerFormat::Animated => {
-                        crate::database::StickerType::Animated
-                    }
-                    teloxide::types::StickerFormat::Video => crate::database::StickerType::Video,
-                },
-            )
+            .create_file(&canonical_file_hash, sticker.thumbnail.as_ref().map(|t| t.file_id.clone()), sticker_type)
             .await?;
         self.database
             .create_sticker(
-                &sticker.file.unique_id.into(),
-                &StickerFileId::from(sticker.file.id),
+                &sticker.file_unique_id.clone().into(),
+                &StickerFileId::from(sticker.file_id.clone()),
                 emoji,
-                &set_name,
+                set_name,
                 &canonical_file_hash,
             )
             .await?;
-        Ok(())
+        Ok(canonical_file_hash)
     }
 
-    #[tracing::instrument(skip(self, set), fields(set.name = set.name))]
-    async fn fetch_sticker_set_and_save_to_db(
-        &self,
-        set: teloxide::types::StickerSet,
-        user_id: Option<UserId>,
-        numeric_set_id: Option<i64>,
-    ) -> Result<(), InternalError> {
-        // TODO: result should be how many stickers were added/removed/updated
-        let set_id = StickerSetId::from(&set.name);
-
-        self.database
-            .upsert_sticker_set_with_title(&set_id, &set.title, user_id.map(|id| id.0 as i64))
-            .await?;
-
-        if self
-            .database
-            .get_sticker_set_by_id(&set_id)
-            .await?
-            .is_some_and(|set| set.created_by_user_id.is_none())
-        {
-            // TODO: also periodically check if the owner is still the same (one user could delete a pack and another could create a new one with the same name)
-            let numeric_set_id = match numeric_set_id {
-                Some(numeric_set_id) => Some(numeric_set_id),
-                None => self
-                    .tg_service
-                    .get_sticker_pack_id(set.name.clone())
-                    .await
-                    .map(|r| r.telegram_pack_id),
-            };
-            if let Some(telegram_pack_id) = numeric_set_id {
-                let creator_id = decode_sticker_set_id(telegram_pack_id)?.owner_id;
-                self.database
-                    .upsert_sticker_set_with_creator(
-                        &set_id,
-                        creator_id,
-                        user_id.map(|id| id.0 as i64),
-                    )
-                    .await?;
-            }
-        }
-
-        let saved_stickers = self.database.get_all_stickers_in_set(&set_id).await?;
-
-        let re = Regex::new(r"(\W|^)@([_a-zA-Z0-9]+)\b").expect("static regex to compile");
-        for (_, [_, username]) in re.captures_iter(&set.title).map(|c| c.extract()) {
-            self.database.add_username(username).await?;
-        }
-
-        let all_saved_sticker_file_hashes = saved_stickers
-            .iter()
-            .map(|s| s.sticker_file_id.clone())
-            .collect_vec();
-        let missing_file_hashes = self
-            .vector_db
-            .find_missing_stickers(all_saved_sticker_file_hashes)
-            .await?;
-
-        let missing_sticker_ids = self
-            .database
-            .get_some_sticker_ids_for_sticker_file_ids(missing_file_hashes)
-            .await?;
-        for missing_sticker_id in missing_sticker_ids {
-            self.analyze_sticker(missing_sticker_id.sticker_id).await?;
-        }
-
-        //  let analysis = database.get_n_stickers_with_missing_analysis(n).await?;
-        //     let mut changed = false;
-        //     for analysis in analysis {
-        //         if analyze_sticker(analysis, database.clone(), bot.clone(), paths.clone(), vector_db.clone()).await? {
-        //             changed = true;
-        //         }
-        //     }
-
-        let stickers_not_in_database_yet = set.stickers.clone().into_iter().filter(|sticker| {
-            saved_stickers
-                .iter()
-                .all(|s| *s.id != sticker.file.unique_id)
-        });
-        // TODO: find out which stickers are missing embeddings; find out which stickers need to be updated (is_animated)?
-
-        if self.config.is_readonly {
+    async fn embed_file(&self, job: &Job) -> Result<(), InternalError> {
+        let file_id = StickerFileId::from(job.target.clone());
+        let Some(file) = self.database.get_sticker_files_by_ids(&[file_id.clone()]).await?.pop() else {
+            return Ok(());
+        };
+        let Some(sticker) = self.database.get_some_sticker_by_file_id(&file_id).await? else {
+            return Ok(());
+        };
+        if self.vector_db.find_missing_stickers(vec![file_id.clone()]).await?.is_empty() {
             return Ok(());
         }
-
-        // todo: tag animated?
-        for sticker in stickers_not_in_database_yet {
-            self.import_new_sticker(sticker, set.clone()).await?;
-        }
-        for sticker in saved_stickers.clone() {
-            let Some(s) = set.stickers.iter().find(|s| s.file.unique_id == *sticker.id) else {
-                continue;
-            };
-            if s.file.id != sticker.telegram_file_identifier {
-                // TODO: might be updated too frequently
-                self.database
-                    .update_sticker(sticker.id, StickerFileId::from(&s.file.id))
-                    .await?;
+        let source = if file.sticker_type == StickerType::Static {
+            Some(sticker.telegram_file_identifier.clone())
+        } else {
+            file.thumbnail_file_id.clone()
+        };
+        let Some(source) = source else {
+            tracing::warn!(%file_id, "no thumbnail to embed");
+            return Ok(self.database.set_file_unavailable(file_id.to_string(), true).await?);
+        };
+        let buf = match fetch_sticker_file(source, &self.telegram).await {
+            Err(InternalError::Telegram(e)) if e.is_wrong_file_id() => {
+                tracing::warn!(%file_id, "file unavailable, waiting for a new file id from the next refetch");
+                return Ok(self.database.set_file_unavailable(file_id.to_string(), true).await?);
             }
-            let files = self
-                .database
-                .get_sticker_files_by_ids(&[sticker.sticker_file_id])
-                .await?;
-            assert!(files.len() <= 1);
-            if let Some(file) = files.first() {
-                if file.thumbnail_file_id.is_none() && s.thumb.is_some() {
-                    tracing::info!(set_id = %sticker.sticker_set_id, "found previously non-imported thumbnail");
-                    self.import_new_sticker(s.clone(), set.clone()).await?;
-                }
-            } else {
-                self.import_new_sticker(s.clone(), set.clone()).await?;
-            }
+            result => result?.0,
+        };
+        let (histogram, vector) = self.embed_image(buf).await?;
+
+        if self.possibly_auto_ban_sticker(vector.clone(), &sticker.id, &sticker.sticker_set_id).await? {
+            let count = self.database.get_all_stickers_in_set(&sticker.sticker_set_id).await?.len();
+            self.possibly_auto_ban_set(&sticker.sticker_set_id, count).await?;
+            return Ok(());
         }
+        self.vector_db.insert_sticker(vector, histogram.into(), file_id).await?;
 
-        let deleted_stickers = saved_stickers
-            .iter()
-            .filter(|s| !set.stickers.iter().any(|s2| s2.file.unique_id == *s.id))
-            .collect_vec();
-
-        for sticker in deleted_stickers {
-            self.database.delete_sticker(&sticker.id).await?; // only deletes the sticker, not the file
-            // TODO: periodically clean up no longer referenced files
-        }
-
-        for sticker in set.stickers.iter().filter(|s| s.is_raster()) {
-            let result = automerge(
-                &StickerId::from(&sticker.file.unique_id),
-                self.database.clone(),
-                self.vector_db.clone(),
-                self.bot.clone(),
-            )
-            .await; // TODO: this might happen too frequently
-            match result {
-                Err(InternalError::UnexpectedNone { type_name }) => {
-                    tracing::warn!("a {type_name} is unexpectedly none");
-                }
+        if file.sticker_type == StickerType::Static {
+            // TODO: this might happen too frequently
+            match automerge(&sticker.id, self.database.clone(), self.vector_db.clone(), &self.telegram).await {
+                Err(InternalError::UnexpectedNone { type_name }) => tracing::warn!("a {type_name} is unexpectedly none"),
                 other => other?,
             }
         }
-
-        self.possibly_auto_ban_set(&set_id, set.stickers.len())
-            .await?;
-
-        self.database.update_last_fetched(set_id).await?;
-
         Ok(())
     }
 
-    async fn import_new_sticker(
-        &self,
-        sticker: teloxide::types::Sticker,
-        set: teloxide::types::StickerSet,
-    ) -> Result<(), InternalError> {
-        let set_id = StickerSetId::from(&set.name);
-
-        let result = self
-            .fetch_sticker_and_save_to_db(sticker.clone(), set_id.clone())
-            .await;
-
-        match result {
-            Err(InternalError::Teloxide(teloxide::RequestError::Api(api_err)))
-                if is_wrong_file_id_error(&api_err) =>
-            {
-                tracing::warn!("invalid file_id for a sticker, continuing");
-            }
-            Err(InternalError::Database(DatabaseError::TryingToInsertRemovedSticker)) => {
-                tracing::info!("trying to insert removed sticker")
-            }
-            Err(other) => {
-                if other.is_timeout_error() {
-                    tracing::warn!("sticker fetch timed out, continuing");
-                } else {
-                    return Err(other);
-                }
-            }
-            Ok(()) => {}
-        }
-
-        if let Err(err) = self.analyze_sticker(sticker.file.unique_id.into()).await {
-            tracing::error!(error = %err, "error during analyze");
-        }
-        if let Err(err) = self
-            .possibly_auto_ban_set(&set_id, set.stickers.len())
-            .await
-        {
-            tracing::error!(error = %err, "error during auto ban");
-        }
-        Ok(())
+    async fn embed_image(&self, buf: Vec<u8>) -> Result<(Histogram, Vec<f32>), InternalError> {
+        let bytes = bytes::Bytes::from(buf.clone());
+        let histogram = task::spawn_blocking(move || calculate_color_histogram(buf)).await??;
+        Ok((histogram, self.inference.image(&embedding_models::QDRANT_SERVER, bytes).await?))
     }
 
     #[tracing::instrument(skip(self), err(Debug))]
-    async fn get_clip_embedding(
+    async fn download_and_embed(
         &self,
         sticker_type: StickerType,
         telegram_file_identifier: &str,
         thumbnail_file_id: &Option<String>,
-    ) -> Result<(Histogram, Vec<f32>), InternalError> {
-        let buf = if sticker_type == StickerType::Static {
-            let (buf, _) =
-                fetch_sticker_file(telegram_file_identifier.to_string(), self.bot.clone()).await?; // this should always be an image
-            buf
+    ) -> Result<Vec<f32>, InternalError> {
+        let source = if sticker_type == StickerType::Static {
+            telegram_file_identifier.to_owned()
         } else {
-            let Some(thumbnail_file_id) = thumbnail_file_id else {
-                tracing::error!(
-                    "thumbnail file id does not exist but is required to get the embedding"
-                );
-                return Err(InternalError::OperationFailed);
-            };
-
-            let (buf, _) = fetch_sticker_file(thumbnail_file_id.clone(), self.bot.clone()).await?; // this should always be an image
-            buf
+            thumbnail_file_id
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("no thumbnail for {telegram_file_identifier}, needed for the embedding"))?
         };
-
-        let buf_2 = buf.clone();
-        let histogram =
-            tokio::task::spawn_blocking(move || calculate_color_histogram(buf)).await??;
-        Ok((
-            histogram,
-            image_to_clip_embedding(buf_2, self.config.inference_url.clone()).await?,
-        ))
+        let (buf, _) = fetch_sticker_file(source, &self.telegram).await?;
+        Ok(self.embed_image(buf).await?.1)
     }
 
     #[tracing::instrument(skip(self), err(Debug))]
-    async fn analyze_sticker(&self, sticker_unique_id: StickerId) -> Result<bool, InternalError> {
-        let file_info = self
-            .database
-            .get_sticker_file_by_sticker_id(&sticker_unique_id)
-            .await?;
-        let Some(file_info) = file_info else {
-            return Ok(false);
-        };
-        let sticker = self
-            .database
-            .get_sticker_by_id(&sticker_unique_id)
-            .await?
-            .required()?;
-        let (histogram, embedding) = self
-            .get_clip_embedding(
-                file_info.sticker_type,
-                &sticker.telegram_file_identifier,
-                &file_info.thumbnail_file_id,
-            )
-            .await?;
-
-        if self
-            .possibly_auto_ban_sticker(
-                embedding.clone(),
-                &sticker_unique_id,
-                &sticker.sticker_set_id,
-            )
-            .await?
-        {
-            return Ok(false);
-        }
-
-        self.vector_db
-            .insert_sticker(embedding, histogram.into(), file_info.id.clone())
-            .await?;
-
-        return Ok(true);
-    }
-
-    #[tracing::instrument(skip(self), err(Debug))]
-    async fn possibly_auto_ban_set(
-        &self,
-        sticker_set_id: &StickerSetId,
-        set_sticker_count: usize,
-    ) -> Result<bool, InternalError> {
-        let banned_sticker_count = self
-            .database
-            .get_banned_sticker_count_for_set_id(sticker_set_id)
-            .await?;
-        if banned_sticker_count > 20 || banned_sticker_count as f32 > set_sticker_count as f32 * 0.3
-        {
+    async fn possibly_auto_ban_set(&self, sticker_set_id: &StickerSetId, set_sticker_count: usize) -> Result<bool, InternalError> {
+        let banned_sticker_count = self.database.get_banned_sticker_count_for_set_id(sticker_set_id).await?;
+        if banned_sticker_count > 20 || banned_sticker_count as f32 > set_sticker_count as f32 * 0.3 {
             // more than 10 stickers banned or set consists of more than 30% of banned stickers
             self.ban_sticker_set(sticker_set_id).await?;
             return Ok(true);
@@ -648,16 +458,12 @@ impl ImportService {
         let Some(worst_score) = matches.iter().map(|m| m.score).fmin() else {
             return Ok(false);
         };
-        let best_regular_matches = self
-            .vector_db
-            .find_stickers_given_vector(clip_vector.clone(), 100, 0, Some(worst_score))
-            .await?;
+        let best_regular_matches = self.vector_db.find_stickers_given_vector(clip_vector.clone(), 100, 0, Some(worst_score)).await?;
         let best_regular_matches_len = best_regular_matches.len();
 
         let mut should_ban = false;
         for m in matches {
             if let Some(banned_sticker) = self.database.get_banned_sticker_by_sticker_file_id(&m.file_hash).await? {
-                // if m.score > 0.8 || m.score >= banned_sticker.clip_max_match_distance {
                 let score_banned_sticker = m.score;
                 // TODO: get rid of the magic number; goal is to not call this too often; also move the vector db call outside the loop?
 
@@ -668,20 +474,12 @@ impl ImportService {
                     if score_non_banned_sticker < score_banned_sticker {
                         continue;
                     }
-                    if let Some(matched_sticker) = self
-                        .database
-                        .get_some_sticker_by_file_id(&m.file_hash)
-                        .await?
-                    {
+                    if let Some(matched_sticker) = self.database.get_some_sticker_by_file_id(&m.file_hash).await? {
                         if matched_sticker.sticker_set_id != *sticker_set_id {
                             tracing::info!(%score_banned_sticker, %score_non_banned_sticker, %sticker_id, %m.file_hash, %sticker_set_id, "sparing sticker, good match from other set");
                             return Ok(false);
                         }
-                        let has_tags = !self
-                            .database
-                            .get_sticker_tags_by_file_id(&m.file_hash)
-                            .await?
-                            .is_empty();
+                        let has_tags = !self.database.get_sticker_tags_by_file_id(&m.file_hash).await?.is_empty();
                         if has_tags {
                             tracing::info!(%score_banned_sticker, %score_non_banned_sticker, %sticker_id, %m.file_hash, "sparing sticker, got match with tags");
                             return Ok(false);
@@ -693,12 +491,10 @@ impl ImportService {
                 tracing::info!(%banned_sticker.id, %banned_sticker.sticker_set_id, %score_banned_sticker, %best_regular_matches_len, %sticker_id, "sticker will be banned unless other matches are found");
                 should_ban = true;
             }
-            // }
         }
         if should_ban {
             tracing::info!(%sticker_id, "auto banning sticker");
-            self.ban_sticker(sticker_id, 0.95, crate::database::BanReason::Automatic)
-                .await?; // TODO: get rid of magic number
+            self.ban_sticker(sticker_id, 0.95, BanReason::Automatic).await?; // TODO: get rid of magic number
             return Ok(true);
         }
         Ok(false)
@@ -709,72 +505,40 @@ impl ImportService {
     pub async fn ban_sticker_set(&self, set_id: &StickerSetId) -> Result<(), DatabaseError> {
         let set = self.database.get_sticker_set_by_id(set_id).await?;
         self.database.delete_sticker_set(set_id).await?;
-        self.database
-            .ban_set(set_id, set.and_then(|set| set.added_by_user_id))
-            .await?;
+        self.database.ban_set(set_id, set.and_then(|set| set.added_by_user_id)).await?;
         Ok(())
     }
 
     #[tracing::instrument(skip(self), err(Debug))]
     pub async fn unban_sticker_set(&self, set_id: &StickerSetId) -> Result<(), DatabaseError> {
-        let original_adder = self.database.unban_set(&set_id).await?;
-        self.database
-            .upsert_sticker_set(&set_id, original_adder)
-            .await?;
-        self.queue_sticker_set_import(
-            &set_id,
-            true,
-            original_adder.map(|id| UserId(id as u64)),
-            None,
-        )
-        .await;
-        Ok(())
+        let original_adder = self.database.unban_set(set_id).await?;
+        self.database.upsert_sticker_set(set_id, original_adder).await?;
+        self.queue_fetch(set_id, Priority::Person, original_adder.map(|id| UserId(id as u64)), None).await
     }
 
     /// ban a sticker that already exists in the database
     #[tracing::instrument(skip(self), err(Debug))]
-    pub async fn ban_sticker(
-        &self,
-        sticker_id: &StickerId,
-        clip_max_match_distance: f32,
-        ban_reason: BanReason,
-    ) -> Result<(), InternalError> {
-        let Some(sticker_file) = self
+    pub async fn ban_sticker(&self, sticker_id: &StickerId, clip_max_match_distance: f32, ban_reason: BanReason) -> Result<(), InternalError> {
+        let sticker_file = self
             .database
             .get_sticker_file_by_sticker_id(sticker_id)
             .await?
-        else {
-            tracing::error!("missing sticker file");
-            return Err(InternalError::OperationFailed);
-        };
-        let Some(sticker) = self.database.get_sticker_by_id(sticker_id).await? else {
-            tracing::error!("missing sticker file");
-            return Err(InternalError::OperationFailed);
-        };
+            .ok_or_else(|| anyhow::anyhow!("sticker file of sticker {sticker_id} not found"))?;
+        let sticker = self
+            .database
+            .get_sticker_by_id(sticker_id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("sticker {sticker_id} not found"))?;
 
-        let clip_vector = self
-            .vector_db
-            .get_sticker_clip_vector(sticker.sticker_file_id.clone())
-            .await?;
-        let clip_vector = match clip_vector {
+        let clip_vector = match self.vector_db.get_sticker_clip_vector(sticker.sticker_file_id.clone()).await? {
             Some(v) => v,
             None => {
-                let (_, clip_vector) = self
-                    .get_clip_embedding(
-                        sticker_file.sticker_type,
-                        &sticker.telegram_file_identifier,
-                        &sticker_file.thumbnail_file_id,
-                    )
-                    .await?;
-                clip_vector
+                self.download_and_embed(sticker_file.sticker_type, &sticker.telegram_file_identifier, &sticker_file.thumbnail_file_id)
+                    .await?
             }
         };
-        self.vector_db
-            .insert_banned_sticker(clip_vector, sticker.sticker_file_id.clone())
-            .await?;
-        self.vector_db
-            .delete_stickers(vec![sticker.sticker_file_id.clone()])
-            .await?;
+        self.vector_db.insert_banned_sticker(clip_vector, sticker.sticker_file_id.clone()).await?;
+        self.vector_db.delete_stickers(vec![sticker.sticker_file_id.clone()]).await?;
 
         self.database.delete_sticker(sticker_id).await?;
         self.database
@@ -794,11 +558,19 @@ impl ImportService {
 
     pub async fn unban_sticker(&self, sticker_id: &StickerId) -> Result<(), InternalError> {
         let (set_id, sticker_file_id) = self.database.unban_sticker(sticker_id).await?;
-        self.vector_db
-            .delete_banned_stickers(vec![sticker_file_id.clone()])
-            .await?;
-        self.queue_sticker_set_import(&set_id, true, None, None)
-            .await;
+        self.vector_db.delete_banned_stickers(vec![sticker_file_id.clone()]).await?;
+        self.queue_fetch(&set_id, Priority::Person, None, None).await?;
         Ok(())
+    }
+}
+
+fn own_sticker(sticker: &teloxide::types::Sticker) -> telegram::Sticker {
+    telegram::Sticker {
+        file_id: sticker.file.id.clone(),
+        file_unique_id: sticker.file.unique_id.clone(),
+        is_animated: sticker.format == teloxide::types::StickerFormat::Animated,
+        is_video: sticker.format == teloxide::types::StickerFormat::Video,
+        thumbnail: sticker.thumb.as_ref().map(|thumb| telegram::PhotoSize { file_id: thumb.file.id.clone() }),
+        emoji: sticker.emoji.clone(),
     }
 }

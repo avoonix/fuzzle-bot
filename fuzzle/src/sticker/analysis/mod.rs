@@ -10,7 +10,7 @@ use qdrant_client::qdrant::Vector;
 use crate::{
     Config, bot::{
         Bot, BotError, InternalError, RequestContext, UserError, report_bot_error, report_internal_error_result, report_periodic_task_error
-    }, database::{Database, StickerType}, inference::{image_to_clip_embedding, text_to_clip_embedding}, util::Required
+    }, database::{Database, StickerType}, embedding_models, inference::Inference, util::Required
 };
 
 use crate::inline::SimilarityAspect;
@@ -22,15 +22,15 @@ pub use util::{cosine_similarity, vec_u8_to_f32};
 use crate::qdrant::StickerMatch;
 use crate::qdrant::VectorDatabase;
 
-pub async fn find_with_text_embedding(
+pub async fn find_with_text_embedding<E: env::Env>(
     database: Database,
     text: String,
     vector_db: VectorDatabase,
-    config: Arc<Config>,
+    inference: &Inference<E>,
     limit: usize,
     offset: usize,
 ) -> Result<(Vec<Match>, usize), BotError> {
-    let query_embedding = text_to_clip_embedding(text, config.inference_url.clone()).await?;
+    let query_embedding = inference.text(&embedding_models::FREE_TEXT_SEARCH, text).await?;
 
     let file_hashes = vector_db
         .find_stickers_given_vector(query_embedding.into(), limit as u64, offset as u64, None)

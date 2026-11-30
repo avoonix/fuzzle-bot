@@ -16,6 +16,9 @@ use crate::database::UserStats;
 use crate::util::Emoji;
 use crate::util::StickerFileId;
 use crate::util::StickerSetId;
+use crate::tags::votes::{self, Closure, Votes};
+use diesel::connection::SimpleConnection;
+use diesel::sql_types::Nullable;
 
 use super::sticker::max;
 use super::DatabaseError;
@@ -26,184 +29,95 @@ use super::super::schema::*;
 
 impl Database {
     #[tracing::instrument(skip(self), err(Debug))]
-    pub async fn tag_file(
+    pub async fn vote_on_files(
         &self,
-        file_id: &StickerFileId,
-        tag_names: &[String],
-        user: Option<i64>,
-    ) -> Result<(), DatabaseError> {
-        let file_id = file_id.to_string();
-        let tag_names = tag_names.to_vec();
-        self
-            .exec(move |conn| {
-                conn.immediate_transaction(|conn| {
-                    for tag in tag_names {
-                        let inserted = insert_into(sticker_file_tag::table)
-                            .values((
-                                sticker_file_tag::sticker_file_id.eq(&file_id),
-                                sticker_file_tag::tag.eq(tag),
-                                sticker_file_tag::added_by_user_id.eq(user),
-                            ))
-                            .on_conflict_do_nothing()
+        files: Vec<StickerFileId>,
+        add: Vec<String>,
+        remove: Vec<String>,
+        user: i64,
+    ) -> Result<usize, DatabaseError> {
+        let min_votes = self.public_tag_min_votes;
+        self.exec(move |conn| {
+            conn.immediate_transaction(|conn| {
+                let mut changed = vec![];
+                for file in &files {
+                    let before = load_votes(conn, file)?;
+                    let closure = load_closure(conn, before.keys().map(|(tag, _)| tag).chain(&add).chain(&remove))?;
+                    let mut after = before.clone();
+                    let implied_by_others = |tag: &String| add.iter().any(|other| other != tag && closure.get(other).is_some_and(|implied| implied.contains(tag)));
+                    for tag in add.iter().filter(|tag| !implied_by_others(tag)) {
+                        votes::vote(&mut after, &closure, user, min_votes, tag, true);
+                    }
+                    for tag in &remove {
+                        votes::vote(&mut after, &closure, user, min_votes, tag, false);
+                    }
+                    if after == before {
+                        continue;
+                    }
+                    changed.push(file.to_string());
+                    for (tag, voter) in before.keys().filter(|key| !after.contains_key(key)) {
+                        sql_query("DELETE FROM sticker_file_tag_vote WHERE sticker_file_id = ?1 AND tag = ?2 AND user_id IS ?3")
+                            .bind::<Text, _>(file)
+                            .bind::<Text, _>(tag)
+                            .bind::<Nullable<BigInt>, _>(voter)
                             .execute(conn)?;
                     }
-                    QueryResult::Ok(())
-                })?;
-                Ok(())
-            })
-            .await
-    }
-
-    #[tracing::instrument(skip(self), err(Debug))]
-    pub async fn untag_file(
-        &self,
-        file_id: &StickerFileId,
-        tag_names: &[String],
-        user_id: i64,
-    ) -> Result<(), DatabaseError> {
-        let file_id = file_id.clone();
-        let tag_names = tag_names.to_vec();
-        self
-            .exec(move |conn| {
-                conn.immediate_transaction(|conn| {
-                    for tag in &tag_names {
-                        // TODO: figure out how to do this in a single query
-
-                        // double optional: the row may not exist or added_by_user_id may be null
-                        let Some(added_by_user_id): Option<Option<i64>> = sticker_file_tag::table
-                            .filter(sticker_file_tag::tag.eq(tag))
-                            .filter(sticker_file_tag::sticker_file_id.eq(&file_id))
-                            .select(sticker_file_tag::added_by_user_id)
-                            .first(conn)
-                            .optional()?
-                        else {
-                            continue;
-                        };
-
-                        let rows_affected = insert_into(sticker_file_tag_history::table)
-                            .values((
-                                sticker_file_tag_history::sticker_file_id.eq(&file_id),
-                                sticker_file_tag_history::tag.eq(tag),
-                                sticker_file_tag_history::removed_by_user_id.eq(added_by_user_id),
-                                sticker_file_tag_history::added_by_user_id.eq(user_id),
-                            ))
-                            .execute(conn)?;
-                        Self::delete_sticker_file_tag(&file_id, tag, conn)?;
+                    for ((tag, voter), vote) in after.iter().filter(|(key, vote)| before.get(key) != Some(vote)) {
+                        sql_query(
+                            "INSERT INTO sticker_file_tag_vote (sticker_file_id, tag, user_id, vote) VALUES (?1, ?2, ?3, ?4)
+                             ON CONFLICT (sticker_file_id, tag, coalesce(user_id, 0)) DO UPDATE SET vote = excluded.vote, created_at = CURRENT_TIMESTAMP",
+                        )
+                        .bind::<Text, _>(file)
+                        .bind::<Text, _>(tag)
+                        .bind::<Nullable<BigInt>, _>(voter)
+                        .bind::<BigInt, _>(vote)
+                        .execute(conn)?;
                     }
-                    QueryResult::Ok(())
-                })?;
-                Ok(())
+                }
+                refresh_public_tags(conn, &changed, min_votes)?;
+                QueryResult::Ok(changed.len())
             })
-            .await
-        // TODO: return a norowsaffected error and make the caller handle it -> in continuous tag mode, you can then inform the user that
-        // the tag already existed
+            .map_err(DatabaseError::from)
+        })
+        .await
     }
 
     /// except locked stickers
     #[tracing::instrument(skip(self), err(Debug))]
-    pub async fn tag_all_files_in_set(
+    pub async fn vote_on_set(
         &self,
-        set_name: &StickerSetId,
-        tags: &[String],
+        set_id: &StickerSetId,
+        add: Vec<String>,
+        remove: Vec<String>,
         user: i64,
     ) -> Result<usize, DatabaseError> {
-        let set_name = set_name.to_string();
-        let tags = tags.to_vec();
-        self
+        let set_id = set_id.to_string();
+        let files = self
             .exec(move |conn| {
-                  let affected =   conn.immediate_transaction(|conn| {
-            let mut tags_affected = 0;
-        for tag in tags {
-            // TODO: translate to proper diesel query?
-            tags_affected += sql_query("INSERT INTO sticker_file_tag (sticker_file_id, tag, added_by_user_id)
-                                           SELECT DISTINCT sticker_file_id, ?1, ?2 FROM sticker
-                                                WHERE sticker.sticker_set_id = ?3 AND NOT EXISTS (SELECT * FROM sticker_file WHERE sticker.sticker_file_id = sticker_file.id AND sticker_file.tags_locked_by_user_id IS NOT NULL)
-                                           ON CONFLICT (sticker_file_id, tag) DO NOTHING")
-                                .bind::<Text, _>(tag)
-                                .bind::<BigInt, _>(user)
-                                .bind::<Text, _>(&set_name)
-                                .execute(conn)?;
-        }
-            QueryResult::Ok(tags_affected)
-        })?;
-        Ok(affected)
+                Ok::<_, DatabaseError>(
+                    sticker::table
+                        .inner_join(sticker_file::table)
+                        .filter(sticker::sticker_set_id.eq(set_id))
+                        .filter(sticker_file::tags_locked_by_user_id.is_null())
+                        .select(sticker::sticker_file_id)
+                        .distinct()
+                        .load(conn)?,
+                )
             })
-            .await
+            .await?;
+        self.vote_on_files(files, add, remove, user).await
     }
 
-    /// except locked stickers
     #[tracing::instrument(skip(self), err(Debug))]
-    pub async fn untag_all_files_in_set(
-        &self,
-        set_name: &StickerSetId,
-        tags: &[String],
-        user: i64,
-    ) -> Result<usize, DatabaseError> {
-        let set_name = set_name.to_string();
-        let tags = tags.to_vec();
-        self
-            .exec(move |conn| {
-                let affected = conn.immediate_transaction(|conn| {
-                    let mut tags_affected = 0;
-                    for tag in &tags {
-                        let result: Vec<(StickerFileId, Option<i64>)> = sticker_file_tag::table
-                            .select((
-                                sticker_file_tag::sticker_file_id,
-                                sticker_file_tag::added_by_user_id,
-                            ))
-                            .filter(sticker_file_tag::tag.eq(tag))
-                            .filter(
-                                sticker_file_tag::sticker_file_id.eq_any(
-                                    sticker::table
-                                        .select((sticker::sticker_file_id))
-                                        .filter(sticker::sticker_set_id.eq(&set_name))
-                                        .filter(not(exists(
-                                            sticker_file::table
-                                                .select(sticker_file::star)
-                                                .filter(
-                                                    sticker_file::id.eq(sticker::sticker_file_id),
-                                                )
-                                                .filter(
-                                                    sticker_file::tags_locked_by_user_id
-                                                        .is_not_null(),
-                                                ),
-                                        ))),
-                                ),
-                            )
-                            .load(conn)?;
-
-                        for (sticker_file_id, added_by_user_id) in result {
-                            tags_affected += insert_into(sticker_file_tag_history::table)
-                                .values((
-                                    sticker_file_tag_history::sticker_file_id.eq(&sticker_file_id),
-                                    sticker_file_tag_history::tag.eq(tag),
-                                    sticker_file_tag_history::removed_by_user_id.eq(user),
-                                    sticker_file_tag_history::added_by_user_id.eq(added_by_user_id),
-                                ))
-                                .execute(conn)?;
-
-                            Self::delete_sticker_file_tag(&sticker_file_id, tag, conn)?;
-                        }
-                    }
-                    QueryResult::Ok(tags_affected)
-                })?;
-                Ok(affected)
-            })
-            .await
-    }
-
-    fn delete_sticker_file_tag(
-        sticker_file_id: &StickerFileId,
-        tag: &str,
-        // conn: &mut PooledConnection<ConnectionManager<SqliteConnection>>,
-        conn: &mut SqliteConnection,
-    ) -> Result<usize, diesel::result::Error> {
-        delete(
-            sticker_file_tag::table
-                .filter(sticker_file_tag::sticker_file_id.eq(sticker_file_id))
-                .filter(sticker_file_tag::tag.eq(tag)),
-        )
-        .execute(conn)
+    pub async fn get_user_tag_view(&self, file: &StickerFileId, user: i64) -> Result<Vec<String>, DatabaseError> {
+        let file = file.clone();
+        let min_votes = self.public_tag_min_votes;
+        self.exec(move |conn| {
+            let votes = load_votes(conn, &file)?;
+            let closure = load_closure(conn, votes.keys().map(|(tag, _)| tag))?;
+            Ok(votes::user_view(&votes, &closure, user, min_votes).into_iter().collect())
+        })
+        .await
     }
 
     #[tracing::instrument(skip(self), err(Debug))]
@@ -345,4 +259,56 @@ impl Database {
             })
             .await
     }
+}
+
+fn load_votes(conn: &mut SqliteConnection, file: &StickerFileId) -> QueryResult<Votes> {
+    Ok(sticker_file_tag_vote::table
+        .filter(sticker_file_tag_vote::sticker_file_id.eq(file))
+        .select((sticker_file_tag_vote::tag, sticker_file_tag_vote::user_id, sticker_file_tag_vote::vote))
+        .load::<(String, Option<i64>, i64)>(conn)?
+        .into_iter()
+        .map(|(tag, user, vote)| ((tag, user), vote))
+        .collect())
+}
+
+#[derive(QueryableByName)]
+struct ClosureRow {
+    #[diesel(sql_type = Text)]
+    tag: String,
+    #[diesel(sql_type = Text)]
+    implied: String,
+}
+
+fn load_closure<'a>(conn: &mut SqliteConnection, tags: impl Iterator<Item = &'a String>) -> QueryResult<Closure> {
+    let tags = serde_json::to_string(&tags.collect_vec()).unwrap_or_default();
+    let mut closure = Closure::new();
+    for row in sql_query("SELECT tag, implied FROM tag_closure WHERE tag != implied AND tag IN (SELECT value FROM json_each(?1))")
+        .bind::<Text, _>(tags)
+        .load::<ClosureRow>(conn)?
+    {
+        closure.entry(row.tag).or_default().insert(row.implied);
+    }
+    Ok(closure)
+}
+
+pub(super) fn refresh_public_tags(conn: &mut SqliteConnection, files: &[String], min_votes: i64) -> QueryResult<()> {
+    conn.batch_execute("CREATE TEMP TABLE IF NOT EXISTS public_refresh (id TEXT PRIMARY KEY)")?;
+    for file in files {
+        sql_query("INSERT OR IGNORE INTO public_refresh (id) VALUES (?1)").bind::<Text, _>(file).execute(conn)?;
+    }
+    let desired = format!(
+        "WITH voted AS (
+             SELECT sticker_file_id, tag FROM sticker_file_tag_vote WHERE sticker_file_id IN (SELECT id FROM public_refresh)
+             GROUP BY sticker_file_id, tag HAVING sum(vote) >= {min_votes}
+         ),
+         desired AS (SELECT sticker_file_id, tag FROM voted UNION SELECT v.sticker_file_id, c.implied FROM voted v JOIN tag_closure c ON c.tag = v.tag)"
+    );
+    conn.batch_execute(&format!(
+        "{desired}
+         DELETE FROM sticker_file_tag WHERE sticker_file_id IN (SELECT id FROM public_refresh)
+             AND (sticker_file_id, tag) NOT IN (SELECT sticker_file_id, tag FROM desired);
+         {desired}
+         INSERT OR IGNORE INTO sticker_file_tag (sticker_file_id, tag) SELECT sticker_file_id, tag FROM desired;
+         DELETE FROM public_refresh;"
+    ))
 }

@@ -5,7 +5,7 @@ use teloxide::prelude::*;
 use teloxide::types::Recipient;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
-use crate::{bot::BotExt, text::Markdown};
+use crate::{bot::TelegramExt, text::Markdown};
 
 use super::{Bot, BotError, InternalError};
 

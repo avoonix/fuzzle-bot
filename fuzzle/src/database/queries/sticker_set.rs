@@ -211,22 +211,6 @@ impl Database {
     }
 
     #[tracing::instrument(skip(self), err(Debug))]
-    pub async fn get_n_least_recently_fetched_set_ids(
-        &self,
-        n: i64,
-    ) -> Result<Vec<StickerSetId>, DatabaseError> {
-        self
-            .exec(move |conn| {
-                Ok(sticker_set::table
-                    .select(sticker_set::id)
-                    .order_by(sticker_set::last_fetched)
-                    .limit(n)
-                    .load(conn)?)
-            })
-            .await
-    }
-
-    #[tracing::instrument(skip(self), err(Debug))]
     #[deprecated = "use get_latest_sticker_sets instead"]
     pub async fn get_n_latest_sets(&self, n: i64) -> Result<Vec<StickerSet>, DatabaseError> {
         self

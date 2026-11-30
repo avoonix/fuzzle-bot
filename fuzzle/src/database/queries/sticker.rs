@@ -31,19 +31,6 @@ define_sql_function! {
 
 impl Database {
     #[tracing::instrument(skip(self), err(Debug))]
-    pub async fn update_last_fetched(&self, set_id: StickerSetId) -> Result<(), DatabaseError> {
-        self
-            .exec(move |conn| {
-        let changed = update(sticker_set::table)
-            .filter(sticker_set::id.eq(set_id))
-            .set((sticker_set::last_fetched.eq(now)))
-            .execute(conn)?;
-        Ok(())
-            })
-            .await
-    }
-
-    #[tracing::instrument(skip(self), err(Debug))]
     pub async fn get_sticker_set_by_id(
         &self,
         sticker_set_id: &StickerSetId,
@@ -66,12 +53,13 @@ impl Database {
         &self,
         sticker_id: StickerId,
         file_id: StickerFileId,
+        emoji: Option<String>,
     ) -> Result<(), DatabaseError> {
         self
             .exec(move |conn| {
         let changed = update(sticker::table)
             .filter(sticker::id.eq(sticker_id))
-            .set((sticker::telegram_file_identifier.eq(file_id)))
+            .set((sticker::telegram_file_identifier.eq(file_id), sticker::emoji.eq(emoji)))
             .execute(conn)?;
         Ok(())
             })
@@ -649,6 +637,7 @@ impl Database {
     ) -> Result<(), DatabaseError> {
         let canonical_file_id = canonical_file_id.to_string();
         let duplicate_file_id = duplicate_file_id.to_string();
+        let min_votes = self.public_tag_min_votes;
               self
             .exec(move |conn| { Ok( 
                     conn.immediate_transaction(|conn| {
@@ -659,11 +648,12 @@ impl Database {
                                 .bind::<Text, _>(&duplicate_file_id)
                                 .execute(conn)?;
                             
-            sql_query("INSERT INTO sticker_file_tag (sticker_file_id, tag, added_by_user_id) SELECT ?1, tag, added_by_user_id FROM sticker_file_tag WHERE sticker_file_id = ?2
-                     ON CONFLICT(sticker_file_id, tag) DO NOTHING")
+            sql_query("INSERT OR IGNORE INTO sticker_file_tag_vote (sticker_file_id, tag, user_id, vote, created_at)
+                       SELECT ?1, tag, user_id, vote, created_at FROM sticker_file_tag_vote WHERE sticker_file_id = ?2")
                                 .bind::<Text, _>(&canonical_file_id)
                                 .bind::<Text, _>(&duplicate_file_id)
                                 .execute(conn)?;
+            super::sticker_tagging::refresh_public_tags(conn, &[canonical_file_id.clone()], min_votes)?;
             
             let stickers_affected_update = update(sticker::table)
                 .filter(sticker::sticker_file_id.eq(&duplicate_file_id))

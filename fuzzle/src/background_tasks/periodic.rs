@@ -13,13 +13,12 @@ use crate::bot::InternalError;
 use crate::database::Database;
 use crate::message::send_database_export_to_chat;
 use crate::qdrant::VectorDatabase;
-use crate::services::ExternalTelegramService;
-use crate::services::ImportService;
-use crate::services::Services;
+use crate::database::Priority;
+use crate::services::{EmbedStep, Services};
 use crate::simple_bot_api;
 
 use crate::tags::TagSync;
-use env::RealEnv;
+use env::{Env, RealEnv};
 
 pub fn start_periodic_tasks(
     tag_sync: TagSync<RealEnv>,
@@ -27,7 +26,7 @@ pub fn start_periodic_tasks(
     database: Database,
     config: Arc<Config>,
     vector_db: VectorDatabase,
-    services: Services,
+    services: Services<env::RealEnv>,
 ) {
     let bot_clone = bot.clone();
     let database_clone = database;
@@ -38,60 +37,75 @@ pub fn start_periodic_tasks(
 
     // TODO: make intervals and counts configurable
 
-    let bot = bot_clone.clone();
-    let database = database_clone.clone();
-    let paths = config_clone.clone();
-    let vector_db = vector_db_clone.clone();
-    let services = services_clone.clone();
+    let import = services_clone.import.clone();
     tokio::spawn(async move {
         loop {
-            sleep(Duration::from_mins(15)).await;
-            let span = tracing::info_span!("periodic_refetch_stickers");
-            let bot = bot.clone();
-            let database = database.clone();
-            let paths = paths.clone();
-            let vector_db = vector_db.clone();
-            let services = services.clone();
-            async move {
-                // TODO: make this configurable
-                let result = refetch_stickers(
-                    paths.periodic_refetch_batch_size,
-                    database.clone(),
-                    bot.clone(),
-                    paths.clone(),
-                    vector_db.clone(),
-                    services.import.clone(),
-                )
-                .await;
-                report_periodic_task_error(result);
+            match import.fetch_step().await {
+                Ok(true) => {}
+                Ok(false) => sleep(Duration::from_secs(1)).await,
+                Err(err) => {
+                    tracing::error!("fetch job error: {err:?}");
+                    sleep(Duration::from_secs(5)).await;
+                }
             }
-            .instrument(span)
-            .await;
-            // span.exit();
         }
     });
 
-    let services = services_clone.clone();
-    let database = database_clone.clone();
+    if services_clone.inference.is_configured() {
+        let import = services_clone.import.clone();
+        tokio::spawn(async move {
+            loop {
+                match import.embed_step().await {
+                    Ok(EmbedStep::Ran) => {}
+                    Ok(EmbedStep::Idle) => sleep(Duration::from_secs(1)).await,
+                    Ok(EmbedStep::Waiting) => sleep(Duration::from_mins(1)).await,
+                    Err(err) => {
+                        tracing::error!("embed job error: {err:?}");
+                        sleep(Duration::from_secs(5)).await;
+                    }
+                }
+            }
+        });
+    }
+
+    let import = services_clone.import.clone();
     tokio::spawn(async move {
         loop {
-            let span = tracing::info_span!("periodic_discover_stickers");
-            let wait = discover_stickers(
-                services.telegram.clone(),
-                database.clone(),
-                services.import.clone(),
-            )
-            .instrument(span)
-            .await
-            .unwrap_or_else(|err| {
-                tracing::error!("periodic task error: {err:?}");
-                true
-            });
-            if wait {
-                sleep(Duration::from_mins(5)).await;
+            if let Err(err) = import.schedule_step().await {
+                tracing::error!("refetch scheduler error: {err:?}");
             }
+            sleep(Duration::from_mins(1)).await;
         }
     });
+
+    let database = database_clone.clone();
+    let config = config_clone;
+    tokio::spawn(async move {
+        loop {
+            sleep(Duration::from_mins(15)).await;
+            let result = update_bot_description(database.clone(), config.clone())
+                .instrument(tracing::info_span!("periodic_update_bot_description"))
+                .await;
+            report_periodic_task_error(result);
+        }
+    });
+
+    if services_clone.telegram.is_configured() {
+        let services = services_clone;
+        let database = database_clone.clone();
+        tokio::spawn(async move {
+            loop {
+                let span = tracing::info_span!("periodic_discover_stickers");
+                let wait = discover_step(&services, &database).instrument(span).await.unwrap_or_else(|err| {
+                    tracing::error!("periodic task error: {err:?}");
+                    true
+                });
+                if wait {
+                    sleep(Duration::from_mins(5)).await;
+                }
+            }
+        });
+    }
 
     let bot = bot_clone;
     let database = database_clone.clone();
@@ -150,42 +164,20 @@ pub fn start_periodic_tasks(
 
 const DISCOVERY_PAGE: usize = 100;
 
-#[tracing::instrument(skip(tg_service, importer, database))]
-async fn discover_stickers(
-    tg_service: ExternalTelegramService,
-    database: Database,
-    importer: ImportService,
-) -> Result<bool, InternalError> {
+/// true = wait before the next page
+#[tracing::instrument(skip(services, database))]
+pub async fn discover_step<E: Env>(services: &Services<E>, database: &Database) -> Result<bool, InternalError> {
     let offset = database.get_discovery_offset().await?;
-    let handled = match tg_service
-        .list_discovered_sticker_packs(offset, DISCOVERY_PAGE)
-        .await
-    {
+    let handled = match services.telegram.list_discovered_sticker_packs(offset, DISCOVERY_PAGE).await {
         None => None,
         Some(result) => {
-            let mut new_packs = vec![];
             for pack in &result.packs {
                 let existing = database.get_sticker_set_by_id(&pack.short_name).await?;
                 if existing.is_none() && !database.is_sticker_set_banned(&pack.short_name).await? {
-                    new_packs.push(pack);
+                    services.import.queue_fetch(&pack.short_name, Priority::Discovery, None, pack.telegram_pack_id).await?;
                 }
             }
-            if !new_packs.is_empty() && importer.is_busy() {
-                tracing::info!("importer is busy, skipping import");
-                None
-            } else {
-                for pack in &new_packs {
-                    importer
-                        .queue_sticker_set_import(
-                            &pack.short_name,
-                            false,
-                            None,
-                            pack.telegram_pack_id,
-                        )
-                        .await;
-                }
-                Some(result.packs.len())
-            }
+            Some(result.packs.len())
         }
     };
     let (next, wait) = next_discovery_page(offset, handled);
@@ -214,28 +206,10 @@ async fn clean_up_sticker_files(
     Ok(())
 }
 
-#[tracing::instrument(skip(database, bot, config, vector_db, importer))]
-async fn refetch_stickers(
-    count: u64,
-    database: Database,
-    bot: Bot,
-    config: Arc<Config>,
-    vector_db: VectorDatabase,
-    importer: ImportService,
-) -> Result<(), InternalError> {
+#[tracing::instrument(skip(database, config))]
+async fn update_bot_description(database: Database, config: Arc<Config>) -> Result<(), InternalError> {
     if config.is_readonly {
         return Ok(());
-    }
-    let set_names = database
-        .get_n_least_recently_fetched_set_ids(count as i64)
-        .await?;
-    if importer.is_busy() {
-        return Ok(());
-    }
-    for (i, set_id) in set_names.into_iter().enumerate() {
-        importer
-            .queue_sticker_set_import(&set_id, false, None, None)
-            .await;
     }
     let stats = database.get_stats().await?;
     let percentage_tagged = stats.tagged_stickers as f32 / stats.stickers as f32 * 100.0;

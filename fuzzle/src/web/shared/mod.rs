@@ -17,7 +17,7 @@ pub struct AppState {
     pub lift_service: LiftService,
     // pub tag_worker: TagWorker,
     pub vector_db: VectorDatabase,
-    pub services: Services,
+    pub services: Services<env::RealEnv>,
 }
 
 

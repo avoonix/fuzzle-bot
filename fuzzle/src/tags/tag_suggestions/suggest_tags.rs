@@ -23,6 +23,15 @@ use super::similar_stickers_tags::suggest_tags_from_similar_stickers;
 use super::similar_tags::suggest_similar_tags;
 use super::ScoredTagSuggestion;
 
+async fn empty_on_error(
+    suggestions: impl Future<Output = Result<Vec<ScoredTagSuggestion>, InternalError>>,
+) -> Result<Vec<ScoredTagSuggestion>, InternalError> {
+    Ok(suggestions.await.unwrap_or_else(|err| {
+        tracing::warn!("tag suggestions from vectors failed: {err}");
+        vec![]
+    }))
+}
+
 // TODO: refactor the whole module
 // - `TagSuggestions` should be a map
 // - each `Vec<ScoredTagSuggestion>` should also be a map
@@ -53,36 +62,36 @@ pub async fn suggest_tags(
         // worker_based_tf_idf:
         lift_service.suggest_tags_for_emojis(emojis),
         // clip_and_db_based_tags_from_similar_stickers:
-        suggest_tags_from_similar_stickers(
+        empty_on_error(suggest_tags_from_similar_stickers(
             &database,
             &vector_db,
             &sticker.sticker_file_id,
             0.7,
             200,
-        ),
-        suggest_tags_from_similar_stickers(
+        )),
+        empty_on_error(suggest_tags_from_similar_stickers(
             &database,
             &vector_db,
             &sticker.sticker_file_id,
             0.9,
             30,
-        ),
+        )),
         // clip_text_embedding_based_on_existing_tags:
-        suggest_similar_tags(
+        empty_on_error(suggest_similar_tags(
             &database,
             &vector_db,
             tag_manager.clone(),
             sticker_tags.as_slice(),
-        ),
+        )),
         // tag_manager_based_reverse_implications:
         suggest_tags_by_reverse_implication(&sticker_tags, tag_manager.clone()),
         // image_to_tag_similarity_based:
-        suggest_closest_tags(
+        empty_on_error(suggest_closest_tags(
             &database,
             &vector_db,
             tag_manager.clone(),
             &sticker.sticker_file_id,
-        ),
+        )),
     )?;
     let suggestions = vec![
         suggestions.0,

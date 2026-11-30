@@ -14,9 +14,11 @@ async fn perform_request(method: &str, token: &str, body: Value) -> Result<(), I
         .post(format!("{TELEGRAM_BOT_API_URL}/bot{token}/{method}"))
         .json(&body)
         .send()
-        .await?
+        .await
+        .map_err(reqwest::Error::without_url)?
         .json()
-        .await?;
+        .await
+        .map_err(reqwest::Error::without_url)?;
 
     if res.get("ok") != Some(&Value::Bool(true)) {
         tracing::error!("error during {method}: {res:?}");

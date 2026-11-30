@@ -96,17 +96,17 @@ impl Database {
         let now = chrono::Utc::now().naive_utc(); // TODO: pass time as parameter?
         self
             .exec(move |conn| {
-                let added_result: Vec<(Option<i64>, i64)> = sticker_file_tag::table
-                    .group_by((sticker_file_tag::added_by_user_id))
-                    .select((sticker_file_tag::added_by_user_id, count_star()))
-                    .filter(sticker_file_tag::created_at.ge(now - chrono::Duration::hours(24)))
+                let added_result: Vec<(Option<i64>, i64)> = sticker_file_tag_vote::table
+                    .group_by((sticker_file_tag_vote::user_id))
+                    .select((sticker_file_tag_vote::user_id, count_star()))
+                    .filter(sticker_file_tag_vote::vote.eq(1))
+                    .filter(sticker_file_tag_vote::created_at.ge(now - chrono::Duration::hours(24)))
                     .load(conn)?;
-                let removed_result: Vec<(Option<i64>, i64)> = sticker_file_tag_history::table
-                    .group_by((sticker_file_tag_history::removed_by_user_id))
-                    .select((sticker_file_tag_history::removed_by_user_id, count_star()))
-                    .filter(
-                        sticker_file_tag_history::created_at.ge(now - chrono::Duration::hours(24)),
-                    )
+                let removed_result: Vec<(Option<i64>, i64)> = sticker_file_tag_vote::table
+                    .group_by((sticker_file_tag_vote::user_id))
+                    .select((sticker_file_tag_vote::user_id, count_star()))
+                    .filter(sticker_file_tag_vote::vote.eq(-1))
+                    .filter(sticker_file_tag_vote::created_at.ge(now - chrono::Duration::hours(24)))
                     .load(conn)?;
 
                 let mut result: HashMap<Option<i64>, UserStats> = HashMap::new();
@@ -131,17 +131,18 @@ impl Database {
         self
             .exec(move |conn| {
                 let removed =
-                    sticker_file_tag_history::table
+                    sticker_file_tag_vote::table
                         .inner_join(sticker::table.on(
-                            sticker::sticker_file_id.eq(sticker_file_tag_history::sticker_file_id),
+                            sticker::sticker_file_id.eq(sticker_file_tag_vote::sticker_file_id),
                         ))
                         .group_by(sticker::sticker_set_id)
                         .select((sticker::sticker_set_id, count_star()))
-                        .filter(sticker_file_tag_history::removed_by_user_id.eq(user_id));
+                        .filter(sticker_file_tag_vote::user_id.eq(user_id))
+                        .filter(sticker_file_tag_vote::vote.eq(-1));
                 let removed = match start_date {
                     None => removed.load(conn)?,
                     Some(start_date) => removed
-                        .filter(sticker_file_tag_history::created_at.ge(start_date))
+                        .filter(sticker_file_tag_vote::created_at.ge(start_date))
                         .load(conn)?,
                 };
                 Ok(removed)
@@ -157,18 +158,19 @@ impl Database {
     ) -> Result<Vec<(String, i64)>, DatabaseError> {
         self
             .exec(move |conn| {
-                let added = sticker_file_tag::table
+                let added = sticker_file_tag_vote::table
                     .inner_join(
                         sticker::table
-                            .on(sticker::sticker_file_id.eq(sticker_file_tag::sticker_file_id)),
+                            .on(sticker::sticker_file_id.eq(sticker_file_tag_vote::sticker_file_id)),
                     )
                     .group_by(sticker::sticker_set_id)
                     .select((sticker::sticker_set_id, count_star()))
-                    .filter(sticker_file_tag::added_by_user_id.eq(user_id));
+                    .filter(sticker_file_tag_vote::user_id.eq(user_id))
+                    .filter(sticker_file_tag_vote::vote.eq(1));
                 let added = match start_date {
                     None => added.load(conn)?,
                     Some(start_date) => added
-                        .filter(sticker_file_tag::created_at.ge(start_date))
+                        .filter(sticker_file_tag_vote::created_at.ge(start_date))
                         .load(conn)?,
                 };
                 Ok(added)
@@ -184,13 +186,14 @@ impl Database {
     ) -> Result<i64, DatabaseError> {
         self
             .exec(move |conn| {
-                let removed = sticker_file_tag_history::table
+                let removed = sticker_file_tag_vote::table
                     .select((count_star()))
-                    .filter(sticker_file_tag_history::removed_by_user_id.eq(user_id));
+                    .filter(sticker_file_tag_vote::user_id.eq(user_id))
+                        .filter(sticker_file_tag_vote::vote.eq(-1));
                 let removed = match start_date {
                     None => removed.first(conn)?,
                     Some(start_date) => removed
-                        .filter(sticker_file_tag_history::created_at.ge(start_date))
+                        .filter(sticker_file_tag_vote::created_at.ge(start_date))
                         .first(conn)?,
                 };
                 Ok(removed)
@@ -206,13 +209,14 @@ impl Database {
     ) -> Result<i64, DatabaseError> {
         self
             .exec(move |conn| {
-                let added = sticker_file_tag::table
+                let added = sticker_file_tag_vote::table
                     .select((count_star()))
-                    .filter(sticker_file_tag::added_by_user_id.eq(user_id));
+                    .filter(sticker_file_tag_vote::user_id.eq(user_id))
+                    .filter(sticker_file_tag_vote::vote.eq(1));
                 let added = match start_date {
                     None => added.first(conn)?,
                     Some(start_date) => added
-                        .filter(sticker_file_tag::created_at.ge(start_date))
+                        .filter(sticker_file_tag_vote::created_at.ge(start_date))
                         .first(conn)?,
                 };
                 Ok(added)

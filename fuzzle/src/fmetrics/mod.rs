@@ -36,61 +36,6 @@ pub struct TracedMessage<T> {
     pub span: Span,
 }
 
-pub trait TracedRequest {
-    async fn send_traced(self, span_name: &str) -> reqwest::Result<reqwest::Response>;
-}
-
-impl TracedRequest for reqwest::RequestBuilder {
-    async fn send_traced(mut self, span_name: &str) -> reqwest::Result<reqwest::Response> {
-        let span = tracing::info_span!(
-            "http_request",
-            "otel.name" = span_name,
-            "otel.kind" = "Client",
-            "http.status_code" = tracing::field::Empty,
-            "otel.status_code" = tracing::field::Empty
-        );
-
-        let cx = span.context();
-
-        let mut headers = reqwest::header::HeaderMap::new();
-        global::get_text_map_propagator(|propagator| {
-            propagator.inject_context(&cx, &mut HeaderInjector(&mut headers));
-        });
-
-        for (k, v) in headers {
-            if let Some(name) = k {
-                self = self.header(name, v);
-            }
-        }
-
-        async move {
-            let result = self.send().await;
-
-            match &result {
-                Ok(resp) => {
-                    let code = resp.status().as_u16();
-                    tracing::Span::current().record("http.status_code", code);
-
-                    if !resp.status().is_success() {
-                        tracing::Span::current().record("otel.status_code", "ERROR");
-                        tracing::error!(status = code, "Request failed");
-                    } else {
-                        tracing::Span::current().record("otel.status_code", "OK");
-                    }
-                }
-                Err(e) => {
-                    tracing::Span::current().record("otel.status_code", "ERROR");
-                    tracing::error!(error = %e, "Request error");
-                }
-            }
-
-            result
-        }
-        .instrument(span)
-        .await
-    }
-}
-
 trait WithOtelContext {
     fn inject_context(self, cx: &opentelemetry::Context) -> Self;
 }
@@ -255,4 +200,14 @@ pub async fn setup_observability(
 
 pub fn sample(rate: f64) -> &'static str {
     if rand::rng().random_bool(rate) { "true" } else { "false" }
+}
+
+pub fn trace_headers() -> Vec<(&'static str, String)> {
+    let cx = Span::current().context();
+    let mut headers = std::collections::HashMap::new();
+    global::get_text_map_propagator(|propagator| propagator.inject_context(&cx, &mut headers));
+    ["traceparent", "tracestate"]
+        .into_iter()
+        .filter_map(|name| headers.remove(name).map(|value| (name, value)))
+        .collect()
 }

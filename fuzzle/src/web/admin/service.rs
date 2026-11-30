@@ -399,7 +399,7 @@ async fn get_banned_sticker_thumbnail(
         .await?
         .required()?;
     let file_id = sticker.thumbnail_file_id.required()?;
-    let (buf, _) = fetch_sticker_file(file_id, data.bot.clone()).await?;
+    let (buf, _) = fetch_sticker_file(file_id, &data.services.bot_api).await?;
     Ok(HttpResponse::Ok()
         .insert_header(thumbnail_cache_control_header())
         .insert_header(header::ContentType::png())

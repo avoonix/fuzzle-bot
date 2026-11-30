@@ -1,8 +1,10 @@
+use env::Env;
+use telegram::{Call, EditMessageText, SendMessage};
 use teloxide::{
     adaptors::{DefaultParseModeRequest, throttle::ThrottlingRequest, DefaultParseMode, Throttle},
-    payloads::{EditMessageText, SendDocument, SendDocumentSetters, SendMessage},
-    requests::{JsonRequest, MultipartRequest, Requester},
-    types::{MessageId, Recipient},
+    payloads::{SendDocument, SendDocumentSetters},
+    requests::{MultipartRequest, Requester},
+    types::{ChatId, MessageId, Recipient},
 };
 
 use crate::text::Markdown;
@@ -10,53 +12,33 @@ use crate::text::Markdown;
 // pub type Bot = DefaultParseMode<Throttle<teloxide::Bot>>;
 pub type Bot = Throttle<DefaultParseMode<teloxide::Bot>>;
 
-pub trait BotExt {
-    fn send_markdown<C, T>(
-        &self,
-        chat_id: C,
-        text: T,
-    ) -> ThrottlingRequest<DefaultParseModeRequest<JsonRequest<SendMessage>>>
-    where
-        C: Into<Recipient>,
-        T: Into<Markdown>;
+pub type Telegram<E> = telegram::Client<E>;
 
-    fn edit_message_markdown<C, T>(
+pub trait TelegramExt<E: Env> {
+    fn send_markdown(&self, chat: impl Into<ChatId>, text: impl Into<Markdown>) -> Call<'_, E, SendMessage>;
+
+    fn edit_message_markdown(
         &self,
-        chat_id: C,
+        chat: impl Into<ChatId>,
         message_id: MessageId,
-        text: T,
-    ) -> DefaultParseModeRequest<JsonRequest<EditMessageText>>
-    where
-        C: Into<Recipient>,
-        T: Into<Markdown>;
+        text: impl Into<Markdown>,
+    ) -> Call<'_, E, EditMessageText>;
 }
 
-impl BotExt for Bot {
-    fn send_markdown<C, T>(
-        &self,
-        chat_id: C,
-        text: T, // TODO: this should be Into<Markdown> (todo: create markdown type)
-    ) -> ThrottlingRequest<DefaultParseModeRequest<JsonRequest<SendMessage>>>
-    where
-        C: Into<Recipient>,
-        T: Into<Markdown>,
-    {
+impl<E: Env> TelegramExt<E> for Telegram<E> {
+    fn send_markdown(&self, chat: impl Into<ChatId>, text: impl Into<Markdown>) -> Call<'_, E, SendMessage> {
         #[allow(clippy::disallowed_methods)]
-        self.send_message(chat_id, text.into())
+        self.send_message(chat.into().0, text.into())
     }
 
-    fn edit_message_markdown<C, T>(
+    fn edit_message_markdown(
         &self,
-        chat_id: C,
+        chat: impl Into<ChatId>,
         message_id: MessageId,
-        text: T,
-    ) -> DefaultParseModeRequest<JsonRequest<EditMessageText>>
-    where
-        C: Into<Recipient>,
-        T: Into<Markdown>,
-    {
+        text: impl Into<Markdown>,
+    ) -> Call<'_, E, EditMessageText> {
         #[allow(clippy::disallowed_methods)]
-        self.edit_message_text(chat_id, message_id, text.into())
+        self.edit_message_text(chat.into().0, message_id.0, text.into())
     }
 }
 

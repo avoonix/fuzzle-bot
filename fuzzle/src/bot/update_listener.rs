@@ -9,7 +9,7 @@ use crate::background_tasks::{start_periodic_tasks, TagManagerService, LiftServi
 use crate::services::{ExternalTelegramService, Services};
 use crate::tags::TagSync;
 use e621::Cutoff;
-use env::RealEnv;
+use env::{Env, RealEnv};
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -24,63 +24,100 @@ use url::Url;
 
 use super::error_handler::ErrorHandler;
 use super::user_meta::handle_incoming_telegram_update;
-use super::{Bot, InternalError};
+use super::{Bot, InternalError, Telegram};
+
+#[derive(Clone)]
+pub struct BotDeps<E: Env> {
+    pub config: Arc<Config>,
+    pub database: Database,
+    pub tag_manager: TagManagerService,
+    pub bot: Bot,
+    pub telegram: Telegram<E>,
+    pub lift: LiftService,
+    pub vector_db: VectorDatabase,
+    pub services: Services<E>,
+}
+
+impl<E: Env> BotDeps<E> {
+    pub async fn new(config: Config, env: E, vector_db: VectorDatabase) -> Result<Self, anyhow::Error> {
+        let client = default_reqwest_settings()
+            .connect_timeout(Duration::from_secs(20))
+            .timeout(Duration::from_secs(60))
+            .build()?;
+        let bot = teloxide::Bot::with_client(config.telegram_bot_token.clone(), client)
+            .set_api_url(Url::parse(&config.telegram_api_url)?)
+            .parse_mode(ParseMode::MarkdownV2)
+            .throttle(Limits::default());
+        let telegram = Telegram::new(env.clone(), &config.telegram_api_url, &config.telegram_bot_token);
+        let database = Database::new(config.db(), config.public_tag_min_votes).await?;
+        let config = Arc::new(config);
+        let services = Services::new(config.clone(), env, database.clone(), vector_db.clone(), telegram.clone());
+        tracing::info!("set up services");
+        let tag_manager = TagManagerService::new(database.clone()).await?;
+        tracing::info!("set up tag manager");
+        let lift = LiftService::new(database.clone(), tag_manager.clone()).await;
+        tracing::info!("set up lift");
+        Ok(Self {
+            config,
+            database,
+            tag_manager,
+            bot,
+            telegram,
+            lift,
+            vector_db,
+            services,
+        })
+    }
+}
+
+pub async fn handle_update<E: Env>(deps: BotDeps<E>, update: Update) {
+    let Some(request_context) = handle_incoming_telegram_update(update.clone(), deps).await else {
+        return;
+    };
+    match update.kind {
+        UpdateKind::Message(msg) => message_handler_wrapper(msg, request_context).await,
+        UpdateKind::CallbackQuery(q) => callback_handler_wrapper(q, request_context).await,
+        UpdateKind::InlineQuery(q) => inline_query_handler_wrapper(q, request_context).await,
+        UpdateKind::ChosenInlineResult(r) => inline_result_handler_wrapper(r, request_context).await,
+        kind => {
+            tracing::error!("Unhandled update: {kind:?}");
+            Ok(())
+        }
+    };
+}
 
 pub struct UpdateListener {
-    tag_manager: TagManagerService,
-    bot: Bot,
-    config: Arc<Config>,
-    database: Database,
-    vector_db: VectorDatabase,
-    services: Services,
-    lift_service: LiftService,
+    env: RealEnv,
+    deps: BotDeps<RealEnv>,
 }
 
 impl UpdateListener {
     #[tracing::instrument(name="UpdateListener::new", skip(config), err(Debug))]
     pub async fn new(config: Config) -> Result<Self, anyhow::Error> {
-        let client = default_reqwest_settings()
-            .connect_timeout(Duration::from_secs(20))
-            .timeout(Duration::from_secs(60))
-            .build()?;
-        // let bot = Bot::with_client(scrape_config.token, client);
-        let bot = teloxide::Bot::with_client(config.telegram_bot_token.clone(), client)
-            .parse_mode(ParseMode::MarkdownV2)
-            .throttle(Limits::default());
-        let database = Database::new(config.db()).await?;
+        let env = RealEnv::new()?;
+        if config.inference_url.is_none() {
+            warn!("not configured: inference service (no embeddings, no free-text search)");
+        }
+        if config.external_telegram_service_base_url.is_none() {
+            warn!("not configured: sticker-fetcher (no discovery)");
+        }
         let vector_db = VectorDatabase::new(&config.vector_db_url).await?;
-        let config = Arc::new(config);
-        let services = Services::new(config.clone(), database.clone(), vector_db.clone(), bot.clone());
-        tracing::info!("set up services");
-        let tag_manager = TagManagerService::new(database.clone()).await?;
-        tracing::info!("set up tag manager");
-
-        let lift_service = LiftService::new(database.clone(), tag_manager.clone()).await;
-        tracing::info!("set up lift");
-
-        Ok(Self {
-            tag_manager,
-            bot,
-            config,
-            database,
-            vector_db,
-            lift_service,
-            services,
-        })
+        let deps = BotDeps::new(config, env.clone(), vector_db).await?;
+        Ok(Self { env, deps })
     }
 
     pub async fn setup_buttons(&self) -> anyhow::Result<()> {
-        self.bot
+        self.deps.bot
             .set_my_commands(list_visible_user_commands())
             .await?;
         // convert admin_telegram_user_id to i64
-        self.bot
+        self.deps.bot
             .set_my_commands(list_visible_admin_commands())
             .scope(teloxide::types::BotCommandScope::Chat {
-                chat_id: self.config.get_admin_user_id().into(),
+                chat_id: self.deps.config.get_admin_user_id().into(),
             })
             .await?;
-        self.bot
+        self.deps.bot
             .set_chat_menu_button()
             .menu_button(teloxide::types::MenuButton::Commands)
             .await?;
@@ -89,55 +126,52 @@ impl UpdateListener {
     }
 
     pub async fn listen(&self) -> anyhow::Result<()> {
-        // let tag_worker = TagWorker::start(self.database.clone(), Arc::clone(&self.tags));
+        let deps = &self.deps;
         let tag_sync = TagSync::new(
-            RealEnv::new(concat!("fuzzle-bot/", env!("CARGO_PKG_VERSION")))?,
-            self.database.clone(),
-            self.tag_manager.clone(),
+            self.env.clone(),
+            deps.database.clone(),
+            deps.tag_manager.clone(),
             Cutoff {
-                min_post_count: self.config.e621_min_post_count,
-                min_post_count_character: self.config.e621_min_post_count_character,
+                min_post_count: deps.config.e621_min_post_count,
+                min_post_count_character: deps.config.e621_min_post_count_character,
             },
-            self.config.tag_cache(),
+            deps.config.tag_cache(),
         );
         start_periodic_tasks(
             tag_sync,
-            self.bot.clone(),
-            self.database.clone(),
-            self.config.clone(),
-            self.vector_db.clone(),
-            self.services.clone(),
+            deps.bot.clone(),
+            deps.database.clone(),
+            deps.config.clone(),
+            deps.vector_db.clone(),
+            deps.services.clone(),
         );
 
         crate::web::server::setup_public_server(
-            self.config.clone(),
-            self.database.clone(),
-            self.tag_manager.clone(),
-            self.bot.clone(),
-            self.lift_service.clone(),
-            // tag_worker.clone(),
-            self.vector_db.clone(),
-            self.services.clone(),
+            deps.config.clone(),
+            deps.database.clone(),
+            deps.tag_manager.clone(),
+            deps.bot.clone(),
+            deps.lift.clone(),
+            deps.vector_db.clone(),
+            deps.services.clone(),
         );
-        
+
         crate::web::admin::setup_admin_server(
-            self.config.clone(),
-            self.database.clone(),
-            self.tag_manager.clone(),
-            self.bot.clone(),
-            self.lift_service.clone(),
-            self.vector_db.clone(),
-            self.services.clone(),
+            deps.config.clone(),
+            deps.database.clone(),
+            deps.tag_manager.clone(),
+            deps.bot.clone(),
+            deps.lift.clone(),
+            deps.vector_db.clone(),
+            deps.services.clone(),
         );
 
-        let handler: Handler<'_, _, Result<(), ()>, _> = dptree::entry()
-            .chain(dptree::filter_map_async(handle_incoming_telegram_update))
-            .branch(Update::filter_message().endpoint(message_handler_wrapper))
-            .branch(Update::filter_callback_query().endpoint(callback_handler_wrapper))
-            .branch(Update::filter_inline_query().endpoint(inline_query_handler_wrapper))
-            .branch(Update::filter_chosen_inline_result().endpoint(inline_result_handler_wrapper));
+        let handler: Handler<'_, _, Result<(), ()>, _> = dptree::endpoint(|update: Update, deps: BotDeps<RealEnv>| async move {
+            handle_update(deps, update).await;
+            Ok(())
+        });
 
-        let update_listener = Polling::builder(self.bot.clone())
+        let update_listener = Polling::builder(deps.bot.clone())
             .timeout(Duration::from_secs(30))
             .backoff_strategy(|error_count| 
                 {dbg!("error count", &error_count);
@@ -157,21 +191,8 @@ impl UpdateListener {
             .build();
 
         info!("Listening ...");
-        Dispatcher::builder(self.bot.clone(), handler)
-            .dependencies(dptree::deps![
-                self.config.clone(),
-                self.tag_manager.clone(),
-                self.database.clone(),
-                self.lift_service.clone(),
-                // tag_worker,
-                self.vector_db.clone(),
-                self.services.clone()
-            ])
-            .default_handler(|upd| async move {
-                let span = tracing::error_span!("default_handler").entered();
-                tracing::error!("Unhandled update: {:?}", upd);
-                span.exit();
-            })
+        Dispatcher::builder(deps.bot.clone(), handler)
+            .dependencies(dptree::deps![deps.clone()])
             .error_handler(ErrorHandler::new())
             .distribution_function(distribution_function)
             .worker_queue_size(621)

@@ -1,3 +1,4 @@
+use env::Env;
 use std::collections::HashSet;
 use std::future::IntoFuture;
 use std::io::Read;
@@ -10,14 +11,12 @@ use itertools::Itertools;
 use teloxide::dispatching::dialogue::GetChatId;
 use teloxide::payloads::AnswerCallbackQuerySetters;
 use teloxide::prelude::*;
-use teloxide::types::{
-    InlineKeyboardMarkup, InputFile, LinkPreviewOptions, MediaKind, MessageCommon, MessageKind,
-    ReplyMarkup,
-};
+use telegram::{InlineKeyboardMarkup, ReplyMarkup};
+use teloxide::types::{InputFile, MediaKind, MessageCommon, MessageKind};
 
 use crate::background_tasks::{get_moderation_task_data, TagManagerService};
 use crate::bot::{
-    report_bot_error, report_internal_error, report_internal_error_result, BotError, BotExt,
+    report_bot_error, report_internal_error, report_internal_error_result, BotError, TelegramExt,
     InternalError, RequestContext, UserError, UserErrorSeverity,
 };
 use crate::callback::TagOperation;
@@ -30,18 +29,18 @@ use crate::services::{ Services};
 use crate::sticker::{fetch_sticker_file, FileKind};
 use crate::tags::{suggest_tags, Category};
 use crate::text::{Markdown, Text};
-use crate::util::{Emoji, Required, StickerId, create_tag_id, teloxide_error_can_safely_be_ignored};
+use crate::util::{Emoji, Required, StickerId, create_tag_id};
 
 use crate::callback::CallbackData;
 
 use tracing::Instrument;
 
 #[tracing::instrument(skip(request_context, q))]
-async fn change_sticker_locked_status(
+async fn change_sticker_locked_status<E: Env>(
     lock: bool,
     unique_id: &StickerId,
     q: CallbackQuery,
-    request_context: RequestContext,
+    request_context: RequestContext<E>,
 ) -> Result<(), BotError> {
     if !request_context.can_tag_stickers() {
         return Err(anyhow::anyhow!(
@@ -62,11 +61,11 @@ async fn change_sticker_locked_status(
 }
 
 #[tracing::instrument(skip(request_context, q))]
-async fn handle_sticker_tag_action(
+async fn handle_sticker_tag_action<E: Env>(
     operation: Option<TagOperation>,
     unique_id: StickerId,
     q: CallbackQuery,
-    request_context: RequestContext,
+    request_context: RequestContext<E>,
 ) -> Result<(), BotError> {
     if !request_context.can_tag_stickers() {
         return Err(UserError::NoPermissionForAction("tag sticker".to_string()).into());
@@ -87,14 +86,9 @@ async fn handle_sticker_tag_action(
             }
 
             if let Some(implications) = request_context.tag_manager.get_implications(&tag) {
-                let tags = implications
-                    .clone()
-                    .into_iter()
-                    .chain(std::iter::once(tag.clone()))
-                    .collect_vec();
                 request_context
                     .database
-                    .tag_file(&file.id, &tags, Some(request_context.user.id))
+                    .vote_on_files(vec![file.id.clone()], vec![tag.clone()], vec![], request_context.user.id)
                     .await?;
                 request_context.lift.request_recompute().await;
                 notification = Some(if implications.is_empty() {
@@ -115,13 +109,13 @@ async fn handle_sticker_tag_action(
                 tag.clone(),
                 request_context
                     .database
-                    .get_sticker_tags(&unique_id)
+                    .get_user_tag_view(&file.id, request_context.user.id)
                     .await?,
                 request_context.tag_manager.clone(),
             )?;
             request_context
                 .database
-                .untag_file(&file.id, &tags, request_context.user.id)
+                .vote_on_files(vec![file.id.clone()], vec![], vec![tag.clone()], request_context.user.id)
                 .await?;
             let implications = request_context.tag_manager.get_implications(&tag);
             let tags = tags.join(", ");
@@ -146,47 +140,52 @@ async fn handle_sticker_tag_action(
 }
 
 #[tracing::instrument(skip(request_context, q))]
-async fn send_tagging_keyboard(
-    request_context: RequestContext,
+async fn send_tagging_keyboard<E: Env>(
+    request_context: RequestContext<E>,
     notification: Option<String>,
     unique_id: &StickerId,
     q: CallbackQuery,
 ) -> Result<(), BotError> {
-    // database: Database,
-    // tag_manager: TagManagerService,
-    // bot: Bot,
-    let tags = request_context.database.get_sticker_tags(unique_id).await?;
+    let keyboard = tagging_keyboard(&request_context, unique_id, request_context.is_continuous_tag_state()).await?;
+    answer_callback_query(request_context, q, None, Some(keyboard), notification).await
+}
+
+pub async fn tagging_keyboard<E: Env>(
+    request_context: &RequestContext<E>,
+    sticker_id: &StickerId,
+    is_continuous_tag: bool,
+) -> Result<InlineKeyboardMarkup, BotError> {
+    let file = request_context
+        .database
+        .get_sticker_file_by_sticker_id(sticker_id)
+        .await?
+        .required()?;
+    let tags = request_context.database.get_user_tag_view(&file.id, request_context.user.id).await?;
+    let public_tags = request_context.database.get_sticker_tags_by_file_id(&file.id).await?;
     let suggested_tags = suggest_tags(
-        unique_id,
+        sticker_id,
         request_context.bot.clone(),
         request_context.tag_manager.clone(),
         request_context.database.clone(),
         request_context.lift.clone(),
         request_context.vector_db.clone(),
-        // request_context.tag_worker.clone(),
     )
     .await?;
-    let is_locked = request_context
-        .database
-        .get_sticker_file_by_sticker_id(unique_id)
-        .await?
-        .map_or(false, |file| file.tags_locked_by_user_id.is_some());
-    let keyboard = Some(Keyboard::tagging(
+    Ok(Keyboard::tagging(
         &tags,
-        unique_id,
+        &public_tags,
+        sticker_id,
         &suggested_tags,
-        is_locked,
-        request_context.is_continuous_tag_state(),
+        file.tags_locked_by_user_id.is_some(),
+        is_continuous_tag,
         request_context.tag_manager.clone(),
-    )?);
-
-    answer_callback_query(request_context, q, None, keyboard, notification).await
+    )?)
 }
 
 #[tracing::instrument(skip(request_context, q))]
-pub async fn callback_handler_wrapper(
+pub async fn callback_handler_wrapper<E: Env>(
     q: CallbackQuery,
-    request_context: TracedMessage<RequestContext>,
+    request_context: TracedMessage<RequestContext<E>>,
 ) -> Result<(), ()> {
     let span = tracing::info_span!(
         parent: request_context.span, 
@@ -205,14 +204,14 @@ pub async fn callback_handler_wrapper(
 }
 
 #[tracing::instrument(skip(request_context, q), err(Debug))]
-pub async fn show_error(
+pub async fn show_error<E: Env>(
     q: CallbackQuery,
-    request_context: RequestContext,
+    request_context: RequestContext<E>,
     error: BotError,
 ) -> Result<(), BotError> {
     let error = error.end_user_error();
     request_context
-        .bot
+        .telegram
         .answer_callback_query(&q.id)
         .text(error.0)
         .show_alert(error.1 == UserErrorSeverity::Error)
@@ -222,8 +221,8 @@ pub async fn show_error(
     Ok(())
 }
 
-async fn handle_readonly(
-    request_context: &RequestContext,
+async fn handle_readonly<E: Env>(
+    request_context: &RequestContext<E>,
     q: &CallbackQuery,
 ) -> Result<bool, BotError> {
     if !request_context.config.is_readonly {
@@ -236,9 +235,9 @@ async fn handle_readonly(
 }
 
 #[tracing::instrument(skip(request_context, q), err(Debug))]
-pub async fn callback_handler(
+pub async fn callback_handler<E: Env>(
     q: CallbackQuery,
-    request_context: RequestContext,
+    request_context: RequestContext<E>,
 ) -> Result<(), BotError> {
     let data: CallbackData = q.data.clone().unwrap_or_default().try_into()?;
     match data {
@@ -288,14 +287,14 @@ pub async fn callback_handler(
             // TODO: notify admin (async here)
 
             request_context
-                .bot
+                .telegram
                 .answer_callback_query(&q.id)
                 .into_future()
                 .instrument(tracing::info_span!("telegram_bot_answer_callback_query"))
                 .await?;
 
             request_context
-                .bot
+                .telegram
                 .send_markdown(
                     request_context.user_id(),
                     Markdown::escaped("Success! An admin should review your tag soon(ish) :3"),
@@ -325,7 +324,7 @@ pub async fn callback_handler(
                 Some(user_id),
             )
             .await?;
-            _ = request_context.bot.answer_callback_query(&q.id).await; // TODO: should i just ignore the error?
+            _ = request_context.telegram.answer_callback_query(&q.id).await; // TODO: should i just ignore the error?
             Ok(())
         }
         CallbackData::RemoveAlias(alias) => {
@@ -421,18 +420,10 @@ pub async fn callback_handler(
                 .required()?;
             request_context
                 .database
-                .tag_file(
-                    &file.id,
-                    &continuous_tag.add_tags,
-                    Some(request_context.user.id),
-                )
-                .await?;
-
-            request_context
-                .database
-                .untag_file(
-                    &file.id,
-                    &continuous_tag.remove_tags,
+                .vote_on_files(
+                    vec![file.id],
+                    continuous_tag.add_tags,
+                    continuous_tag.remove_tags,
                     request_context.user.id,
                 )
                 .await?;
@@ -676,12 +667,12 @@ pub async fn callback_handler(
         CallbackData::ExitDialog => {
             exit_mode(request_context.clone(), true).await?;
 
-            _ = request_context.bot.answer_callback_query(&q.id).await; // TODO: should i just ignore the error?
+            _ = request_context.telegram.answer_callback_query(&q.id).await; // TODO: should i just ignore the error?
             Ok(())
         }
         CallbackData::FeatureOverview => {
             request_context
-                .bot
+                .telegram
                 .send_markdown(
                     request_context.user_id(),
                     Markdown::escaped("I can search stickers based on text. But be warned, it doesn't work very well and the blacklist is ignored."),
@@ -689,11 +680,11 @@ pub async fn callback_handler(
                 .reply_markup(Keyboard::embedding())
                 .await?;
 
-            _ = request_context.bot.answer_callback_query(&q.id).await?; // TODO: should i just ignore the error?
+            _ = request_context.telegram.answer_callback_query(&q.id).await?; // TODO: should i just ignore the error?
             Ok(())
         }
         CallbackData::DownloadSticker { sticker_id } => {
-            request_context.bot.answer_callback_query(&q.id).await?;
+            request_context.telegram.answer_callback_query(&q.id).await?;
             let sticker = request_context
                 .database
                 .get_sticker_by_id(&sticker_id)
@@ -701,7 +692,7 @@ pub async fn callback_handler(
                 .required()?;
             let (buf, file) = fetch_sticker_file(
                 sticker.telegram_file_identifier,
-                request_context.bot.clone(),
+                &request_context.telegram,
             )
             .await?;
 
@@ -712,8 +703,9 @@ pub async fn callback_handler(
                 std::fs::write(format!("/tmp/stickers/{}", sticker.id.clone()), buf.clone())?;
             }
 
-            let (buf, path) = match FileKind::from(file.path.as_ref()) {
-                FileKind::Image | FileKind::Unknown => (buf, create_sticker_name(file.path)),
+            let file_path = file.file_path.unwrap_or_default();
+            let (buf, path) = match FileKind::from(file_path.as_ref()) {
+                FileKind::Image | FileKind::Unknown => (buf, create_sticker_name(file_path)),
                 FileKind::Tgs => {
                     let mut gz = GzBuilder::new()
                         .filename("sticker.tgs")
@@ -889,7 +881,7 @@ pub async fn callback_handler(
             if !request_context.is_admin() {
                 return Ok(());
             }
-            request_context.bot.answer_callback_query(&q.id).await?;
+            request_context.telegram.answer_callback_query(&q.id).await?;
 
             let user_stats = request_context
                 .database
@@ -898,7 +890,7 @@ pub async fn callback_handler(
             // TODO: allow each user to view their own stats
 
             request_context
-                .bot
+                .telegram
                 .send_markdown(
                     request_context.user_id(),
                     Text::user_stats(user_stats, user_id),
@@ -1108,14 +1100,14 @@ pub async fn callback_handler(
 
 #[tracing::instrument(skip(request_context), err(Debug))]
 #[must_use]
-pub async fn exit_mode(
-    request_context: RequestContext,
+pub async fn exit_mode<E: Env>(
+    request_context: RequestContext<E>,
     notify_if_already_in_normal_mode: bool,
-) -> Result<RequestContext, BotError> {
+) -> Result<RequestContext<E>, BotError> {
     if matches!(request_context.dialog_state(), DialogState::Normal) {
         if notify_if_already_in_normal_mode {
             request_context
-                .bot
+                .telegram
                 .send_markdown(
                     request_context.user_id(),
                     Markdown::escaped("I wasn't doing anything"),
@@ -1130,7 +1122,7 @@ pub async fn exit_mode(
             .update_dialog_state(request_context.user.id, &DialogState::Normal)
             .await?;
         request_context
-            .bot
+            .telegram
             .send_markdown(
                 request_context.user_id(),
                 Markdown::escaped("Back in normal mode"),
@@ -1147,9 +1139,9 @@ pub async fn exit_mode(
 }
 
 #[tracing::instrument(skip(request_context, q), err(Debug))]
-async fn sticker_explore_page(
+async fn sticker_explore_page<E: Env>(
     sticker_id: StickerId,
-    request_context: RequestContext,
+    request_context: RequestContext<E>,
     q: CallbackQuery,
 ) -> Result<(), BotError> {
     answer_callback_query(
@@ -1163,9 +1155,9 @@ async fn sticker_explore_page(
 }
 
 #[tracing::instrument(skip(request_context), err(Debug))]
-pub async fn sticker_explore_keyboard(
+pub async fn sticker_explore_keyboard<E: Env>(
     sticker_id: &StickerId,
-    request_context: RequestContext,
+    request_context: RequestContext<E>,
 ) -> Result<InlineKeyboardMarkup, InternalError> {
     let file = request_context
         .database
@@ -1220,10 +1212,10 @@ fn tags_that_should_be_removed(
 }
 
 #[tracing::instrument(skip(request_context, q), err(Debug))]
-async fn remove_continuous_tag(
+async fn remove_continuous_tag<E: Env>(
     q: CallbackQuery,
     tag: String,
-    request_context: RequestContext,
+    request_context: RequestContext<E>,
 ) -> Result<(), BotError> {
     let (add_tags, remove_tags, already_recommended_sticker_file_ids) =
         match request_context.dialog_state() {
@@ -1285,10 +1277,10 @@ async fn remove_continuous_tag(
 }
 
 #[tracing::instrument(skip(request_context, q), err(Debug))]
-async fn remove_blacklist_tag(
+async fn remove_blacklist_tag<E: Env>(
     q: CallbackQuery,
     tag: String,
-    request_context: RequestContext,
+    request_context: RequestContext<E>,
 ) -> Result<(), BotError> {
     let blacklist = request_context
         .user
@@ -1316,14 +1308,14 @@ async fn remove_blacklist_tag(
 
 /// answers the user by editing the message
 #[tracing::instrument(skip(request_context, q))]
-async fn answer_callback_query(
-    request_context: RequestContext,
+async fn answer_callback_query<E: Env>(
+    request_context: RequestContext<E>,
     q: CallbackQuery,
     text: Option<Markdown>,
     keyboard: Option<InlineKeyboardMarkup>,
     notification: Option<String>,
 ) -> Result<(), BotError> {
-    let bot = request_context.bot;
+    let bot = request_context.telegram;
     if let Some(keyboard) = keyboard {
         if let Some(Message { id, chat, kind, .. }) = q.message {
             if let Some(text) = text {
@@ -1334,22 +1326,20 @@ async fn answer_callback_query(
                 }) = kind
                 {
                     // bot.edit_message_media(chat.id, id, sticker).reply_markup(keyboard).await?;
-                    bot.edit_message_reply_markup(chat.id, id)
-                        .reply_markup(keyboard)
+                    bot.edit_message_reply_markup(chat.id.0, id.0, keyboard)
                         .into_future()
                         .instrument(tracing::info_span!("telegram_bot_edit_message"))
                         .await?;
                 } else {
                     bot.edit_message_markdown(chat.id, id, text)
                         .reply_markup(keyboard)
-                        .link_preview_options(LinkPreviewOptions::new().is_disabled(true))
+                        .disable_link_preview()
                         .into_future()
                         .instrument(tracing::info_span!("telegram_bot_edit_message"))
                         .await?;
                 }
             } else {
-                bot.edit_message_reply_markup(chat.id, id)
-                    .reply_markup(keyboard)
+                bot.edit_message_reply_markup(chat.id.0, id.0, keyboard)
                     .into_future()
                     .instrument(tracing::info_span!("telegram_bot_edit_message"))
                     .await?;
@@ -1378,14 +1368,14 @@ async fn answer_callback_query(
     };
     match result {
         Ok(_) => Ok(()),
-        Err(err) if teloxide_error_can_safely_be_ignored(&err) => Ok(()),
+        Err(err) if err.is_query_too_old() => Ok(()),
         Err(err) => Err(err.into()),
     }
 }
 
 const EXAMPLES_REQUIRED: usize = 2;
 
-async fn create_tag(state: &TagCreator, request_context: &RequestContext) -> Result<(), BotError> {
+async fn create_tag<E: Env>(state: &TagCreator, request_context: &RequestContext<E>) -> Result<(), BotError> {
     // TODO: check if valid
     if state.example_sticker_id.len() < EXAMPLES_REQUIRED {
         return Err(UserError::ValidationError(format!(

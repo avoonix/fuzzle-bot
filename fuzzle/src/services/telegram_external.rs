@@ -1,106 +1,59 @@
 use std::sync::Arc;
 
-use reqwest::{Client, Error, Response};
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use url::Url;
+use env::{Body, Env, Request, Transport};
+use serde::{Deserialize, de::DeserializeOwned};
 
-use crate::{fmetrics::TracedRequest, util::StickerSetId};
-
-struct Inner {
-    http_client: Client,
-    base_url: Url,
-}
+use crate::{fmetrics::trace_headers, util::StickerSetId};
 
 #[derive(Clone)]
-pub struct ExternalTelegramService {
-    inner: Arc<Inner>,
+pub struct ExternalTelegramService<E: Env> {
+    env: E,
+    base_url: Option<Arc<str>>,
 }
 
 /// Telegram features handled by an external service
-impl ExternalTelegramService {
-    pub fn new(base_url: &str) -> Self {
+impl<E: Env> ExternalTelegramService<E> {
+    pub fn new(env: E, base_url: Option<&str>) -> Self {
         Self {
-            inner: Arc::new(Inner {
-                http_client: Client::new(),
-                base_url: Url::parse(&base_url)
-                    .expect("invalid base url for external telegram services"),
-            }),
+            env,
+            base_url: base_url.map(|url| url.trim_end_matches('/').into()),
         }
+    }
+
+    pub const fn is_configured(&self) -> bool {
+        self.base_url.is_some()
     }
 
     #[tracing::instrument(skip(self))]
     pub async fn get_sticker_pack_id(&self, name: String) -> Option<StickerPackResponse> {
-        let py_result = self
-            .inner
-            .http_client
-            .post(self.inner.base_url.join("/stickers/resolve").unwrap())
-            .header("Content-Type", "application/json")
-            .json(&serde_json::json!({ "short_name": name }))
-            .send_traced("HTTP POST /stickers/resolve")
-            .await;
-        Self::handle_res(py_result).await
+        let body = serde_json::to_vec(&serde_json::json!({ "short_name": name })).ok()?;
+        self.call("/stickers/resolve", Some(Body::json(body.into()))).await
     }
 
     #[tracing::instrument(skip(self))]
-    pub async fn list_discovered_sticker_packs(
-        &self,
-        offset: usize,
-        limit: usize,
-    ) -> Option<StickerPacksResponse> {
-        let py_result = self
-            .inner
-            .http_client
-            .get(self.inner.base_url.join("/stickers/packs").unwrap())
-            .query(&[("offset", offset.to_string()), ("limit", limit.to_string())])
-            .send_traced("HTTP GET /stickers/packs")
-            .await;
-        Self::handle_res(py_result).await
+    pub async fn list_discovered_sticker_packs(&self, offset: usize, limit: usize) -> Option<StickerPacksResponse> {
+        self.call(&format!("/stickers/packs?offset={offset}&limit={limit}"), None).await
     }
 
-    // TODO: use this feature somewhere
-    #[tracing::instrument(skip(self))]
-    pub async fn resolve_user_id_to_username(&self, user_id: i64) -> Option<UserResolveResponse> {
-        let py_result = self
-            .inner
-            .http_client
-            .post(self.inner.base_url.join("/user/resolve").unwrap())
-            .header("Content-Type", "application/json")
-            .json(&serde_json::json!({ "user_id": user_id }))
-            .send_traced("HTTP POST /user/resolve")
-            .await;
-        Self::handle_res(py_result).await
-    }
-
-    // TODO: use this feature somewhere (and add heavy rate limiting)
-    /// can be channel or user name
-    #[tracing::instrument(skip(self))]
-    pub async fn resolve_username_to_id(&self, name: String) -> Option<EntityResolveResponse> {
-        let py_result = self
-            .inner
-            .http_client
-            .post(self.inner.base_url.join("/entity/resolve").unwrap())
-            .header("Content-Type", "application/json")
-            .json(&serde_json::json!({ "username": name }))
-            .send_traced("HTTP POST /entity/resolve")
-            .await;
-        Self::handle_res(py_result).await
-    }
-
-    async fn handle_res<T: DeserializeOwned>(py_result: Result<Response, Error>) -> Option<T> {
-        match py_result {
-            Ok(resp) => match resp.error_for_status() {
-                Ok(success_resp) => match success_resp.json::<T>().await {
-                    Ok(py_response) => Some(py_response),
-                    Err(e) => {
-                        tracing::warn!(error = %e, "Invalid external telegram service response");
-                        None
-                    }
-                },
+    async fn call<T: DeserializeOwned>(&self, path: &str, body: Option<Body>) -> Option<T> {
+        let base_url = self.base_url.as_ref()?;
+        let request = Request {
+            headers: trace_headers(),
+            body,
+            ..Request::get(format!("{base_url}{path}"))
+        };
+        match self.env.transport().send(request).await {
+            Ok(response) if response.status == 200 => match serde_json::from_slice(&response.body) {
+                Ok(response) => Some(response),
                 Err(e) => {
-                    tracing::warn!(error = %e, "External telegram service returned error status");
+                    tracing::warn!(error = %e, "Invalid external telegram service response");
                     None
                 }
             },
+            Ok(response) => {
+                tracing::warn!(status = response.status, "External telegram service returned error status");
+                None
+            }
             Err(e) => {
                 tracing::warn!(error = %e, "Failed to call External telegram service");
                 None
@@ -126,16 +79,4 @@ pub struct StickerPackResponseEntry {
     pub short_name: StickerSetId,
     pub title: String,
     pub telegram_pack_id: Option<i64>,
-}
-
-#[derive(Deserialize, Debug)]
-pub struct UserResolveResponse {
-    pub username: String,
-}
-
-#[derive(Deserialize, Debug)]
-pub struct EntityResolveResponse {
-    pub canonical_username: String,
-    pub entity_id: i64,
-    pub is_user: bool,
 }

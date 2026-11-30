@@ -31,7 +31,7 @@ pub struct Text;
 impl Text {
     #[must_use]
     pub fn get_help_text(admin: bool) -> Markdown {
-        Markdown::new(if admin {
+        let commands = if admin {
             format!(
                 "{}\n\n{}",
                 escape(&user_command_description()),
@@ -39,7 +39,11 @@ impl Text {
             )
         } else {
             user_command_description()
-        })
+        };
+        Markdown::new(format!(
+            "{commands}\n\n{}",
+            escape("Tag buttons: blue tag means the sticker can be found with this tag")
+        ))
     }
 
     #[must_use]

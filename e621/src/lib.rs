@@ -8,6 +8,7 @@ use serde::{Deserialize, de::DeserializeOwned};
 pub use filter::*;
 
 pub const EXPORTS_URL: &str = "https://e621.net/db_exports.json";
+const USER_AGENT: &str = concat!("fuzzle-bot/", env!("CARGO_PKG_VERSION"));
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -92,7 +93,10 @@ impl<E: Env> E621Client<E> {
         let response = self
             .env
             .transport()
-            .send(Request { url: url.to_owned() })
+            .send(Request {
+                headers: vec![("user-agent", USER_AGENT.to_owned())],
+                ..Request::get(url)
+            })
             .await?;
         if !(200..300).contains(&response.status) {
             return Err(Error::Status {

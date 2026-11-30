@@ -1,4 +1,5 @@
 mod export;
+mod job;
 mod moderation_task;
 mod stats;
 mod sticker;
@@ -23,6 +24,7 @@ use tracing::{error, log::LevelFilter};
 use crate::bot::InternalError;
 
 pub use tag_tables::{E621Checksums, TagSnapshot};
+pub use job::{Job, JobKind, Priority, MAX_ATTEMPTS, retry_delay};
 
 use super::DatabaseError;
 use super::User;
@@ -42,11 +44,12 @@ pub type SqlitePool = deadpool_diesel::Pool<deadpool_diesel::Manager<diesel::Sql
 #[derive(Clone)]
 pub struct Database {
     pool: SqlitePool,
+    public_tag_min_votes: i64,
 }
 
 impl Database {
     #[tracing::instrument(name = "Database::new", err(Debug))]
-    pub async fn new(path: PathBuf) -> Result::<Self, InternalError> {
+    pub async fn new(path: PathBuf, public_tag_min_votes: i64) -> Result::<Self, InternalError> {
         let manager = Manager::new(path.to_str().unwrap(), Runtime::Tokio1);
          let pool = Pool::builder(manager)
         .max_size(69)
@@ -107,7 +110,7 @@ impl Database {
         .build()
         .expect("pool to be valid");
 
-        let database = Self { pool };
+        let database = Self { pool, public_tag_min_votes };
 
         database.health_check().await?;
         database.run_migrations().await?;
@@ -148,6 +151,13 @@ impl Database {
     #[tracing::instrument(skip(self), err(Debug))]
     async fn run_migrations(&self) -> Result<(), DatabaseError> {
         self.exec(|conn| {
+                conn.batch_execute(
+                    "CREATE TABLE IF NOT EXISTS __diesel_schema_migrations (version VARCHAR(50) PRIMARY KEY NOT NULL, run_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP);
+                     UPDATE __diesel_schema_migrations SET version = CASE version
+                        WHEN '1' THEN '0001' WHEN '2' THEN '0002' WHEN '3' THEN '0003' WHEN '4' THEN '0004' WHEN '5' THEN '0005'
+                        WHEN '6' THEN '0006' WHEN '7' THEN '0007' WHEN '202602061804220000' THEN '0008' WHEN '202602070838160000' THEN '0009'
+                        WHEN '8' THEN '0010' WHEN '9' THEN '0011' WHEN '10' THEN '0012' ELSE version END;",
+                )?;
                 conn.run_pending_migrations(MIGRATIONS)
                     .map_err(|err| anyhow::anyhow!(err.to_string()))?;
 

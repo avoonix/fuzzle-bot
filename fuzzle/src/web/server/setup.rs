@@ -19,7 +19,7 @@ pub fn setup_public_server(
     lift_service: LiftService,
     // tag_worker: TagWorker,
     vector_db: VectorDatabase,
-    services: Services,
+    services: Services<env::RealEnv>,
 ) {
     tokio::spawn(async move {
         let addr = config.http_listen_address.clone();

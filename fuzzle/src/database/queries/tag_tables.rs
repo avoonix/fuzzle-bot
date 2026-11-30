@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono::NaiveDateTime;
 use diesel::connection::SimpleConnection;
@@ -16,7 +16,6 @@ pub const OWN_TAG: i64 = 0;
 pub const E621_TAG: i64 = 1;
 
 const IMPLIED_TAGS_BATCH: i64 = 20_000;
-const MIN_TYPO_SCORE: f64 = 0.5;
 const MIN_RESOLVE_SCORE: f64 = 0.7;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -59,6 +58,12 @@ struct CategoryRow {
     id: String,
     #[diesel(sql_type = BigInt)]
     category: i64,
+}
+
+#[derive(QueryableByName)]
+struct Name {
+    #[diesel(sql_type = Text)]
+    name: String,
 }
 
 #[derive(QueryableByName)]
@@ -118,6 +123,7 @@ impl Database {
         let tag_rows = serde_json::to_string(&tag_rows)?;
         let aliases = serde_json::to_string(&tags.aliases)?;
         let implications = serde_json::to_string(&tags.implications)?;
+        let min_votes = self.public_tag_min_votes;
         self.exec(move |conn| {
             conn.immediate_transaction::<_, DatabaseError, _>(|conn| {
                 for (table, columns, rows) in [
@@ -140,13 +146,13 @@ impl Database {
                 .bind::<Nullable<Text>, _>(&checksums.aliases)
                 .bind::<Nullable<Text>, _>(&checksums.implications)
                 .execute(conn)?;
-                Self::rebuild_tag_tables(conn)
+                Self::rebuild_tag_tables(conn, min_votes)
             })
         })
         .await
     }
 
-    pub(super) fn rebuild_tag_tables(conn: &mut SqliteConnection) -> Result<(), DatabaseError> {
+    pub(super) fn rebuild_tag_tables(conn: &mut SqliteConnection, min_votes: i64) -> Result<(), DatabaseError> {
         conn.batch_execute(&format!(
             "DELETE FROM tag WHERE source = {E621_TAG};
              INSERT OR IGNORE INTO tag (id, category, post_count, source)
@@ -177,35 +183,48 @@ impl Database {
              INSERT INTO tag_closure (tag, implied) SELECT tag, implied FROM closure;"
         ))?;
 
+        let renamed: Vec<String> = sql_query(
+            "SELECT DISTINCT sticker_file_id AS name FROM sticker_file_tag_vote WHERE tag IN (SELECT alias FROM tag_alias)",
+        )
+        .load::<Name>(conn)?
+        .into_iter()
+        .map(|row| row.name)
+        .collect();
         conn.batch_execute(
             "DELETE FROM tag_name_fts;
              INSERT INTO tag_name_fts (name, tag) SELECT id, id FROM tag UNION ALL SELECT alias, tag FROM tag_alias;
 
-             INSERT OR IGNORE INTO sticker_file_tag (sticker_file_id, tag, added_by_user_id, created_at)
-             SELECT s.sticker_file_id, a.tag, s.added_by_user_id, s.created_at
+             INSERT OR IGNORE INTO sticker_file_tag (sticker_file_id, tag, created_at)
+             SELECT s.sticker_file_id, a.tag, s.created_at
              FROM sticker_file_tag s JOIN tag_alias a ON a.alias = s.tag;
              DELETE FROM sticker_file_tag WHERE tag IN (SELECT alias FROM tag_alias);
-             UPDATE sticker_file_tag_history SET tag = (SELECT a.tag FROM tag_alias a WHERE a.alias = sticker_file_tag_history.tag)
-             WHERE tag IN (SELECT alias FROM tag_alias);
+             INSERT INTO sticker_file_tag_vote (sticker_file_id, tag, user_id, vote, created_at)
+             SELECT v.sticker_file_id, a.tag, v.user_id, v.vote, v.created_at
+             FROM sticker_file_tag_vote v JOIN tag_alias a ON a.alias = v.tag WHERE true
+             ON CONFLICT (sticker_file_id, tag, coalesce(user_id, 0)) DO UPDATE SET vote = excluded.vote, created_at = excluded.created_at
+             WHERE excluded.created_at > sticker_file_tag_vote.created_at;
+             DELETE FROM sticker_file_tag_vote WHERE tag IN (SELECT alias FROM tag_alias);
              UPDATE user SET blacklist = (
                  SELECT json_group_array(DISTINCT coalesce(a.tag, j.value))
                  FROM json_each(user.blacklist) j LEFT JOIN tag_alias a ON a.alias = j.value
              )
              WHERE EXISTS (SELECT 1 FROM json_each(user.blacklist) j JOIN tag_alias a ON a.alias = j.value);",
         )?;
+        super::sticker_tagging::refresh_public_tags(conn, &renamed, min_votes)?;
         Ok(())
     }
 
     /// Builds the derived tag tables if they have never been built, e.g. on the first start after the migration.
     #[tracing::instrument(skip(self), err(Debug))]
     pub async fn build_tag_tables_if_missing(&self) -> Result<bool, DatabaseError> {
-        self.exec(|conn| {
+        let min_votes = self.public_tag_min_votes;
+        self.exec(move |conn| {
             conn.immediate_transaction(|conn| {
                 let built: Count = sql_query("SELECT EXISTS (SELECT 1 FROM tag_closure) AS count").get_result(conn)?;
                 if built.count == 1 {
                     return Ok(false);
                 }
-                Self::rebuild_tag_tables(conn)?;
+                Self::rebuild_tag_tables(conn, min_votes)?;
                 Ok(true)
             })
         })
@@ -269,41 +288,8 @@ impl Database {
         if query.is_empty() {
             return Ok(vec![]);
         }
-        let mut found = self
-            .exec({
-                let query = query.clone();
-                move |conn| {
-                    let escaped = escape_glob(&query);
-                    let pattern = if query.chars().count() >= 3 {
-                        format!("*{escaped}*")
-                    } else {
-                        format!("{escaped}*")
-                    };
-                    let rows: Vec<Pair> = sql_query(
-                        "SELECT f.tag AS a, f.name AS b FROM tag_name_fts f JOIN tag t ON t.id = f.tag
-                         WHERE f.name GLOB ?1
-                         ORDER BY f.name = ?2 DESC, f.name GLOB ?3 DESC, t.post_count DESC NULLS LAST, f.name
-                         LIMIT ?4",
-                    )
-                    .bind::<Text, _>(pattern)
-                    .bind::<Text, _>(&query)
-                    .bind::<Text, _>(format!("{escaped}*"))
-                    .bind::<BigInt, _>(limit as i64 * 2)
-                    .load(conn)?;
-                    Ok::<_, DatabaseError>(rows.into_iter().map(|r| r.a).collect_vec())
-                }
-            })
-            .await?;
-        if found.len() < limit {
-            found.extend(
-                self.typo_candidates(&query)
-                    .await?
-                    .into_iter()
-                    .filter(|(_, score)| *score >= MIN_TYPO_SCORE)
-                    .map(|(tag, _)| tag),
-            );
-        }
-        Ok(found.into_iter().unique().take(limit).collect())
+        let (prefix, trigram) = self.scored_matches(&query).await?;
+        Ok(prefix.into_iter().chain(trigram).map(|(tag, _)| tag).unique().take(limit).collect())
     }
 
     #[tracing::instrument(skip(self), err(Debug))]
@@ -316,12 +302,12 @@ impl Database {
         if exact.is_some() {
             return Ok(exact);
         }
-        Ok(self
-            .typo_candidates(&name)
-            .await?
-            .into_iter()
-            .find(|(_, score)| *score >= MIN_RESOLVE_SCORE)
-            .map(|(tag, _)| tag))
+        let (prefix, trigram) = self.scored_matches(&name).await?;
+        let best = match (prefix.into_iter().next(), trigram.into_iter().next()) {
+            (Some(p), Some(t)) => Some(if p.1 > t.1 { p } else { t }),
+            (p, t) => p.or(t),
+        };
+        Ok(best.filter(|(_, score)| *score >= MIN_RESOLVE_SCORE).map(|(tag, _)| tag))
     }
 
     #[tracing::instrument(skip(self), err(Debug))]
@@ -343,36 +329,53 @@ impl Database {
         .await
     }
 
-    async fn typo_candidates(&self, query: &str) -> Result<Vec<(String, f64)>, DatabaseError> {
-        let trigrams = query
-            .chars()
-            .collect_vec()
-            .windows(3)
-            .map(|w| format!("\"{}\"", w.iter().collect::<String>().replace('"', "\"\"")))
-            .unique()
-            .join(" OR ");
-        if trigrams.is_empty() {
-            return Ok(vec![]);
-        }
+    async fn scored_matches(&self, query: &str) -> Result<(Vec<(String, f64)>, Vec<(String, f64)>), DatabaseError> {
         let rows = self
-            .exec(move |conn| {
-                let rows: Vec<Pair> = sql_query(
-                    "SELECT tag_name_fts.tag AS a, tag_name_fts.name AS b FROM tag_name_fts
-                     JOIN tag t ON t.id = tag_name_fts.tag
-                     WHERE tag_name_fts MATCH ?1
-                     ORDER BY rank, t.post_count DESC NULLS LAST LIMIT 200",
+            .exec({
+                let query = query.to_owned();
+                move |conn| {
+                let prefix: Vec<Pair> = sql_query(
+                    "SELECT tag AS a, name AS b FROM tag_name_fts WHERE name GLOB ?1 ORDER BY length(name), name LIMIT 20",
                 )
-                .bind::<Text, _>(trigrams)
+                .bind::<Text, _>(format!("{}*", escape_glob(&query)))
                 .load(conn)?;
-                Ok::<_, DatabaseError>(rows)
-            })
+                let trigrams = query
+                    .chars()
+                    .collect_vec()
+                    .windows(3)
+                    .map(|w| format!("\"{}\"", w.iter().collect::<String>().replace('"', "\"\"")))
+                    .unique()
+                    .join(" OR ");
+                let similar: Vec<Pair> = if trigrams.is_empty() {
+                    vec![]
+                } else {
+                    sql_query("SELECT tag AS a, name AS b FROM tag_name_fts WHERE tag_name_fts MATCH ?1 ORDER BY rank LIMIT 200")
+                        .bind::<Text, _>(trigrams)
+                        .load(conn)?
+                };
+                Ok::<_, DatabaseError>((prefix, similar))
+            }})
             .await?;
-        Ok(rows
+        let length = |s: &str| s.chars().count() as f64;
+        let prefix = rows.0.into_iter().map(|r| (r.a, length(query) / length(&r.b))).collect();
+        let wanted = padded_trigrams(query);
+        let trigram = rows
+            .1
             .into_iter()
-            .map(|r| (r.a, sorensen_dice(query, &r.b)))
+            .filter_map(|r| {
+                let found = padded_trigrams(&r.b);
+                let shared = wanted.intersection(&found).count();
+                (shared >= wanted.len() / 2).then(|| (r.a, shared as f64 / wanted.union(&found).count() as f64))
+            })
             .sorted_by(|(_, a), (_, b)| b.total_cmp(a))
-            .collect())
+            .take(20)
+            .collect();
+        Ok((prefix, trigram))
     }
+}
+
+fn padded_trigrams(text: &str) -> HashSet<String> {
+    format!("__{text}__").chars().collect_vec().windows(3).map(|w| w.iter().collect()).collect()
 }
 
 fn escape_glob(text: &str) -> String {
@@ -384,19 +387,3 @@ fn escape_glob(text: &str) -> String {
         .collect()
 }
 
-fn sorensen_dice(a: &str, b: &str) -> f64 {
-    let bigrams = |s: &str| s.chars().collect_vec().windows(2).map(|w| (w[0], w[1])).collect_vec();
-    let (a, mut b) = (bigrams(a), bigrams(b));
-    let total = a.len() + b.len();
-    if total == 0 {
-        return 0.0;
-    }
-    let mut shared = 0;
-    for pair in a {
-        if let Some(i) = b.iter().position(|p| *p == pair) {
-            b.swap_remove(i);
-            shared += 1;
-        }
-    }
-    2.0 * shared as f64 / total as f64
-}

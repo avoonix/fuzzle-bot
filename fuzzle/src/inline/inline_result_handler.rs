@@ -1,3 +1,4 @@
+use env::Env;
 use teloxide::prelude::*;
 use tracing::Instrument;
 
@@ -9,9 +10,9 @@ use crate::{
 use super::result_id::InlineQueryResultId;
 
 #[tracing::instrument(skip(request_context))]
-pub async fn inline_result_handler_wrapper(
+pub async fn inline_result_handler_wrapper<E: Env>(
     q: ChosenInlineResult,
-    request_context: TracedMessage<RequestContext>,
+    request_context: TracedMessage<RequestContext<E>>,
 ) -> Result<(), ()> {
     let span = tracing::info_span!(
         parent: request_context.span,
@@ -29,9 +30,9 @@ pub async fn inline_result_handler_wrapper(
 }
 
 #[tracing::instrument(skip(request_context, q), err(Debug))]
-pub async fn inline_result_handler(
+pub async fn inline_result_handler<E: Env>(
     q: ChosenInlineResult,
-    request_context: RequestContext,
+    request_context: RequestContext<E>,
 ) -> Result<(), InternalError> {
     let result = InlineQueryResultId::try_from(q.result_id)?;
     match result {

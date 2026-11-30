@@ -58,11 +58,16 @@ impl Debug for VectorDatabase {
 }
 
 impl VectorDatabase {
+    pub fn without_init(url: &str) -> Result<Self, VectorDatabaseError> {
+        Ok(Self {
+            client: Arc::new(Qdrant::from_url(url).skip_compatibility_check().build()?),
+        })
+    }
+
     #[tracing::instrument(name = "VectorDatabase::new", err(Debug))]
     pub async fn new(url: &str) -> Result<Self, VectorDatabaseError> {
-        let client = Qdrant::from_url(url).build()?;
         let client = Self {
-            client: Arc::new(client),
+            client: Arc::new(Qdrant::from_url(url).build()?),
         };
         client.init_sticker_collection().await?;
         client.init_tag_collection().await?;

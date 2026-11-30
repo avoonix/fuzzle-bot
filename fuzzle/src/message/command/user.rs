@@ -1,4 +1,6 @@
-use crate::bot::{Bot, BotError, BotExt, InternalError, RequestContext, SendDocumentExt};
+use env::Env;
+use crate::callback::tagging_keyboard;
+use crate::bot::{Bot, BotError, TelegramExt, InternalError, RequestContext, SendDocumentExt};
 
 use crate::callback::exit_mode;
 use crate::database::{export_database, Database, DialogState, Sticker, TagCreator};
@@ -8,10 +10,8 @@ use crate::tags::suggest_tags;
 use crate::text::{Markdown, Text};
 
 use itertools::Itertools;
-use teloxide::types::{
-    BotCommand, InputFile, KeyboardButton, KeyboardMarkup, LinkPreviewOptions, MessageId,
-    ReplyMarkup,
-};
+use telegram::{KeyboardButton, KeyboardMarkup};
+use teloxide::types::{BotCommand, InputFile, MessageId};
 use tracing::warn;
 
 use teloxide::{prelude::*, utils::command::BotCommands};
@@ -63,10 +63,10 @@ impl RegularCommand {
     }
 
     #[tracing::instrument(skip(self, msg, request_context))]
-    pub async fn execute(
+    pub async fn execute<E: Env>(
         self,
         msg: Message,
-        request_context: RequestContext,
+        request_context: RequestContext<E>,
     ) -> Result<(), BotError> {
         match self {
             Self::Export => {
@@ -74,14 +74,14 @@ impl RegularCommand {
             }
             Self::Privacy => {
                 request_context
-                    .bot
+                    .telegram
                     .send_markdown(msg.chat.id, Text::privacy(PrivacyPolicy::Introduction))
                     .reply_markup(Keyboard::privacy(PrivacyPolicy::Introduction))
                     .await?;
             }
             Self::Help => {
                 request_context
-                    .bot
+                    .telegram
                     .send_markdown(msg.chat.id, Text::get_help_text(request_context.is_admin()))
                     .reply_markup(Keyboard::make_help_keyboard())
                     .await?;
@@ -91,7 +91,7 @@ impl RegularCommand {
                 match start_parameter {
                     StartParameter::Blacklist => {
                         request_context
-                            .bot
+                            .telegram
                             .send_markdown(msg.chat.id, Text::blacklist())
                             .reply_markup(Keyboard::blacklist(&request_context.user.blacklist))
                             .await?;
@@ -106,11 +106,8 @@ impl RegularCommand {
                                 .await?;
                             if let Some(sticker) = sticker {
                                 request_context
-                                    .bot
-                                    .send_sticker(
-                                        msg.chat.id,
-                                        InputFile::file_id(sticker.telegram_file_identifier),
-                                    )
+                                    .telegram
+                                    .send_sticker(msg.chat.id.0, sticker.telegram_file_identifier)
                                     .disable_notification(true)
                                     .await?;
                             } else {
@@ -120,13 +117,13 @@ impl RegularCommand {
                             warn!("greeting sticker id is not set");
                         }
                         request_context
-                            .bot
+                            .telegram
                             .send_markdown(msg.chat.id, Text::get_start_text())
-                            .reply_to_message_id(msg.id)
+                            .reply_to_message_id(msg.id.0)
                             .allow_sending_without_reply(true)
                             .await?;
                         request_context
-                            .bot
+                            .telegram
                             .send_markdown(msg.chat.id, Text::get_main_text())
                             .reply_markup(Keyboard::make_main_keyboard())
                             .disable_notification(true)
@@ -134,7 +131,7 @@ impl RegularCommand {
                     }
                     StartParameter::Help => {
                         request_context
-                            .bot
+                            .telegram
                             .send_markdown(
                                 msg.chat.id,
                                 Text::get_help_text(request_context.is_admin()),
@@ -146,7 +143,7 @@ impl RegularCommand {
             }
             Self::Settings => {
                 request_context
-                    .bot
+                    .telegram
                     .send_markdown(
                         msg.chat.id,
                         Text::get_settings_text(
@@ -161,9 +158,9 @@ impl RegularCommand {
             Self::Stats => {
                 let stats = request_context.database.get_stats().await?;
                 request_context
-                    .bot
+                    .telegram
                     .send_markdown(msg.chat.id, Text::general_stats(stats))
-                    .link_preview_options(LinkPreviewOptions::new().is_disabled(true))
+                    .disable_link_preview()
                     .reply_markup(Keyboard::general_stats())
                     .await?;
             }
@@ -180,7 +177,7 @@ impl RegularCommand {
                     .await?;
                 } else {
                     request_context
-                        .bot
+                        .telegram
                         .send_markdown(msg.chat.id, Markdown::escaped("No stickers to tag!"))
                         .await?;
                 }
@@ -193,7 +190,7 @@ impl RegularCommand {
                 | DialogState::StickerRecommender { .. }
                 | DialogState::TagCreator { .. } => {
                     request_context
-                        .bot
+                        .telegram
                         .send_markdown(
                             msg.chat.id,
                             Markdown::escaped("Choose a tag to apply to multiple stickers"),
@@ -203,7 +200,7 @@ impl RegularCommand {
                 }
                 DialogState::ContinuousTag(continuous_tag) => {
                     request_context
-                        .bot
+                        .telegram
                         .send_markdown(
                             msg.chat.id,
                             Text::get_continuous_tag_mode_text(
@@ -227,14 +224,14 @@ impl RegularCommand {
                 | DialogState::StickerRecommender { .. }
                 | DialogState::ContinuousTag { .. } => {
                     request_context
-                        .bot
+                        .telegram
                         .send_markdown(msg.chat.id, Markdown::escaped("Give your new tag a name"))
                         .reply_markup(Keyboard::tag_creator_initial())
                         .await?;
                 }
                 DialogState::TagCreator(tag_creator) => {
                     request_context
-                        .bot
+                        .telegram
                         .send_markdown(
                             msg.chat.id,
                             Markdown::escaped(format!(
@@ -272,7 +269,7 @@ impl RegularCommand {
                     };
 
                 request_context
-                    .bot
+                    .telegram
                     .send_markdown(
                         msg.chat.id,
                         Text::sticker_recommender_text(
@@ -280,8 +277,8 @@ impl RegularCommand {
                             negative_sticker_id.len(),
                         ),
                     )
-                    .reply_markup(ReplyMarkup::Keyboard(
-                        KeyboardMarkup::new(vec![
+                    .reply_markup(KeyboardMarkup::new(
+                        vec![
                             // TODO: move to keyboard struct
                             vec![KeyboardButton::new("/stickerrecommendermode")],
                             vec![
@@ -289,10 +286,8 @@ impl RegularCommand {
                                 KeyboardButton::new("/autosuggest"),
                             ],
                             vec![KeyboardButton::new("/cancel")],
-                        ])
-                        .resize_keyboard()
-                        .persistent()
-                        .input_field_placeholder("Sticker Recommender Mode"),
+                        ],
+                        "Sticker Recommender Mode",
                     ))
                     .await?;
             }
@@ -302,12 +297,12 @@ impl RegularCommand {
                     .clear_recently_used_stickers(request_context.user.id)
                     .await?;
                 request_context
-                    .bot
+                    .telegram
                     .send_markdown(
                         msg.chat.id,
                         Markdown::escaped("Cleared recently used stickers"),
                     )
-                    .reply_to_message_id(msg.id)
+                    .reply_to_message_id(msg.id.0)
                     .allow_sending_without_reply(true)
                     .await?;
             } // TODO: this kind of reply markup can be used to have users check the correctness of tags
@@ -324,47 +319,18 @@ impl RegularCommand {
     }
 }
 
-pub async fn send_sticker_with_tag_input(
+pub async fn send_sticker_with_tag_input<E: Env>(
     sticker: Sticker,
-    request_context: RequestContext,
+    request_context: RequestContext<E>,
     message_chat_id: ChatId,
     message_id: MessageId,
 ) -> Result<(), BotError> {
     request_context
-        .bot
-        .send_sticker(
-            message_chat_id,
-            InputFile::file_id(sticker.telegram_file_identifier),
-        )
+        .telegram
+        .send_sticker(message_chat_id.0, sticker.telegram_file_identifier)
         .reply_markup(match request_context.dialog_state() {
             DialogState::Normal | DialogState::ContinuousTag { .. } => {
-                let tags = request_context
-                    .database
-                    .get_sticker_tags(&sticker.id)
-                    .await?;
-                let suggested_tags = suggest_tags(
-                    &sticker.id,
-                    request_context.bot.clone(),
-                    request_context.tag_manager.clone(),
-                    request_context.database.clone(),
-                    request_context.lift.clone(),
-                    request_context.vector_db.clone(),
-                    // request_context.tag_worker.clone(),
-                )
-                .await?;
-                let is_locked = request_context
-                    .database
-                    .get_sticker_file_by_sticker_id(&sticker.id)
-                    .await?
-                    .map_or(false, |file| file.tags_locked_by_user_id.is_some());
-                Keyboard::tagging(
-                    &tags,
-                    &sticker.id,
-                    &suggested_tags,
-                    is_locked,
-                    request_context.is_continuous_tag_state(),
-                    request_context.tag_manager.clone(),
-                )?
+                tagging_keyboard(&request_context, &sticker.id, request_context.is_continuous_tag_state()).await?
             }
             DialogState::StickerRecommender {
                 positive_sticker_id,
@@ -385,7 +351,7 @@ pub async fn send_sticker_with_tag_input(
             }
             DialogState::TagCreator(tag_creator) => Keyboard::tag_creator(&tag_creator),
         })
-        .reply_to_message_id(message_id)
+        .reply_to_message_id(message_id.0)
         .allow_sending_without_reply(true)
         .await?;
     Ok(())
