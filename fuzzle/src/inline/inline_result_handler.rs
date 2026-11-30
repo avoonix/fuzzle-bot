@@ -15,7 +15,7 @@ pub async fn inline_result_handler_wrapper<E: Env>(
     request_context: TracedMessage<RequestContext<E>>,
 ) -> Result<(), ()> {
     let span = tracing::info_span!(
-        parent: request_context.span,
+        parent: &request_context.span,
         "inline_result_handler",
     );
     async move {

@@ -221,7 +221,7 @@ pub async fn message_handler_wrapper<E: Env>(
     request_context: TracedMessage<RequestContext<E>>,
 ) -> Result<(), ()> {
     let span = tracing::info_span!(
-        parent: request_context.span, 
+        parent: &request_context.span, 
         "message_handler",
     );
     async move {
