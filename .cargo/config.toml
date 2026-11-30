@@ -1,2 +1,5 @@
 [registry]
 global-min-publish-age = "10 days"
+
+[env]
+RUST_MIN_STACK = "8388608"
