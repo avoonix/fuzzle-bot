@@ -1,150 +1,84 @@
-use chrono::{DateTime, Utc};
-use itertools::Itertools;
-use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex, PoisonError, RwLock},
-};
-use tracing::warn;
+use std::sync::{Arc, RwLock};
 
-use tokio::sync::{mpsc, oneshot};
+use itertools::Itertools;
 
 use crate::{
-    Config,
-    bot::InternalError,
-    database::Database,
-    tags::{
-        Category, DatabaseTags, E621Tags, ScoredTagSuggestion, TagManager2, TagRepository, Tfidf,
-    },
-    util::Emoji,
+    database::{Database, DatabaseError, TagSnapshot},
+    tags::Category,
 };
+
+const FOUND_TAGS_LIMIT: usize = 50;
 
 #[derive(Clone)]
 pub struct TagManagerService {
-    // TODO: rename
-    tag_manager: Arc<RwLock<TagManager2>>,
     database: Database,
-    config: Arc<Config>,
+    snapshot: Arc<RwLock<TagSnapshot>>,
 }
 
 impl TagManagerService {
-    #[tracing::instrument(skip(database, config))]
-    pub async fn new(database: Database, config: Arc<Config>) -> Result<Self, InternalError> {
-        let db = DatabaseTags::new(database.clone()).await?;
-        let e6 = E621Tags::new(config.tag_cache()).await?;
-
-        let thread_span = tracing::info_span!("spawn_blocking_new_tag_manager").or_current();
-        let tag_manager = tokio::task::spawn_blocking(move || {
-            thread_span.in_scope(|| {
-                Arc::new(RwLock::new(TagManager2::new(vec![
-                    TagRepository::DatabaseTags(db),
-                    TagRepository::E621Tags(e6),
-                ])))
-            })
-        })
-        .await?;
-
-        let manager = Self {
-            tag_manager,
+    #[tracing::instrument(skip(database), err(Debug))]
+    pub async fn new(database: Database) -> Result<Self, DatabaseError> {
+        let snapshot = database.load_tag_snapshot().await?;
+        Ok(Self {
             database,
-            config,
-        };
-        Ok(manager)
+            snapshot: Arc::new(RwLock::new(snapshot)),
+        })
     }
 
-    /// waits for completion
-    #[tracing::instrument(skip(self))]
-    pub async fn recompute(&self) -> Result<(), InternalError> {
-        let db = DatabaseTags::new(self.database.clone()).await?;
-        let e6 = E621Tags::new(self.config.tag_cache()).await?;
-        let thread_span = tracing::info_span!("spawn_blocking_new_tag_manager").or_current();
-        let mut tag_manager = tokio::task::spawn_blocking(move || {
-            thread_span.in_scope(|| {
-                TagManager2::new(vec![
-                    TagRepository::DatabaseTags(db),
-                    TagRepository::E621Tags(e6),
-                ])
-            })
-        })
-        .await?;
-        {
-            let mut m = self.tag_manager.write().unwrap();
-            *m = tag_manager;
-        }
+    #[tracing::instrument(skip(self), err(Debug))]
+    pub async fn reload(&self) -> Result<(), DatabaseError> {
+        let snapshot = self.database.load_tag_snapshot().await?;
+        *self.snapshot.write().unwrap() = snapshot;
         Ok(())
     }
 
-    #[must_use]
-    #[tracing::instrument(skip(self))]
-    pub async fn find_tags(&self, query: &[String]) -> Vec<String> {
-        let tag_manager = self.tag_manager.clone();
-        let query = query.to_vec();
-        let thread_span = tracing::info_span!("spawn_blocking_find_tags").or_current();
-        tokio::task::spawn_blocking(move || {
-            thread_span.in_scope(|| tag_manager.read().unwrap().find_tags(&query))
-        })
-        .await
-        .unwrap()
+    pub async fn find_tags(&self, query: &[String]) -> Result<Vec<String>, DatabaseError> {
+        self.database.find_tags(&query.join(" "), FOUND_TAGS_LIMIT).await
     }
 
-    #[must_use]
-    pub fn get_category(&self, tag: &str) -> Option<Category> {
-        self.tag_manager.read().unwrap().get_category(tag)
+    pub async fn closest_matching_tags(
+        &self,
+        query: &[String],
+    ) -> Result<Vec<(String, Option<String>)>, DatabaseError> {
+        let mut result = vec![];
+        for q in query {
+            result.push((q.clone(), self.database.resolve_tag(q).await?));
+        }
+        Ok(result)
     }
 
-    #[must_use]
-    pub fn get_implications(&self, tag: &str) -> Option<Vec<String>> {
-        self.tag_manager.read().unwrap().get_implications(tag)
+    pub async fn closest_matching_tag(&self, query: &str) -> Result<Option<String>, DatabaseError> {
+        self.database.resolve_tag(query).await
     }
 
-    #[must_use]
-    pub fn get_implications_including_self(&self, tag: &str) -> Option<Vec<String>> {
-        self.tag_manager
-            .read()
-            .unwrap()
-            .get_implications_including_self(tag)
+    pub async fn existing_tag(&self, name: &str) -> Result<Option<String>, DatabaseError> {
+        self.database.exact_tag(name, false).await
     }
 
     #[must_use]
     pub fn get_inverse_implications(&self, tag: &str) -> Option<Vec<String>> {
-        self.tag_manager
-            .read()
-            .unwrap()
-            .get_inverse_implications(tag)
+        self.snapshot.read().unwrap().implied_by.get(tag).cloned()
     }
 
     #[must_use]
-    #[tracing::instrument(skip(self))]
-    pub async fn closest_matching_tags(&self, query: &[String]) -> Vec<(String, Option<String>)> {
-        let tag_manager = self.tag_manager.clone();
-        let query = query.to_vec();
-        let thread_span = tracing::info_span!("spawn_blocking_closest_matching_tags").or_current();
-        tokio::task::spawn_blocking(move || {
-            thread_span.in_scope(|| tag_manager.read().unwrap().closest_matching_tags(&query))
-        })
-        .await
-        .unwrap()
+    pub fn get_category(&self, tag: &str) -> Option<Category> {
+        self.snapshot.read().unwrap().categories.get(tag).copied()
+    }
+
+    /// none = tag does not exist
+    #[must_use]
+    pub fn get_implications(&self, tag: &str) -> Option<Vec<String>> {
+        let snapshot = self.snapshot.read().unwrap();
+        snapshot
+            .implications
+            .get(tag)
+            .cloned()
+            .or_else(|| snapshot.categories.contains_key(tag).then(Vec::new))
     }
 
     #[must_use]
-    #[tracing::instrument(skip(self))]
-    pub async fn closest_matching_tag(&self, query: &str) -> Option<String> {
-        let tag_manager = self.tag_manager.clone();
-        let query = query.to_string();
-        let thread_span = tracing::info_span!("spawn_blocking_closest_matching_tag").or_current();
-        tokio::task::spawn_blocking(move || {
-            thread_span.in_scope(|| tag_manager.read().unwrap().closest_matching_tag(&query))
-        })
-        .await
-        .unwrap()
-    }
-
-    #[must_use]
-    pub fn get_tags(&self) -> Vec<String> {
-        self.tag_manager.read().unwrap().get_tags()
-    }
-
-    #[must_use]
-    pub fn get_aliases(&self) -> Vec<String> {
-        self.tag_manager.read().unwrap().get_aliases()
+    pub fn get_implications_including_self(&self, tag: &str) -> Option<Vec<String>> {
+        self.get_implications(tag)
+            .map(|tags| tags.into_iter().chain(std::iter::once(tag.to_string())).collect_vec())
     }
 }

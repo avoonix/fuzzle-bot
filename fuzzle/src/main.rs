@@ -29,6 +29,8 @@ pub async fn init() -> Result<()> {
         // sticker from the set t.me/addstickers/FuzzleBot
         .set_default("greeting_sticker_id", "AgADbRIAAhZaEFI")?
         .set_default("periodic_refetch_batch_size", 400)?
+        .set_default("e621_min_post_count", 300)?
+        .set_default("e621_min_post_count_character", 1000)?
         .set_default(
             "default_blacklist",
             vec![

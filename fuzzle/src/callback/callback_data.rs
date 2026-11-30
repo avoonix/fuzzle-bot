@@ -585,10 +585,10 @@ mod tests {
 
     #[test]
     fn parse_sticker_tag() -> Result<()> {
-        let data = CallbackData::try_from("s;5uh33fj84;t;male".to_string())?;
+        let data = CallbackData::try_from("s;5uh33fj84abc;t;male".to_string())?;
         assert_eq!(
             CallbackData::Sticker {
-                sticker_id: StickerId::from("5uh33fj84"),
+                sticker_id: StickerId::from("5uh33fj84abc"),
                 operation: Some(TagOperation::Tag("male".to_string())),
             },
             data
@@ -598,10 +598,10 @@ mod tests {
 
     #[test]
     fn parse_sticker_untag() -> Result<()> {
-        let data = CallbackData::try_from("s;5uh33fj84;u;male".to_string())?;
+        let data = CallbackData::try_from("s;5uh33fj84abc;u;male".to_string())?;
         assert_eq!(
             CallbackData::Sticker {
-                sticker_id: StickerId::from("5uh33fj84"),
+                sticker_id: StickerId::from("5uh33fj84abc"),
                 operation: Some(TagOperation::Untag("male".to_string())),
             },
             data

@@ -155,10 +155,10 @@ fn generate_sql_list(
 ) -> BoxedSqlQuery<Sqlite, SqlQuery> {
     for (position, item) in list.into_iter().with_position() {
         q = match position {
-            Position::First => q.sql("(?, ").bind::<Text, _>(item),
-            Position::Middle => q.sql("?, ").bind::<Text, _>(item),
-            Position::Last => q.sql("?)").bind::<Text, _>(item),
-            Position::Only => q.sql("(?)").bind::<Text, _>(item),
+            Position { is_first: true, is_last: false } => q.sql("(?, ").bind::<Text, _>(item),
+            Position { is_first: false, is_last: false } => q.sql("?, ").bind::<Text, _>(item),
+            Position { is_first: false, is_last: true } => q.sql("?)").bind::<Text, _>(item),
+            Position { is_first: true, is_last: true } => q.sql("(?)").bind::<Text, _>(item),
         }
     }
     q

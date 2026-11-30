@@ -14,45 +14,34 @@ use tokio::sync::{mpsc, oneshot};
 use crate::{
     bot::InternalError,
     database::Database,
-    tags::{ScoredTagSuggestion, Tfidf},
+    tags::{EmojiTagLift, ScoredTagSuggestion},
     util::{Emoji, StickerId},
 };
 
 use super::TagManagerService;
 
 #[derive(Clone)]
-pub struct TfIdfService {
+pub struct LiftService {
     tag_manager: TagManagerService,
     database: Database,
     last_computed: Arc<RwLock<DateTime<Utc>>>,
-    tfidf: Arc<RwLock<Option<Tfidf<String, Emoji>>>>,
-    inverse_tfidf: Arc<RwLock<Option<Tfidf<Emoji, String>>>>,
+    lift: Arc<RwLock<Option<EmojiTagLift>>>,
     is_computing: Arc<AtomicBool>,
 }
 
-impl TfIdfService {
+impl LiftService {
     #[tracing::instrument(skip(database, tag_manager))]
-    pub async fn new(
-        database: Database,
-        tag_manager: TagManagerService,
-    ) -> Result<Self, InternalError> {
-        let all_used_tags: Vec<(Emoji, String, i64)> = database.get_all_tag_emoji_pairs().await?;
-        let inverse = all_used_tags
-            .iter()
-            .map(|(a, b, c)| (b.clone(), a.clone(), *c))
-            .collect_vec();
-
+    pub async fn new(database: Database, tag_manager: TagManagerService) -> Self {
         let last_computed = Arc::new(RwLock::new(chrono::DateTime::<chrono::Utc>::MIN_UTC));
         let service = Self {
             tag_manager,
             database,
             last_computed,
-            tfidf: Arc::new(RwLock::new(None)),
-            inverse_tfidf: Arc::new(RwLock::new(None)),
+            lift: Arc::new(RwLock::new(None)),
             is_computing: Arc::new(false.into()),
         };
         service.request_recompute().await;
-        Ok(service)
+        service
     }
 
     /// does not wait for completion
@@ -70,83 +59,43 @@ impl TfIdfService {
         {
             let val = self.clone();
             tokio::spawn(async move {
-                let all_used_tags = val.database.get_all_tag_emoji_pairs().await;
-                let all_used_tags = match all_used_tags {
-                    Ok(t) => t,
-                    Err(err) => {
-                        tracing::error!("async task error: {err:?}");
-                        return;
+                match val.database.get_all_tag_emoji_pairs().await {
+                    Ok(pairs) => {
+                        let span = tracing::info_span!("spawn_blocking_regenerate_lift").or_current();
+                        let lift = tokio::task::spawn_blocking(move || {
+                            span.in_scope(|| EmojiTagLift::generate(pairs))
+                        })
+                        .await
+                        .unwrap();
+                        *val.lift.write().unwrap() = Some(lift);
+                        *val.last_computed.write().unwrap() = chrono::Utc::now();
                     }
-                };
-                let inverse = all_used_tags
-                    .iter()
-                    .map(|(a, b, c)| (b.clone(), a.clone(), *c))
-                    .collect_vec();
-
-                let tfidf_span =
-                    tracing::info_span!("spawn_blocking_regenerate_tfidf").or_current();
-                let res = tokio::task::spawn_blocking(move || {
-                    tfidf_span.in_scope(|| Tfidf::generate(all_used_tags))
-                })
-                .await
-                .unwrap();
-                {
-                    let mut t = val.tfidf.write().unwrap();
-                    *t = Some(res);
-                }
-
-                let inverse_tfidf_span =
-                    tracing::info_span!("spawn_blocking_inverse_tfidf").or_current();
-                let inverse_tfidf = tokio::task::spawn_blocking(move || {
-                    inverse_tfidf_span.in_scope(|| Tfidf::generate(inverse))
-                })
-                .await
-                .unwrap();
-                {
-                    let mut t = val.inverse_tfidf.write().unwrap();
-                    *t = Some(inverse_tfidf);
-                }
-
-                {
-                    let mut last_computed = val.last_computed.write().unwrap();
-                    *last_computed = chrono::Utc::now();
+                    Err(err) => tracing::error!("async task error: {err:?}"),
                 }
                 val.is_computing.store(false, Ordering::Release);
             });
         }
     }
 
-    pub async fn suggest_tags_for_sticker(
+    pub async fn suggest_tags_for_emojis(
         &self,
-        sticker_id: &StickerId,
+        emojis: Vec<Emoji>,
     ) -> Result<Vec<ScoredTagSuggestion>, InternalError> {
-        Ok(self
-            .database
-            .get_sticker_by_id(sticker_id)
-            .await?
-            .and_then(|sticker| {
-                sticker
-                    .emoji
-                    .map(|e| Emoji::new_from_string_single(e))
-                    .map(|emoji| match *self.tfidf.read().unwrap() {
-                        Some(ref t) => t.suggest(emoji),
-                        None => {
-                            tracing::warn!("tfidf is (not yet?) set");
-                            vec![]
-                        }
-                    })
-            })
-            .unwrap_or_default())
+        let mut tags = Vec::new();
+        for emoji in emojis.into_iter().unique() {
+            tags.extend(self.suggest_tags_for_emoji(emoji).await?);
+        }
+        Ok(tags)
     }
 
     pub async fn suggest_emojis_for_tag(
         &self,
         tag: String,
     ) -> Result<Vec<ScoredTagSuggestion<Emoji>>, InternalError> {
-        Ok(match *self.inverse_tfidf.read().unwrap() {
-            Some(ref t) => t.suggest(tag),
+        Ok(match *self.lift.read().unwrap() {
+            Some(ref lift) => lift.emojis_for_tag(&tag),
             None => {
-                tracing::warn!("inverse tfidf is (not yet?) set");
+                tracing::warn!("lift is not computed yet");
                 vec![]
             }
         })
@@ -156,10 +105,10 @@ impl TfIdfService {
         &self,
         emoji: Emoji,
     ) -> Result<Vec<ScoredTagSuggestion>, InternalError> {
-        Ok(match *self.tfidf.read().unwrap() {
-            Some(ref t) => t.suggest(emoji),
+        Ok(match *self.lift.read().unwrap() {
+            Some(ref lift) => lift.tags_for_emoji(&emoji),
             None => {
-                tracing::warn!("tfidf is (not yet?) set");
+                tracing::warn!("lift is not computed yet");
                 vec![]
             }
         })

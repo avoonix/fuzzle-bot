@@ -19,7 +19,7 @@ use crate::util::{Emoji, Required, StickerId, StickerSetId, create_sticker_set_i
 use chrono::DateTime;
 use itertools::Itertools;
 use num_traits::ToPrimitive;
-use rand::Rng;
+use rand::RngExt;
 use std::convert::TryFrom;
 use std::future::IntoFuture;
 use std::sync::Arc;
@@ -134,7 +134,7 @@ pub async fn get_last_input_match_list_and_other_input_closest_matches(
     tag_manager: TagManagerService,
 ) -> Result<(Vec<String>, Vec<String>), BotError> {
     if tags.is_empty() {
-        return Ok((vec![], tag_manager.find_tags(&vec![]).await));
+        return Ok((vec![], tag_manager.find_tags(&vec![]).await?));
     }
     let last_input = tags.last().cloned().unwrap_or_default();
     let other_len = tags.len() - 1;
@@ -144,9 +144,9 @@ pub async fn get_last_input_match_list_and_other_input_closest_matches(
         .map(|parts| parts.join("_"))
         .collect_vec();
     let other_input =
-        treat_missing_tags_as_errors(tag_manager.closest_matching_tags(&other_input).await)?;
+        treat_missing_tags_as_errors(tag_manager.closest_matching_tags(&other_input).await?)?;
 
-    let suggested_tags = tag_manager.find_tags(&last_input).await;
+    let suggested_tags = tag_manager.find_tags(&last_input).await?;
 
     Ok((other_input, suggested_tags))
 }
@@ -322,9 +322,9 @@ pub async fn query_stickers(
             .map(|tag| tag.strip_prefix('-').unwrap_or(&tag).to_string())
             .collect(); // TODO: this should probably be done during parsing
         let (tags, query_blacklist) = (
-            treat_missing_tags_as_errors(tag_manager.closest_matching_tags(&tags).await)?,
+            treat_missing_tags_as_errors(tag_manager.closest_matching_tags(&tags).await?)?,
             treat_missing_tags_as_errors(
-                tag_manager.closest_matching_tags(&query_blacklist).await,
+                tag_manager.closest_matching_tags(&query_blacklist).await?,
             )?,
         );
 
@@ -463,7 +463,7 @@ async fn search_tags_for_blacklist(
     request_context: RequestContext,
 ) -> Result<(), BotError> {
     let blacklist = &request_context.user.blacklist;
-    let suggested_tags = request_context.tag_manager.find_tags(&tags).await;
+    let suggested_tags = request_context.tag_manager.find_tags(&tags).await?;
     let suggested_tags = suggested_tags
         .into_iter()
         .filter(|tag| !blacklist.contains(tag));
@@ -1091,7 +1091,7 @@ pub async fn handle_tag_creator(
     let most_similar_tag = request_context
         .tag_manager
         .closest_matching_tag(&tag_id)
-        .await;
+        .await?;
     let existing_tag = request_context.database.get_tag_by_id(&tag_id).await?;
     if let Some(tag) = existing_tag {
         return Err(

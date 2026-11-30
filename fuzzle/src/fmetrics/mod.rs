@@ -14,8 +14,9 @@ use opentelemetry_sdk::{
 };
 use pyroscope::pyroscope::PyroscopeAgentRunning;
 use pyroscope::PyroscopeAgent;
-use pyroscope_pprofrs::{pprof_backend, PprofConfig};
-use rand::Rng;
+use pyroscope::pyroscope::PyroscopeAgentBuilder;
+use pyroscope::backend::{pprof_backend, BackendConfig, PprofConfig};
+use rand::RngExt;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use tower_http::trace::TraceLayer;
@@ -225,13 +226,20 @@ pub async fn setup_observability(
     );
     start_system_metrics_task();
 
-    let pprof_config = PprofConfig::new()
-        .sample_rate(100)
-        .report_thread_id()
-        .report_thread_name();
-    let agent = PyroscopeAgent::builder(pyroscope_url.clone(), service_name.clone())
-        .backend(pprof_backend(pprof_config))
-        .build()?;
+    let backend_config = BackendConfig {
+        report_thread_id: true,
+        report_thread_name: true,
+        report_pid: false,
+    };
+    let agent = PyroscopeAgentBuilder::new(
+        &pyroscope_url,
+        &service_name,
+        100,
+        "pyroscope-rs",
+        env!("CARGO_PKG_VERSION"),
+        pprof_backend(PprofConfig { sample_rate: 100 }, backend_config),
+    )
+    .build()?;
 
     let profile_agent = agent.start()?;
 

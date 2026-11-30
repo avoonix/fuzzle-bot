@@ -1,4 +1,4 @@
-use crate::background_tasks::{TagManagerService, TfIdfService};
+use crate::background_tasks::{TagManagerService, LiftService};
 use crate::bot::{Bot, BotError, InternalError};
 use crate::database::Database;
 
@@ -15,7 +15,6 @@ use std::sync::Arc;
 use super::image_tag_similarity::suggest_closest_tags;
 use super::implied::suggest_tags_by_reverse_implication;
 use super::owner_tags::suggest_owners_tags;
-use super::rules::get_default_rules;
 use super::same_set_tags::{
     suggest_tags_from_same_set, suggest_tags_from_sets_with_same_owner,
     suggest_tags_from_sets_with_same_sticker_file,
@@ -28,13 +27,13 @@ use super::ScoredTagSuggestion;
 // - `TagSuggestions` should be a map
 // - each `Vec<ScoredTagSuggestion>` should also be a map
 
-#[tracing::instrument(skip(bot, tag_manager, database, tfidf_service, vector_db))]
+#[tracing::instrument(skip(bot, tag_manager, database, lift_service, vector_db))]
 pub async fn suggest_tags(
     sticker_id: &StickerId,
     bot: Bot,
     tag_manager: TagManagerService,
     database: Database,
-    tfidf_service: TfIdfService,
+    lift_service: LiftService,
     vector_db: VectorDatabase,
 ) -> Result<Vec<String>, BotError> {
     let sticker = database.get_sticker_by_id(sticker_id).await?.required()?;
@@ -52,7 +51,7 @@ pub async fn suggest_tags(
         suggest_tags_from_sets_with_same_sticker_file(&database, &sticker.sticker_file_id),
         suggest_tags_from_sets_with_same_owner(&database, set.created_by_user_id),
         // worker_based_tf_idf:
-        tfidf_service.suggest_tags_for_sticker(&sticker.id),
+        lift_service.suggest_tags_for_emojis(emojis),
         // clip_and_db_based_tags_from_similar_stickers:
         suggest_tags_from_similar_stickers(
             &database,
@@ -84,11 +83,6 @@ pub async fn suggest_tags(
             tag_manager.clone(),
             &sticker.sticker_file_id,
         ),
-        // static_rule_based_emoji_and_set_name:
-        async {
-            Ok(get_default_rules() // TODO: those are re-parsed every time!
-                .suggest_tags(emojis, &set.title.unwrap_or_default(), &set.id))
-        },
     )?;
     let suggestions = vec![
         suggestions.0,
@@ -101,7 +95,6 @@ pub async fn suggest_tags(
         suggestions.7,
         suggestions.8,
         suggestions.9,
-        suggestions.10,
     ];
     Ok(combine_suggestions_alt_1(suggestions, sticker_tags, tag_manager)?)
 }

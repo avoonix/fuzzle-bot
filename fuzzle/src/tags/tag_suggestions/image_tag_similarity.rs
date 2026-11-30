@@ -27,7 +27,7 @@ pub async fn convert_vectordb_recommended_tags_to_suggestions(
     let mut tags: HashMap<String, f64> = HashMap::new();
     let mut score = 1.0;
     for tag_or_alias in result {
-        let Some(tag) = tag_manager.closest_matching_tag(&tag_or_alias).await else { continue; };
+        let Some(tag) = tag_manager.existing_tag(&tag_or_alias).await? else { continue; };
         tags.entry(tag)
             .and_modify(|s| *s = s.max(score))
             .or_insert(score);

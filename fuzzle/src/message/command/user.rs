@@ -347,7 +347,7 @@ pub async fn send_sticker_with_tag_input(
                     request_context.bot.clone(),
                     request_context.tag_manager.clone(),
                     request_context.database.clone(),
-                    request_context.tfidf.clone(),
+                    request_context.lift.clone(),
                     request_context.vector_db.clone(),
                     // request_context.tag_worker.clone(),
                 )

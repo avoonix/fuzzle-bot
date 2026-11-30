@@ -34,10 +34,7 @@ impl Histogram {
         let max = map.values().max().copied().unwrap_or_default() as f32;
         if max < 1.0 {
             // empty image; cosine similarity is undefined for 0
-            return Self { normalized_vec: all_colors.into_iter().with_position().map(|(pos, _)| match pos {
-                itertools::Position::First | itertools::Position::Only => 1,
-                itertools::Position::Last | itertools::Position::Middle => 0,
-            }).collect_vec() };
+            return Self { normalized_vec: all_colors.into_iter().with_position().map(|(pos, _)| u8::from(pos.is_first)).collect_vec() };
         }
 
 

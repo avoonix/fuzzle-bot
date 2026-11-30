@@ -469,4 +469,22 @@ impl Database {
         let set_id = set_id.to_string();
         self.exec(move |conn| Ok(banned_sticker::table.filter(banned_sticker::sticker_set_id.eq(set_id)).count().get_result(conn)?)).await
     }
+
+    #[tracing::instrument(skip(self), err(Debug))]
+    pub async fn get_discovery_offset(&self) -> Result<usize, DatabaseError> {
+        self.exec(|conn| {
+            let offset: i64 = diesel::select(sql::<BigInt>("(SELECT discovery_offset FROM bot_state)")).get_result(conn)?;
+            Ok(offset as usize)
+        })
+        .await
+    }
+
+    #[tracing::instrument(skip(self), err(Debug))]
+    pub async fn set_discovery_offset(&self, offset: usize) -> Result<(), DatabaseError> {
+        self.exec(move |conn| {
+            sql_query("UPDATE bot_state SET discovery_offset = ?1").bind::<BigInt, _>(offset as i64).execute(conn)?;
+            Ok(())
+        })
+        .await
+    }
 }

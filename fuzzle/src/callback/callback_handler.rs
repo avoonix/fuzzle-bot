@@ -96,7 +96,7 @@ async fn handle_sticker_tag_action(
                     .database
                     .tag_file(&file.id, &tags, Some(request_context.user.id))
                     .await?;
-                request_context.tfidf.request_recompute().await;
+                request_context.lift.request_recompute().await;
                 notification = Some(if implications.is_empty() {
                     "Saved!".to_string()
                 } else {
@@ -161,7 +161,7 @@ async fn send_tagging_keyboard(
         request_context.bot.clone(),
         request_context.tag_manager.clone(),
         request_context.database.clone(),
-        request_context.tfidf.clone(),
+        request_context.lift.clone(),
         request_context.vector_db.clone(),
         // request_context.tag_worker.clone(),
     )
@@ -436,7 +436,7 @@ pub async fn callback_handler(
                     request_context.user.id,
                 )
                 .await?;
-            request_context.tfidf.request_recompute().await;
+            request_context.lift.request_recompute().await;
 
             send_tagging_keyboard(request_context.clone(), None, &sticker_id, q).await
         }
@@ -1091,7 +1091,7 @@ pub async fn callback_handler(
                         }
                     }
 
-                    request_context.tag_manager.recompute().await; // might take a while
+                    request_context.tag_manager.reload().await?;
                 }
                 crate::database::ModerationTaskDetails::ReportStickerSet { .. }
                 | crate::database::ModerationTaskDetails::ReviewNewSets { .. } => {

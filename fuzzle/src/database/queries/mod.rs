@@ -5,6 +5,7 @@ mod sticker;
 mod sticker_set;
 mod sticker_tagging;
 mod tag;
+mod tag_tables;
 mod user;
 mod username;
 
@@ -20,6 +21,8 @@ use tokio::sync::mpsc::{Sender, UnboundedSender, unbounded_channel};
 use tracing::{error, log::LevelFilter};
 
 use crate::bot::InternalError;
+
+pub use tag_tables::{E621Checksums, TagSnapshot};
 
 use super::DatabaseError;
 use super::User;
@@ -108,7 +111,6 @@ impl Database {
 
         database.health_check().await?;
         database.run_migrations().await?;
-        database.vacuum().await?;
 
         Ok(database)
     }
@@ -135,7 +137,7 @@ impl Database {
     }
 
     #[tracing::instrument(skip(self), err(Debug))]
-    async fn vacuum(&self) -> Result<(), DatabaseError> {
+    pub async fn vacuum(&self) -> Result<(), DatabaseError> {
         self.exec(|conn| {
                 let result = diesel::sql_query("VACUUM").execute(conn)?;
                 Ok(())

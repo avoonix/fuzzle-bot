@@ -5,8 +5,11 @@ use crate::inline::{inline_query_handler_wrapper, inline_result_handler_wrapper}
 use crate::message::{list_visible_admin_commands, list_visible_user_commands, message_handler_wrapper};
 use crate::qdrant::VectorDatabase;
 
-use crate::background_tasks::{start_periodic_tasks, TagManagerService, TfIdfService};
+use crate::background_tasks::{start_periodic_tasks, TagManagerService, LiftService};
 use crate::services::{ExternalTelegramService, Services};
+use crate::tags::TagSync;
+use e621::Cutoff;
+use env::RealEnv;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -30,7 +33,7 @@ pub struct UpdateListener {
     database: Database,
     vector_db: VectorDatabase,
     services: Services,
-    tfidf_service: TfIdfService,
+    lift_service: LiftService,
 }
 
 impl UpdateListener {
@@ -49,11 +52,11 @@ impl UpdateListener {
         let config = Arc::new(config);
         let services = Services::new(config.clone(), database.clone(), vector_db.clone(), bot.clone());
         tracing::info!("set up services");
-        let tag_manager = TagManagerService::new(database.clone(), config.clone()).await?;
+        let tag_manager = TagManagerService::new(database.clone()).await?;
         tracing::info!("set up tag manager");
 
-        let tfidf_service = TfIdfService::new(database.clone(), tag_manager.clone()).await?;
-        tracing::info!("set up tfidf");
+        let lift_service = LiftService::new(database.clone(), tag_manager.clone()).await;
+        tracing::info!("set up lift");
 
         Ok(Self {
             tag_manager,
@@ -61,7 +64,7 @@ impl UpdateListener {
             config,
             database,
             vector_db,
-            tfidf_service,
+            lift_service,
             services,
         })
     }
@@ -87,11 +90,21 @@ impl UpdateListener {
 
     pub async fn listen(&self) -> anyhow::Result<()> {
         // let tag_worker = TagWorker::start(self.database.clone(), Arc::clone(&self.tags));
+        let tag_sync = TagSync::new(
+            RealEnv::new(concat!("fuzzle-bot/", env!("CARGO_PKG_VERSION")))?,
+            self.database.clone(),
+            self.tag_manager.clone(),
+            Cutoff {
+                min_post_count: self.config.e621_min_post_count,
+                min_post_count_character: self.config.e621_min_post_count_character,
+            },
+            self.config.tag_cache(),
+        );
         start_periodic_tasks(
+            tag_sync,
             self.bot.clone(),
             self.database.clone(),
             self.config.clone(),
-            self.tag_manager.clone(),
             self.vector_db.clone(),
             self.services.clone(),
         );
@@ -101,7 +114,7 @@ impl UpdateListener {
             self.database.clone(),
             self.tag_manager.clone(),
             self.bot.clone(),
-            self.tfidf_service.clone(),
+            self.lift_service.clone(),
             // tag_worker.clone(),
             self.vector_db.clone(),
             self.services.clone(),
@@ -112,7 +125,7 @@ impl UpdateListener {
             self.database.clone(),
             self.tag_manager.clone(),
             self.bot.clone(),
-            self.tfidf_service.clone(),
+            self.lift_service.clone(),
             self.vector_db.clone(),
             self.services.clone(),
         );
@@ -149,7 +162,7 @@ impl UpdateListener {
                 self.config.clone(),
                 self.tag_manager.clone(),
                 self.database.clone(),
-                self.tfidf_service.clone(),
+                self.lift_service.clone(),
                 // tag_worker,
                 self.vector_db.clone(),
                 self.services.clone()

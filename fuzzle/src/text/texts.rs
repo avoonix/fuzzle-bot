@@ -417,10 +417,10 @@ Send stickers to apply these changes to them\\."
             .map(|(position, tag)| {
                 let tag = format!("\"{}\"", escape(tag));
                 match position {
-                    itertools::Position::Only => format!("tag {tag}"),
-                    itertools::Position::First => format!("tags {tag}"),
-                    itertools::Position::Middle => tag,
-                    itertools::Position::Last => format!("and {tag}"),
+                    itertools::Position { is_first: true, is_last: true } => format!("tag {tag}"),
+                    itertools::Position { is_first: true, is_last: false } => format!("tags {tag}"),
+                    itertools::Position { is_first: false, is_last: false } => tag,
+                    itertools::Position { is_first: false, is_last: true } => format!("and {tag}"),
                 }
             })
             .join(", ");

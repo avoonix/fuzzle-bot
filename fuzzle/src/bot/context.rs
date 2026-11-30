@@ -1,7 +1,7 @@
 use teloxide::types::UserId;
 
 use super::{Bot, BotError};
-use crate::{Config, background_tasks::{ TagManagerService, TfIdfService}, database::{Database, DialogState, User}, qdrant::VectorDatabase, services::Services, util::Required};
+use crate::{Config, background_tasks::{ TagManagerService, LiftService}, database::{Database, DialogState, User}, qdrant::VectorDatabase, services::Services, util::Required};
 use std::sync::Arc;
 
 #[derive(Clone)]
@@ -11,7 +11,7 @@ pub struct RequestContext {
     pub tag_manager: TagManagerService,
     pub bot: Bot,
     pub user: Arc<User>,
-    pub tfidf: TfIdfService,
+    pub lift: LiftService,
     // pub tag_worker: TagWorker,
     pub vector_db: VectorDatabase,
     pub services: Services,

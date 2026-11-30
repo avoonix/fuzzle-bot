@@ -33,9 +33,15 @@ pub fn start_system_metrics_task() {
     tokio::spawn(async move {
         let pid = Pid::from_u32(std::process::id());
 
-        let mut sys = System::new_with_specifics(
+        let mut sys = match System::new_with_specifics(
             RefreshKind::nothing().with_processes(ProcessRefreshKind::everything()),
-        );
+        ) {
+            Ok(sys) => sys,
+            Err(err) => {
+                tracing::error!(?err, "system metrics unavailable");
+                return;
+            }
+        };
 
         let mut ticker = interval(Duration::from_secs(5));
 

@@ -54,8 +54,8 @@ impl From<deadpool_diesel::InteractError> for DatabaseError {
         match err {
             deadpool_diesel::InteractError::Panic(_) => 
                 DatabaseError::Anyhow(anyhow::anyhow!("Database interaction panicked")),
-            deadpool_diesel::InteractError::Aborted => 
-                DatabaseError::Anyhow(anyhow::anyhow!("Database interaction aborted")),
+            deadpool_diesel::InteractError::Cancelled => 
+                DatabaseError::Anyhow(anyhow::anyhow!("Database interaction cancelled")),
         }
     }
 }

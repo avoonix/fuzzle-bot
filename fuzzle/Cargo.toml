@@ -89,7 +89,7 @@ panic = "deny"
 # teloxide = { version = "0.12", features = ["macros", "ctrlc_handler", "rustls", "throttle"], default-features = false, path = "../../teloxide/crates/teloxide" }
 teloxide = { version = "0.12", features = ["macros", "ctrlc_handler", "rustls", "throttle"], default-features = false, git = "https://github.com/avoonix/teloxide.git", branch = "future-bot-api" }
 
-actix-files = { version = "0.6" }
+actix-files = { version = "0.7" }
 actix-web = { version = "4", features = ["macros"] }
 anyhow = { version = "1.0.100" }
 chrono = { version = "0.4.43", features = ["serde"] }
@@ -104,26 +104,26 @@ itertools = "0"
 nom = { version = "8.0.0" }
 image = { version = "0.25.9", features = ["webp", "png", "jpeg", "rayon"], default-features = false }
 palette = { version = "0.7.6" }
-blake2 = { version = "0.10.6" }
+blake2 = { version = "0.11" }
 url = { version = "2.5.8" }
-base64 = { version = "0.22.1" }
+base64 = { version = "0.23" }
 unicode-segmentation = { version = "1.12.0" }
-rand = { version = "0.9.2" }
+rand = { version = "0.10" }
 regex = { version = "1.12.2" }
-strsim = { version = "0.11.1" }
 diesel = { version = "2.3.6", default-features = false, features = ["sqlite", "chrono", "returning_clauses_for_sqlite_3_35"] }
-emojis = { version = "0.8.0" }
+emojis = { version = "0.9" }
 thiserror = { version = "2.0.18" }
-cached = { version = "0.56.0" }
+cached = { version = "4" }
 hex = { version = "0.4.3" }
 ring = { version = "0.17.14" }
-actix-web-lab = { version = "0.24.3" }
+actix-web-lab = { version = "0.29" }
 once_cell = { version = "1.21.3" }
 serde_repr = "0.1.20"
 qdrant-client = { version = "1.20.0" }
 uuid = { version = "1.20.0", features = ["v5"] }
 duplicate_detector = { path = "../duplicate_detector" }
-tag_search_engine = { path = "../tag_search_engine" }
+env = { path = "../env" }
+e621 = { path = "../e621" }
 prost = "0.14.3"
 config = { version = "0.15.19", default-features = false, features = ["json"] }
 enum-primitive-derive = "0.3.0"
@@ -135,26 +135,25 @@ maud = { version = "0.27.0", features = ["actix-web"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "registry"] }
 tonic = { version = "0.14", features = []}
 tracing-actix-web = { version = "0.7" }
-opentelemetry = "0.31"
-opentelemetry-otlp = { version = "0.31", features = ["grpc-tonic", "http-proto", "reqwest-client"] }
-opentelemetry_sdk = { version = "0.31", features = ["rt-tokio"] }
-opentelemetry-semantic-conventions = "0.31"
+opentelemetry = "0.33"
+opentelemetry-otlp = { version = "0.33", features = ["grpc-tonic", "http-proto", "reqwest-client"] }
+opentelemetry_sdk = { version = "0.33", features = ["rt-tokio"] }
+opentelemetry-semantic-conventions = "0.33"
 pprof = { version = "0.15", features = ["prost-codec"] }
-tower-http = { version = "0.6", features = ["trace"] }
+tower-http = { version = "0.7", features = ["trace"] }
 tracing = "0.1"
-tracing-opentelemetry = "0.32.1"
-opentelemetry-appender-tracing = "0.31.1"
-tokio-metrics = { version = "0.4.7", features = ["metrics-rs-integration"] }
+tracing-opentelemetry = "0.34"
+opentelemetry-appender-tracing = "0.33"
+tokio-metrics = { version = "0.5", features = ["metrics-rs-integration"] }
 metrics = "0.24.3"
-sysinfo = "0.38.0"
+sysinfo = "0.40"
 metrics-util = "0.20.1"
 scc = "3.5.4"
 portable-atomic = { version = "1.13.1", features = ["float"] }
-pyroscope = "0.5.8"
-pyroscope_pprofrs = "0.2.10"
+pyroscope = { version = "2", features = ["backend-pprof-rs"] }
 tonic-prost = "0.14.3"
-deadpool-diesel = { version = "0.6.1", features = ["sqlite", "tracing"] }
-deadpool = { version = "0.12.3", features = ["rt_tokio_1"] }
+deadpool-diesel = { version = "0.7", features = ["sqlite", "tracing"] }
+deadpool = { version = "0.13", features = ["rt_tokio_1"] }
 
 
 

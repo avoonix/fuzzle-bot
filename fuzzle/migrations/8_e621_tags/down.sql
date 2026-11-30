@@ -1,0 +1,11 @@
+DROP INDEX IF EXISTS sticker_file_tag_tag_index;
+DROP TABLE tag_name_fts;
+DROP TABLE tag_closure;
+DROP TABLE tag_alias;
+DELETE FROM tag WHERE source = 1;
+ALTER TABLE tag DROP COLUMN post_count;
+ALTER TABLE tag DROP COLUMN source;
+DROP TABLE bot_state;
+DROP TABLE e621_implication;
+DROP TABLE e621_alias;
+DROP TABLE e621_tag;

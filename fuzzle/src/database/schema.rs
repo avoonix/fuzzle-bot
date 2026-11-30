@@ -146,6 +146,8 @@ diesel::table! {
         linked_user_id -> Nullable<Integer>,
         aliases -> Nullable<Text>,
         implications -> Nullable<Text>,
+        source -> Integer,
+        post_count -> Nullable<BigInt>,
     }
 }
 

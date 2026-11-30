@@ -1,5 +1,3 @@
-msrv = "1.75"
-
 disallowed-methods = [
     { path = "teloxide::prelude::Requester::send_message", reason = "use send_markdown instead" },
     { path = "teloxide::prelude::Requester::edit_message_text", reason = "use edit_message_markdown instead" },

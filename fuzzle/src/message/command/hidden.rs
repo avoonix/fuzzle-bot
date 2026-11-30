@@ -26,7 +26,7 @@ use nom::combinator::{eof, map, map_res};
 use nom::sequence::tuple;
 use nom::{Finish, Parser};
 use num_traits::FromPrimitive;
-use rand::Rng;
+use rand::RngExt;
 use teloxide::dispatching::dialogue::GetChatId;
 use teloxide::types::{
     ButtonRequest, InlineKeyboardButton, InlineKeyboardMarkup, InputFile, KeyboardButton,
@@ -501,7 +501,7 @@ impl HiddenCommand {
                                 Some(request_context.user.id),
                             )
                             .await?;
-                        request_context.tfidf.request_recompute().await;
+                        request_context.lift.request_recompute().await;
                     }
                     let tags = request_context
                         .database
@@ -512,7 +512,7 @@ impl HiddenCommand {
                         request_context.bot.clone(),
                         request_context.tag_manager.clone(),
                         request_context.database.clone(),
-                        request_context.tfidf.clone(),
+                        request_context.lift.clone(),
                         request_context.vector_db.clone(),
                         // request_context.tag_worker.clone(),
                     )
@@ -846,7 +846,7 @@ async fn set_tag_operation(
                     .database
                     .tag_all_files_in_set(&set_name, tags.as_ref(), request_context.user.id)
                     .await?;
-                request_context.tfidf.request_recompute().await;
+                request_context.lift.request_recompute().await;
                 Text::tagged_set(&set_name, &tags, taggings_changed)
             } else {
                 Markdown::escaped("No tags changed".to_string())

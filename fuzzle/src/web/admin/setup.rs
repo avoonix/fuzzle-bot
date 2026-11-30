@@ -4,7 +4,7 @@ use actix_files::Files;
 use actix_web::{App, HttpServer, body::{BoxBody, EitherBody}, dev::{Service, ServiceRequest, ServiceResponse}, http::header, middleware, web::{self, route}};
 
 use crate::{
-    Config, background_tasks::{TagManagerService, TfIdfService}, bot::Bot, database::Database, qdrant::VectorDatabase, services::Services, web::{server::page, shared::AppState}
+    Config, background_tasks::{TagManagerService, LiftService}, bot::Bot, database::Database, qdrant::VectorDatabase, services::Services, web::{server::page, shared::AppState}
 };
 
 use super::service;
@@ -71,7 +71,7 @@ pub fn setup_admin_server(
     database: Database,
     tag_manager: TagManagerService,
     bot: Bot,
-    tfidf_service: TfIdfService,
+    lift_service: LiftService,
     // tag_worker: TagWorker,
     vector_db: VectorDatabase,
     services: Services,
@@ -89,7 +89,7 @@ pub fn setup_admin_server(
                     database: database.clone(),
                     tag_manager: tag_manager.clone(),
                     bot: bot.clone(),
-                    tfidf_service: tfidf_service.clone(),
+                    lift_service: lift_service.clone(),
                     // tag_worker: tag_worker.clone(),
                     vector_db: vector_db.clone(),
                     services: services.clone(),

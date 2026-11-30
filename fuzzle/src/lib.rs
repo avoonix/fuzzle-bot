@@ -14,6 +14,11 @@ mod web;
 mod inference;
 mod fmetrics;
 mod services;
+mod embedding_models;
 
 pub use bot::{Config, UpdateListener};
 pub use fmetrics::setup_observability;
+pub use background_tasks::TagManagerService;
+pub use database::Database;
+pub use tags::{Category, TagSync, TagSyncError};
+pub use util::StickerFileId;

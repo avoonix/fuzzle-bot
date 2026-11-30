@@ -345,16 +345,4 @@ impl Database {
             })
             .await
     }
-
-    #[tracing::instrument(skip(self), err(Debug))]
-    pub async fn get_used_tags(&self) -> Result<Vec<String>, DatabaseError> {
-        self
-            .exec(move |conn| {
-                Ok(sticker_file_tag::table
-                    .select(sticker_file_tag::tag)
-                    .distinct()
-                    .load(conn)?)
-            })
-            .await
-    }
 }

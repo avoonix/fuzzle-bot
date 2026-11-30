@@ -159,7 +159,7 @@ pub async fn search_tags(
                 .map(|s| s.to_string())
                 .collect_vec(),
         )
-        .await
+        .await?
         .into_iter()
         .take(20)
         .collect_vec();
@@ -700,7 +700,7 @@ async fn tag_page(
         )
         .await?;
     let emojis = data
-        .tfidf_service
+        .lift_service
         .suggest_emojis_for_tag(tag_id.clone())
         .await?
         .into_iter()
@@ -766,7 +766,7 @@ async fn emoji_page(
         .get_stickers_by_emoji(&emoji.to_string_without_variant(), 100, 0)
         .await?;
     let tags = data
-        .tfidf_service
+        .lift_service
         .suggest_tags_for_emoji(emoji.clone())
         .await?
         .into_iter()

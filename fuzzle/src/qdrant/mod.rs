@@ -173,37 +173,6 @@ impl VectorDatabase {
         Ok(())
     }
 
-    #[tracing::instrument(skip(self, clip_vector), err(Debug))]
-    pub async fn insert_tag(
-        &self,
-        clip_vector: Vec<f32>,
-        tag_or_alias: String,
-    ) -> Result<(), VectorDatabaseError> {
-        let id = tag_to_uuid(&tag_or_alias);
-        let payload: Payload = json!(
-            {
-                "tag_or_alias": tag_or_alias,
-            }
-        )
-        .try_into()
-        .expect("valid conversion");
-
-        let points = vec![PointStruct::new(
-            id,
-            HashMap::from([("clip".to_string(), clip_vector)]),
-            payload,
-        )];
-        self.client
-            .upsert_points(UpsertPoints {
-                collection_name: TAG_COLLECTION_NAME.to_string(),
-                wait: Some(true),
-                points,
-                ..Default::default()
-            })
-            .await?;
-        Ok(())
-    }
-
     #[tracing::instrument(skip(self, clip_vector, histogram_vector), err(Debug))]
     pub async fn insert_sticker(
         &self,

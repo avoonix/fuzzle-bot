@@ -1,0 +1,41 @@
+pub struct EmbeddingModel {
+    pub id: &'static str,
+    pub dimensions: usize,
+    pub thresholds: Thresholds,
+}
+
+pub struct Thresholds {
+    pub auto_ban: f32,
+    pub duplicate_candidate: f32,
+    pub broad_suggestion: f32,
+    pub close_suggestion: f32,
+}
+
+pub const CLIP_L: EmbeddingModel = EmbeddingModel {
+    id: "clip-l-q8",
+    dimensions: 768,
+    thresholds: Thresholds {
+        auto_ban: 0.6,
+        duplicate_candidate: 0.96,
+        broad_suggestion: 0.7,
+        close_suggestion: 0.9,
+    },
+};
+
+pub const SIGLIP2_SO400M: EmbeddingModel = EmbeddingModel {
+    id: "siglip2-so400m-q8",
+    dimensions: 1152,
+    thresholds: Thresholds {
+        auto_ban: 0.69,
+        duplicate_candidate: 0.93,
+        broad_suggestion: 0.73,
+        close_suggestion: 0.91,
+    },
+};
+
+pub const SIMILARITY_SEARCH: EmbeddingModel = CLIP_L;
+pub const FREE_TEXT_SEARCH: EmbeddingModel = CLIP_L;
+pub const BANS: EmbeddingModel = CLIP_L;
+pub const DUPLICATES: EmbeddingModel = CLIP_L;
+pub const TAG_SUGGESTIONS: EmbeddingModel = CLIP_L;
+pub const ACTIVE: &[EmbeddingModel] = &[CLIP_L, SIGLIP2_SO400M];

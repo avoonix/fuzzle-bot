@@ -105,7 +105,7 @@ async fn get_tags(data: Data<AppState>,
                 .map(|s| s.to_string())
                 .collect_vec(),
         )
-        .await
+        .await?
         .into_iter()
         .take(20)
         .collect_vec();

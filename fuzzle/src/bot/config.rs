@@ -11,6 +11,8 @@ pub struct Config {
     pub db_file_path: String,
 
     pub periodic_refetch_batch_size: u64,
+    pub e621_min_post_count: i64,
+    pub e621_min_post_count_character: i64,
 
     pub bot_display_name: String, // TODO: use this instead of hardcoding
     pub greeting_sticker_id: Option<StickerId>,

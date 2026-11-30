@@ -543,7 +543,7 @@ async fn handle_sticker_message(
                     request_context.user.id,
                 )
                 .await?;
-            request_context.tfidf.request_recompute().await;
+            request_context.lift.request_recompute().await;
             handle_sticker_1(msg, sticker, request_context, true).await?;
         }
         DialogState::StickerRecommender {
@@ -637,7 +637,7 @@ async fn handle_sticker_1(
         request_context.bot.clone(),
         request_context.tag_manager.clone(),
         request_context.database.clone(),
-        request_context.tfidf.clone(),
+        request_context.lift.clone(),
         request_context.vector_db.clone(),
         // request_context.tag_worker.clone(),
     )

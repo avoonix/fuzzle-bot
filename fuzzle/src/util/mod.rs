@@ -9,7 +9,7 @@ pub use bot::*;
 use chrono::{Duration, NaiveDateTime, TimeDelta};
 pub use emoji::*;
 pub use parsers::*;
-use rand::Rng;
+use rand::RngExt;
 use regex::Regex;
 pub use required::*;
 pub use float_ext::*;

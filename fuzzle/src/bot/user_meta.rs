@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use crate::background_tasks::{TagManagerService, TfIdfService};
+use crate::background_tasks::{TagManagerService, LiftService};
 use crate::bot::config::Config;
 use crate::database::{Database, User};
 use crate::fmetrics::TracedMessage;
@@ -20,7 +20,7 @@ pub async fn handle_incoming_telegram_update(
     database: Database,
     tag_manager: TagManagerService,
     bot: Bot,
-    tfidf_service: TfIdfService,
+    lift_service: LiftService,
     vector_db: VectorDatabase,
     services: Services,
 ) -> Option<TracedMessage<RequestContext>> {
@@ -45,7 +45,7 @@ pub async fn handle_incoming_telegram_update(
                     database,
                     tag_manager,
                     user: Arc::new(user),
-                    tfidf: tfidf_service,
+                    lift: lift_service,
                     vector_db,
                     services,
                 },

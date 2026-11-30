@@ -24,6 +24,7 @@ use super::sticker::max;
 use super::DatabaseError;
 
 use super::Database;
+use super::tag_tables::OWN_TAG;
 
 use super::super::schema::*;
 
@@ -35,17 +36,11 @@ impl Database {
             .exec(move |conn| {
                 Ok(tag::table
                     .filter(tag::id.eq(tag_id))
+                    .filter(tag::source.eq(OWN_TAG))
                     .select(Tag::as_select())
                     .first(conn)
                     .optional()?)
             })
-            .await
-    }
-
-    #[tracing::instrument(skip(self), err(Debug))]
-    pub async fn get_all_tags(&self) -> Result<Vec<Tag>, DatabaseError> {
-        self
-            .exec(move |conn| Ok(tag::table.select(Tag::as_select()).load(conn)?))
             .await
     }
 
@@ -69,8 +64,10 @@ impl Database {
         let tag_id = tag_id.to_string();
         self
             .exec(move |conn| {
-                delete(tag::table.filter(tag::id.eq(tag_id))).execute(conn)?;
-                Ok(())
+                conn.immediate_transaction(|conn| {
+                    delete(tag::table.filter(tag::id.eq(tag_id)).filter(tag::source.eq(OWN_TAG))).execute(conn)?;
+                    Self::rebuild_tag_tables(conn)
+                })
             })
             .await
     }
@@ -93,6 +90,7 @@ impl Database {
                 let implications =
                     (!implications.is_empty()).then(|| StringVec::from(implications));
 
+                conn.immediate_transaction(|conn| {
                 insert_into(tag::table)
                     .values((
                         tag::id.eq(tag_id),
@@ -112,9 +110,12 @@ impl Database {
                         tag::linked_user_id.eq(linked_user_id),
                         tag::aliases.eq(&aliases),
                         tag::implications.eq(&implications),
+                        tag::source.eq(OWN_TAG),
+                        tag::post_count.eq(None::<i64>),
                     ))
                     .execute(conn)?;
-                Ok(())
+                Self::rebuild_tag_tables(conn)
+                })
             })
             .await
     }
