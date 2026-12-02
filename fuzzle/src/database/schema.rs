@@ -3,6 +3,17 @@
 diesel::table! {
     use crate::database::sqlite_mapping::*;
 
+    backfill (model) {
+        model -> Text,
+        pass -> Integer,
+        cursor -> Text,
+        done_at -> Nullable<Timestamp>,
+    }
+}
+
+diesel::table! {
+    use crate::database::sqlite_mapping::*;
+
     banned_sticker (id) {
         id -> Text,
         telegram_file_identifier -> Text,
@@ -13,6 +24,68 @@ diesel::table! {
         clip_max_match_distance -> Float,
         ban_reason -> Integer,
         created_at -> Timestamp,
+        file_unavailable -> Bool,
+    }
+}
+
+diesel::table! {
+    use crate::database::sqlite_mapping::*;
+
+    bot_state (id) {
+        id -> Integer,
+        e621_checked_at -> Nullable<Timestamp>,
+        e621_tags_checksum -> Nullable<Text>,
+        e621_aliases_checksum -> Nullable<Text>,
+        e621_implications_checksum -> Nullable<Text>,
+        discovery_offset -> Integer,
+        edge_payload_cursor -> Nullable<Text>,
+        edge_payload_done_at -> Nullable<Timestamp>,
+    }
+}
+
+diesel::table! {
+    use crate::database::sqlite_mapping::*;
+
+    e621_alias (alias) {
+        alias -> Text,
+        tag -> Text,
+    }
+}
+
+diesel::table! {
+    use crate::database::sqlite_mapping::*;
+
+    e621_implication (tag, implied) {
+        tag -> Text,
+        implied -> Text,
+    }
+}
+
+diesel::table! {
+    use crate::database::sqlite_mapping::*;
+
+    e621_tag (name) {
+        name -> Text,
+        category -> Integer,
+        post_count -> Integer,
+    }
+}
+
+diesel::table! {
+    use crate::database::sqlite_mapping::*;
+
+    job (id) {
+        id -> Integer,
+        kind -> Integer,
+        target -> Text,
+        model -> Text,
+        priority -> Integer,
+        user_id -> Nullable<BigInt>,
+        telegram_pack_id -> Nullable<BigInt>,
+        not_before -> Timestamp,
+        attempts -> Integer,
+        created_at -> Timestamp,
+        version -> Integer,
     }
 }
 
@@ -82,6 +155,7 @@ diesel::table! {
         tags_locked_by_user_id -> Nullable<BigInt>,
         thumbnail_file_id -> Nullable<Text>,
         sticker_type -> Integer,
+        file_unavailable -> Bool,
     }
 }
 
@@ -91,18 +165,6 @@ diesel::table! {
     sticker_file_tag (sticker_file_id, tag) {
         sticker_file_id -> Text,
         tag -> Text,
-        created_at -> Timestamp,
-    }
-}
-
-diesel::table! {
-    use crate::database::sqlite_mapping::*;
-
-    sticker_file_tag_vote (sticker_file_id, tag, user_id) {
-        sticker_file_id -> Text,
-        tag -> Text,
-        user_id -> Nullable<BigInt>,
-        vote -> BigInt,
         created_at -> Timestamp,
     }
 }
@@ -123,6 +185,18 @@ diesel::table! {
 diesel::table! {
     use crate::database::sqlite_mapping::*;
 
+    sticker_file_tag_vote (sticker_file_id, tag, user_id) {
+        sticker_file_id -> Text,
+        tag -> Text,
+        user_id -> Nullable<BigInt>,
+        vote -> BigInt,
+        created_at -> Timestamp,
+    }
+}
+
+diesel::table! {
+    use crate::database::sqlite_mapping::*;
+
     sticker_set (id) {
         id -> Text,
         title -> Nullable<Text>,
@@ -131,6 +205,9 @@ diesel::table! {
         added_by_user_id -> Nullable<BigInt>,
         created_by_user_id -> Nullable<Integer>,
         is_pending -> Bool,
+        next_fetch_at -> Nullable<Timestamp>,
+        fetch_interval_days -> Integer,
+        telegram_pack_id -> Nullable<BigInt>,
     }
 }
 
@@ -159,6 +236,25 @@ diesel::table! {
         implications -> Nullable<Text>,
         source -> Integer,
         post_count -> Nullable<BigInt>,
+    }
+}
+
+diesel::table! {
+    use crate::database::sqlite_mapping::*;
+
+    tag_alias (alias) {
+        alias -> Text,
+        tag -> Text,
+        source -> Integer,
+    }
+}
+
+diesel::table! {
+    use crate::database::sqlite_mapping::*;
+
+    tag_closure (tag, implied) {
+        tag -> Text,
+        implied -> Text,
     }
 }
 
@@ -203,7 +299,13 @@ diesel::joinable!(sticker_user -> user (user_id));
 diesel::joinable!(tag -> user (created_by_user_id));
 
 diesel::allow_tables_to_appear_in_same_query!(
+    backfill,
     banned_sticker,
+    bot_state,
+    e621_alias,
+    e621_implication,
+    e621_tag,
+    job,
     merged_sticker,
     moderation_task,
     potentially_similar_file,
@@ -216,6 +318,8 @@ diesel::allow_tables_to_appear_in_same_query!(
     sticker_set,
     sticker_user,
     tag,
+    tag_alias,
+    tag_closure,
     user,
     username,
 );

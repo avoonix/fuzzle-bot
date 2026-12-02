@@ -67,7 +67,7 @@ impl<E: Env> Inference<E> {
 
     #[tracing::instrument(skip(self, image), fields(model = model.id), err(Debug))]
     pub async fn image(&self, model: &EmbeddingModel, image: Bytes) -> Result<Vec<f32>, InferenceError> {
-        let body = Body { content_type: "application/octet-stream", bytes: image };
+        let body = Body { content_type: "application/octet-stream".to_owned(), bytes: image };
         let response: ImageResponse = self.post(model, "image", body).await?;
         Ok(response.vector)
     }

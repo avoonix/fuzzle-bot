@@ -1,12 +1,11 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use teloxide::types::UserId;
+use telegram::UserId;
 use tokio::time::sleep;
 use tracing::Instrument;
 
-use crate::bot::{Bot, Telegram};
-use crate::bot::report_periodic_task_error;
+use crate::bot::{Telegram, report_internal_error_result, report_periodic_task_error};
 
 use crate::Config;
 use crate::bot::InternalError;
@@ -21,13 +20,11 @@ use env::{Env, RealEnv};
 
 pub fn start_periodic_tasks(
     tag_sync: TagSync<RealEnv>,
-    bot: Bot,
     database: Database,
     config: Arc<Config>,
     vector_db: VectorDatabase,
     services: Services<env::RealEnv>,
 ) {
-    let bot_clone = bot.clone();
     let database_clone = database;
     let admin_id = config.get_admin_user_id();
     let config_clone = config;
@@ -103,6 +100,7 @@ pub fn start_periodic_tasks(
     let database = database_clone.clone();
     let config = config_clone;
     let telegram = services_clone.bot_api.clone();
+    let export_telegram = telegram.clone();
     tokio::spawn(async move {
         loop {
             sleep(Duration::from_mins(15)).await;
@@ -130,22 +128,14 @@ pub fn start_periodic_tasks(
         });
     }
 
-    let bot = bot_clone;
     let database = database_clone.clone();
     tokio::spawn(async move {
         loop {
             sleep(Duration::from_hours(7 * 24)).await;
-            let span = tracing::info_span!("periodic_database_export");
-            let bot = bot.clone();
-            let database = database.clone();
-            async move {
-                let result =
-                    send_database_export_to_chat(admin_id.into(), database.clone(), bot.clone())
-                        .await;
-                report_periodic_task_error(result);
-            }
-            .instrument(span)
-            .await;
+            let result = send_database_export_to_chat(admin_id.private_chat(), database.clone(), &export_telegram)
+                .instrument(tracing::info_span!("periodic_database_export"))
+                .await;
+            report_internal_error_result(result);
         }
     });
 

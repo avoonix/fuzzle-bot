@@ -1,3 +1,4 @@
+use telegram::UserId;
 use std::collections::HashMap;
 
 use crate::{
@@ -13,13 +14,9 @@ use crate::{
     util::{Emoji, StickerSetId, format_relative_time},
 };
 use itertools::Itertools;
-use teloxide::{
-    types::{Message, UserId},
-    utils::markdown::escape,
-};
 use tracing::warn;
 
-use super::Markdown;
+use super::{Markdown, escape};
 
 /*
  * All text here uses markdown v2 syntax
@@ -166,10 +163,7 @@ Create an issue on [GitHub](https://github.com/avoonix/fuzzle-bot/issues)\\.",
     pub fn blacklist() -> Markdown {
         Markdown::new(
         "*Blacklist Info:*
-The blacklist is not very useful as of now because the majority of stickers are not properly tagged yet\\.
-
-*Emoji Search:*
-If you search stickers by emojis instead of tags, the blacklist is not in effect\\.",
+Stickers with blacklisted tags are hidden from tag and emoji search\\.",
     )
     }
 
@@ -277,7 +271,7 @@ DB: {}
     pub fn daily_report(
         counts: Stats,
         stats: AdminStats,
-        taggings: HashMap<Option<i64>, UserStats>,
+        taggings: HashMap<Option<UserId>, UserStats>,
     ) -> Markdown {
         let age = stats
             .least_recently_fetched_set_age
@@ -319,7 +313,7 @@ user taggings (24 hours):",
     }
 
     #[must_use]
-    pub fn user_stats(user_stats: FullUserStats, user_id: u64) -> Markdown {
+    pub fn user_stats(user_stats: FullUserStats, user_id: UserId) -> Markdown {
         let mut set_str = String::new();
         for (set_id, AddedRemoved { added, removed }) in user_stats.sets {
             set_str.push_str(

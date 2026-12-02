@@ -1,3 +1,4 @@
+use telegram::UserId;
 use diesel::dsl::count;
 use diesel::dsl::count_star;
 use diesel::prelude::*;
@@ -22,7 +23,7 @@ use super::super::schema::*;
 
 impl Database {
     #[tracing::instrument(skip(self), err(Debug))]
-    pub async fn get_personal_stats(&self, user_id: i64) -> Result<PersonalStats, DatabaseError> {
+    pub async fn get_personal_stats(&self, user_id: UserId) -> Result<PersonalStats, DatabaseError> {
         self
             .exec(move |conn| {
                 let favorites: i64 = sticker_user::table
@@ -92,24 +93,24 @@ impl Database {
     #[tracing::instrument(skip(self), err(Debug))]
     pub async fn get_user_tagging_stats_24_hours(
         &self,
-    ) -> Result<HashMap<Option<i64>, UserStats>, DatabaseError> {
+    ) -> Result<HashMap<Option<UserId>, UserStats>, DatabaseError> {
         let now = chrono::Utc::now().naive_utc(); // TODO: pass time as parameter?
         self
             .exec(move |conn| {
-                let added_result: Vec<(Option<i64>, i64)> = sticker_file_tag_vote::table
+                let added_result: Vec<(Option<UserId>, i64)> = sticker_file_tag_vote::table
                     .group_by((sticker_file_tag_vote::user_id))
                     .select((sticker_file_tag_vote::user_id, count_star()))
                     .filter(sticker_file_tag_vote::vote.eq(1))
                     .filter(sticker_file_tag_vote::created_at.ge(now - chrono::Duration::hours(24)))
                     .load(conn)?;
-                let removed_result: Vec<(Option<i64>, i64)> = sticker_file_tag_vote::table
+                let removed_result: Vec<(Option<UserId>, i64)> = sticker_file_tag_vote::table
                     .group_by((sticker_file_tag_vote::user_id))
                     .select((sticker_file_tag_vote::user_id, count_star()))
                     .filter(sticker_file_tag_vote::vote.eq(-1))
                     .filter(sticker_file_tag_vote::created_at.ge(now - chrono::Duration::hours(24)))
                     .load(conn)?;
 
-                let mut result: HashMap<Option<i64>, UserStats> = HashMap::new();
+                let mut result: HashMap<Option<UserId>, UserStats> = HashMap::new();
                 for (user_id, count) in added_result {
                     result.entry(user_id).or_default().added_tags = count;
                 }
@@ -125,7 +126,7 @@ impl Database {
     #[tracing::instrument(skip(self), err(Debug))]
     async fn get_removed_tag_counts(
         &self,
-        user_id: i64,
+        user_id: UserId,
         start_date: Option<chrono::NaiveDateTime>,
     ) -> Result<Vec<(String, i64)>, DatabaseError> {
         self
@@ -153,7 +154,7 @@ impl Database {
     #[tracing::instrument(skip(self), err(Debug))]
     async fn get_added_tag_counts(
         &self,
-        user_id: i64,
+        user_id: UserId,
         start_date: Option<chrono::NaiveDateTime>,
     ) -> Result<Vec<(String, i64)>, DatabaseError> {
         self
@@ -181,7 +182,7 @@ impl Database {
     #[tracing::instrument(skip(self), err(Debug))]
     async fn get_removed_tag_counts_sum(
         &self,
-        user_id: i64,
+        user_id: UserId,
         start_date: Option<chrono::NaiveDateTime>,
     ) -> Result<i64, DatabaseError> {
         self
@@ -204,7 +205,7 @@ impl Database {
     #[tracing::instrument(skip(self), err(Debug))]
     async fn get_added_tag_counts_sum(
         &self,
-        user_id: i64,
+        user_id: UserId,
         start_date: Option<chrono::NaiveDateTime>,
     ) -> Result<i64, DatabaseError> {
         self
@@ -225,7 +226,7 @@ impl Database {
     }
 
     #[tracing::instrument(skip(self), err(Debug))]
-    pub async fn get_user_stats(&self, user_id: i64) -> Result<FullUserStats, DatabaseError> {
+    pub async fn get_user_stats(&self, user_id: UserId) -> Result<FullUserStats, DatabaseError> {
         let now = chrono::Utc::now().naive_utc();
         let time_24_hours_ago = now - chrono::Duration::hours(24);
 

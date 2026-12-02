@@ -1,3 +1,4 @@
+use telegram::UserId;
 use itertools::Itertools;
 
 use crate::{bot::InternalError, database::Database, util::{StickerFileId, StickerSetId}};
@@ -35,7 +36,7 @@ pub async fn suggest_tags_from_sets_with_same_sticker_file(
 #[tracing::instrument(skip(database))]
 pub async fn suggest_tags_from_sets_with_same_owner(
     database: &Database,
-    owner_user_id: Option<i64>,
+    owner_user_id: Option<UserId>,
 ) -> Result<Vec<ScoredTagSuggestion>, InternalError> {
     if let Some(owner_user_id) = owner_user_id {
         let suggested_tags = database

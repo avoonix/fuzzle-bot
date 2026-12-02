@@ -33,7 +33,7 @@ I organize Telegram stickers with e621 tags.
 - Over 250k stickers (=almost 8k sticker packs) browsable via emojis (most of them are not tagged yet)
 - List sets that contain the exact same or similar stickers (does not work that well - yet)
 - Remembers your recently used stickers
-- Tag blacklist (ignored if using emojis)
+- Tag blacklist
 - Different ways to tag stickers (individually, whole sets, and multiple stickers in succession) - send any furry-related sticker to get started
 
 </td>

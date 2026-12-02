@@ -12,28 +12,23 @@ use e621::Cutoff;
 use search::EdgeIndex;
 use env::{Env, RealEnv};
 
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
-use teloxide::adaptors::throttle::Limits;
-use teloxide::backoff::exponential_backoff_strategy;
-use teloxide::net::default_reqwest_settings;
-use teloxide::prelude::*;
-use teloxide::types::{AllowedUpdate, ParseMode, UpdateKind};
-use teloxide::update_listeners::Polling;
+use telegram::{Update, UpdateKind, UserId};
+use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::watch;
 use tracing::{info, warn};
-use url::Url;
 
-use super::error_handler::ErrorHandler;
+use super::Telegram;
 use super::user_meta::handle_incoming_telegram_update;
-use super::{Bot, InternalError, Telegram};
 
 #[derive(Clone)]
 pub struct BotDeps<E: Env> {
     pub config: Arc<Config>,
     pub database: Database,
     pub tag_manager: TagManagerService,
-    pub bot: Bot,
     pub telegram: Telegram<E>,
     pub lift: LiftService,
     pub vector_db: VectorDatabase,
@@ -42,14 +37,6 @@ pub struct BotDeps<E: Env> {
 
 impl<E: Env> BotDeps<E> {
     pub async fn new(config: Config, env: E, vector_db: VectorDatabase) -> Result<Self, anyhow::Error> {
-        let client = default_reqwest_settings()
-            .connect_timeout(Duration::from_secs(20))
-            .timeout(Duration::from_secs(60))
-            .build()?;
-        let bot = teloxide::Bot::with_client(config.telegram_bot_token.clone(), client)
-            .set_api_url(Url::parse(&config.telegram_api_url)?)
-            .parse_mode(ParseMode::MarkdownV2)
-            .throttle(Limits::default());
         let telegram = Telegram::new(env.clone(), &config.telegram_api_url, &config.telegram_bot_token);
         let database = Database::new(config.db(), config.public_tag_min_votes).await?;
         let edge = EdgeIndex::open(config.edge_dir_path.as_ref().map(PathBuf::from))?;
@@ -67,7 +54,6 @@ impl<E: Env> BotDeps<E> {
             config,
             database,
             tag_manager,
-            bot,
             telegram,
             lift,
             vector_db,
@@ -76,7 +62,7 @@ impl<E: Env> BotDeps<E> {
     }
 }
 
-pub async fn handle_update<E: Env>(deps: BotDeps<E>, update: Update) {
+async fn handle_update<E: Env>(deps: BotDeps<E>, update: Update) {
     let Some(request_context) = handle_incoming_telegram_update(update.clone(), deps).await else {
         return;
     };
@@ -85,11 +71,73 @@ pub async fn handle_update<E: Env>(deps: BotDeps<E>, update: Update) {
         UpdateKind::CallbackQuery(q) => callback_handler_wrapper(q, request_context).await,
         UpdateKind::InlineQuery(q) => inline_query_handler_wrapper(q, request_context).await,
         UpdateKind::ChosenInlineResult(r) => inline_result_handler_wrapper(r, request_context).await,
-        kind => {
-            tracing::error!("Unhandled update: {kind:?}");
-            Ok(())
-        }
     };
+}
+
+pub struct Poller<E: Env> {
+    deps: BotDeps<E>,
+    offset: i64,
+    queues: Arc<Mutex<HashMap<Option<UserId>, VecDeque<Update>>>>,
+    pending: Arc<watch::Sender<usize>>,
+}
+
+impl<E: Env> Poller<E> {
+    pub fn new(deps: BotDeps<E>) -> Self {
+        Self {
+            deps,
+            offset: 0,
+            queues: Arc::default(),
+            pending: Arc::new(watch::Sender::new(0)),
+        }
+    }
+
+    pub async fn poll(&mut self, timeout: u32) -> Result<(), telegram::Error> {
+        for update in self.deps.telegram.get_updates(self.offset, timeout).await? {
+            let id = update["update_id"].as_i64().unwrap_or_default();
+            self.offset = self.offset.max(id + 1);
+            match serde_json::from_value::<Update>(update) {
+                Ok(update) => self.dispatch(update),
+                Err(err) => tracing::error!("unhandled update {id}: {err}"),
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn confirm(&self) -> Result<(), telegram::Error> {
+        self.deps.telegram.get_updates(self.offset, 0).await.map(drop)
+    }
+
+    pub async fn idle(&self) {
+        _ = self.pending.subscribe().wait_for(|pending| *pending == 0).await;
+    }
+
+    fn dispatch(&self, update: Update) {
+        self.pending.send_modify(|pending| *pending += 1);
+        let sender = update.from().map(|user| user.id);
+        let mut queues = self.queues.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(queue) = queues.get_mut(&sender) {
+            queue.push_back(update);
+            return;
+        }
+        queues.insert(sender, VecDeque::from([update]));
+        drop(queues);
+        let (deps, queues, pending) = (self.deps.clone(), self.queues.clone(), self.pending.clone());
+        tokio::spawn(async move {
+            loop {
+                let next = {
+                    let mut queues = queues.lock().unwrap_or_else(PoisonError::into_inner);
+                    let next = queues.get_mut(&sender).and_then(VecDeque::pop_front);
+                    if next.is_none() {
+                        queues.remove(&sender);
+                    }
+                    next
+                };
+                let Some(update) = next else { return };
+                _ = tokio::spawn(handle_update(deps.clone(), update)).await;
+                pending.send_modify(|pending| *pending -= 1);
+            }
+        });
+    }
 }
 
 pub struct UpdateListener {
@@ -116,19 +164,17 @@ impl UpdateListener {
     }
 
     pub async fn setup_buttons(&self) -> anyhow::Result<()> {
-        self.deps.bot
+        self.deps.telegram
             .set_my_commands(list_visible_user_commands())
             .await?;
-        // convert admin_telegram_user_id to i64
-        self.deps.bot
+        self.deps.telegram
             .set_my_commands(list_visible_admin_commands())
-            .scope(teloxide::types::BotCommandScope::Chat {
-                chat_id: self.deps.config.get_admin_user_id().into(),
+            .scope(telegram::BotCommandScope::Chat {
+                chat_id: self.deps.config.get_admin_user_id().private_chat(),
             })
             .await?;
-        self.deps.bot
-            .set_chat_menu_button()
-            .menu_button(teloxide::types::MenuButton::Commands)
+        self.deps.telegram
+            .set_chat_menu_button(telegram::MenuButton::Commands)
             .await?;
 
         Ok(())
@@ -148,7 +194,6 @@ impl UpdateListener {
         );
         start_periodic_tasks(
             tag_sync,
-            deps.bot.clone(),
             deps.database.clone(),
             deps.config.clone(),
             deps.vector_db.clone(),
@@ -159,7 +204,6 @@ impl UpdateListener {
             deps.config.clone(),
             deps.database.clone(),
             deps.tag_manager.clone(),
-            deps.bot.clone(),
             deps.lift.clone(),
             deps.vector_db.clone(),
             deps.services.clone(),
@@ -169,84 +213,37 @@ impl UpdateListener {
             deps.config.clone(),
             deps.database.clone(),
             deps.tag_manager.clone(),
-            deps.bot.clone(),
             deps.lift.clone(),
             deps.vector_db.clone(),
             deps.services.clone(),
         );
 
-        let handler: Handler<'_, _, Result<(), ()>, _> = dptree::endpoint(|update: Update, deps: BotDeps<RealEnv>| async move {
-            handle_update(deps, update).await;
-            Ok(())
-        });
-
-        let update_listener = Polling::builder(deps.bot.clone())
-            .timeout(Duration::from_secs(30))
-            .backoff_strategy(|error_count| 
-                {dbg!("error count", &error_count);
-                    // TODO: add metrics?
-    Duration::from_secs(1_u64 << error_count.min(5)) // max 32 second backoff between attempts
+        deps.telegram.delete_webhook().await?;
+        let mut poller = Poller::new(deps.clone());
+        let mut terminate = signal(SignalKind::terminate())?;
+        let poll = async {
+            let mut errors = 0;
+            loop {
+                match poller.poll(30).await {
+                    Ok(()) => errors = 0,
+                    Err(err) => {
+                        warn!("polling failed: {err}");
+                        tokio::time::sleep(Duration::from_secs(1 << errors.min(5))).await;
+                        errors += 1;
+                    }
+                }
             }
-)
-            .allowed_updates(vec![
-                AllowedUpdate::Message,
-                AllowedUpdate::InlineQuery,
-                AllowedUpdate::ChosenInlineResult,
-                AllowedUpdate::CallbackQuery,
-                AllowedUpdate::MyChatMember,
-            ])
-            .delete_webhook()
-            .await
-            .build();
-
+        };
         info!("Listening ...");
-        Dispatcher::builder(deps.bot.clone(), handler)
-            .dependencies(dptree::deps![deps.clone()])
-            .error_handler(ErrorHandler::new())
-            .distribution_function(distribution_function)
-            .worker_queue_size(621)
-            .enable_ctrlc_handler()
-            .build()
-            .dispatch_with_listener(
-                update_listener,
-                LoggingErrorHandler::with_custom_text("UPDATE LISTENER ERROR"),
-            )
-            .await;
+        tokio::select! {
+            _ = terminate.recv() => info!("SIGTERM, stopping"),
+            _ = tokio::signal::ctrl_c() => info!("SIGINT, stopping"),
+            () = poll => {}
+        }
+        if tokio::time::timeout(Duration::from_secs(8), poller.idle()).await.is_err() {
+            warn!("handlers still running at shutdown");
+        }
+        poller.confirm().await?;
         Ok(())
     }
-}
-
-#[derive(Debug, Hash, PartialEq, Eq, Clone)]
-struct DistributionKey(Option<ChatId>, DistributionUpdateKind);
-
-/// each update kind gets its own queue
-#[derive(Debug, Hash, PartialEq, Eq, Clone)]
-enum DistributionUpdateKind {
-    // StickerMessage,
-    // OtherMessage,
-    // InlineQuery,
-    ChosenInlineResult,
-    // CallbackQuery,
-    Other,
-}
-
-fn distribution_function(update: &Update) -> Option<DistributionKey> {
-    let chat_id = update.chat().map(|c| c.id);
-    let kind = match update.kind {
-        // all operations that don't depend on order can get their own queue (due to dialog state, most previous update kinds are no longer independent)
-        // TODO: we can still split updates, but we need to check the exact operation and only put independent events in different queues
-
-        // UpdateKind::Message(ref message) => {
-        //     if message.sticker().is_some() {
-        //         DistributionUpdateKind::StickerMessage
-        //     } else {
-        //         DistributionUpdateKind::OtherMessage
-        //     }
-        // }
-        // UpdateKind::InlineQuery(..) => DistributionUpdateKind::InlineQuery,
-        // UpdateKind::CallbackQuery(..) => DistributionUpdateKind::CallbackQuery,
-        UpdateKind::ChosenInlineResult(..) => DistributionUpdateKind::ChosenInlineResult,
-        _ => DistributionUpdateKind::Other,
-    };
-    Some(DistributionKey(chat_id, kind))
 }

@@ -1,11 +1,11 @@
 use diesel::{
     prelude::*,
-    sql_types::{BigInt, Nullable, Text, Timestamp},
+    sql_types::{BigInt, Text},
 };
 use chrono::NaiveDateTime;
 use search::StickerPayload;
 
-use crate::database::{BatchExecute, Sticker, sql_query};
+use crate::database::{Sticker, schema::{backfill, bot_state, sticker_file}, sql_query};
 
 use super::{Database, DatabaseError};
 
@@ -19,20 +19,6 @@ struct PayloadRow {
     tags: String,
     #[diesel(sql_type = Text)]
     emojis: String,
-}
-
-#[derive(QueryableByName)]
-struct Id {
-    #[diesel(sql_type = Text)]
-    id: String,
-}
-
-#[derive(QueryableByName)]
-struct Cursor {
-    #[diesel(sql_type = Nullable<Text>)]
-    cursor: Option<String>,
-    #[diesel(sql_type = Nullable<Timestamp>)]
-    done_at: Option<NaiveDateTime>,
 }
 
 impl Database {
@@ -66,16 +52,19 @@ impl Database {
     #[tracing::instrument(skip(self), err(Debug))]
     pub async fn next_edge_payload_files(&self, limit: i64) -> Result<Option<Vec<String>>, DatabaseError> {
         self.exec(move |conn| {
-            let cursor: Cursor =
-                sql_query("SELECT edge_payload_cursor AS cursor, edge_payload_done_at AS done_at FROM bot_state").get_result(conn)?;
-            if cursor.done_at.is_some() {
+            let (cursor, done_at): (Option<String>, Option<NaiveDateTime>) =
+                bot_state::table.select((bot_state::edge_payload_cursor, bot_state::edge_payload_done_at)).first(conn)?;
+            if done_at.is_some() {
                 return Ok(None);
             }
-            let ids: Vec<Id> = sql_query("SELECT id FROM sticker_file WHERE id > ?1 ORDER BY id LIMIT ?2")
-                .bind::<Text, _>(cursor.cursor.unwrap_or_default())
-                .bind::<BigInt, _>(limit)
-                .load(conn)?;
-            Ok(Some(ids.into_iter().map(|row| row.id).collect()))
+            Ok(Some(
+                sticker_file::table
+                    .filter(sticker_file::id.gt(cursor.unwrap_or_default()))
+                    .order_by(sticker_file::id)
+                    .limit(limit)
+                    .select(sticker_file::id)
+                    .load(conn)?,
+            ))
         })
         .await
     }
@@ -84,8 +73,8 @@ impl Database {
     pub async fn set_edge_payload_cursor(&self, cursor: Option<String>, now: NaiveDateTime) -> Result<(), DatabaseError> {
         self.exec(move |conn| {
             match cursor {
-                Some(cursor) => sql_query("UPDATE bot_state SET edge_payload_cursor = ?1").bind::<Text, _>(cursor).execute(conn)?,
-                None => sql_query("UPDATE bot_state SET edge_payload_done_at = ?1").bind::<Timestamp, _>(now).execute(conn)?,
+                Some(cursor) => diesel::update(bot_state::table).set(bot_state::edge_payload_cursor.eq(cursor)).execute(conn)?,
+                None => diesel::update(bot_state::table).set(bot_state::edge_payload_done_at.eq(now)).execute(conn)?,
             };
             Ok(())
         })
@@ -95,10 +84,10 @@ impl Database {
     #[tracing::instrument(skip(self), err(Debug))]
     pub async fn restart_edge_backfills(&self) -> Result<(), DatabaseError> {
         self.exec(|conn| {
-            conn.batch_execute(
-                "UPDATE bot_state SET edge_payload_cursor = NULL, edge_payload_done_at = NULL;
-                 DELETE FROM backfill;",
-            )?;
+            diesel::update(bot_state::table)
+                .set((bot_state::edge_payload_cursor.eq(None::<String>), bot_state::edge_payload_done_at.eq(None::<NaiveDateTime>)))
+                .execute(conn)?;
+            diesel::delete(backfill::table).execute(conn)?;
             Ok(())
         })
         .await

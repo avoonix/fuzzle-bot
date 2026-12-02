@@ -17,11 +17,10 @@ use std::{
     fmt::Debug,
     ops::{Deref, DerefMut},
 };
-use teloxide::types::{ChatId, UserId};
-use teloxide::{requests::Requester, types::InputSticker};
+use telegram::{ChatId, UserId};
 
 use crate::util::{StickerFileId, StickerId, StickerSetId};
-use crate::{bot::Bot, tags::Category, util::Emoji};
+use crate::{tags::Category, util::Emoji};
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct PopularTag {
@@ -167,8 +166,8 @@ macro_rules! impl_json {
 pub enum ModerationTaskDetails {
     CreateTag {
         tag_id: String,
-        linked_channel: Option<i64>,
-        linked_user: Option<i64>,
+        linked_channel: Option<ChatId>,
+        linked_user: Option<UserId>,
         category: Category,
         example_sticker_id: Vec<StickerId>,
         aliases: Vec<String>,
@@ -311,9 +310,9 @@ pub struct TagCreator {
     pub tag_id: String,
 
     #[serde(default)]
-    pub linked_channel: Option<i64>,
+    pub linked_channel: Option<ChatId>,
     #[serde(default)]
-    pub linked_user: Option<i64>,
+    pub linked_user: Option<UserId>,
 
     #[serde(default)]
     pub category: Option<Category>,
@@ -345,7 +344,7 @@ pub struct StickerChange {
 #[derive(QueryableByName, Debug, Clone)]
 pub struct UserStickerStat {
     #[diesel(sql_type = diesel::sql_types::BigInt)]
-    pub user_id: i64,
+    pub user_id: UserId,
     #[diesel(sql_type = diesel::sql_types::BigInt)]
     pub set_count: i64,
     #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Text>)]

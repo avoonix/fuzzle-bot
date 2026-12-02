@@ -1,5 +1,5 @@
 use env::Env;
-use teloxide::prelude::*;
+use telegram::ChosenInlineResult;
 use tracing::Instrument;
 
 use crate::{

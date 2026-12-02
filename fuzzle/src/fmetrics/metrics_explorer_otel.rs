@@ -15,18 +15,6 @@ use std::sync::Arc;
 /// A [`Recorder`] that exports metrics to OpenTelemetry.
 ///
 /// Clone is shallow; Clones share the same underlying data.
-///
-/// ```rust,no_run
-/// use opentelemetry::metrics::MeterProvider;
-/// use metrics_exporter_otel::OpenTelemetryRecorder;
-/// use opentelemetry_sdk::metrics::SdkMeterProvider;
-///
-/// let provider = SdkMeterProvider::default();
-/// let meter = provider.meter("my_app");
-/// let recorder = OpenTelemetryRecorder::new(meter);
-///
-/// metrics::set_global_recorder(recorder).expect("failed to install recorder");
-/// ```
 #[derive(Clone)]
 pub struct OpenTelemetryRecorder {
     registry: Arc<Registry<Key, OtelMetricStorage>>,

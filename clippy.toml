@@ -1,19 +1,7 @@
 disallowed-methods = [
     { path = "telegram::Client::send_message", reason = "use send_markdown instead" },
     { path = "telegram::Client::edit_message_text", reason = "use edit_message_markdown instead" },
-    { path = "teloxide::prelude::Requester::send_message", reason = "use send_markdown instead" },
-    { path = "teloxide::prelude::Requester::edit_message_text", reason = "use edit_message_markdown instead" },
-    { path = "teloxide_core::payloads::send_document::SendDocumentSetters::caption", reason = "use markdown_caption instead" },
-
-    { path = "teloxide::prelude::Requester::send_photo", reason = "if this method is required, create a method that only accepts markdown instead" },
-    { path = "teloxide::prelude::Requester::send_video", reason = "if this method is required, create a method that only accepts markdown instead" },
-    { path = "teloxide::prelude::Requester::send_audio", reason = "if this method is required, create a method that only accepts markdown instead" },
-    { path = "teloxide::prelude::Requester::send_animation", reason = "if this method is required, create a method that only accepts markdown instead" },
-    { path = "teloxide::prelude::Requester::send_voice", reason = "if this method is required, create a method that only accepts markdown instead" },
-    { path = "teloxide::prelude::Requester::send_poll", reason = "if this method is required, create a method that only accepts markdown instead" },
-    { path = "teloxide::prelude::Requester::edit_message_text_inline", reason = "if this method is required, create a method that only accepts markdown instead" },
-    { path = "teloxide::prelude::Requester::edit_message_caption", reason = "if this method is required, create a method that only accepts markdown instead" },
-    { path = "teloxide::prelude::Requester::edit_message_caption_inline", reason = "if this method is required, create a method that only accepts markdown instead" },
+    { path = "telegram::Client::send_document", reason = "use send_document_markdown instead" },
 
     { path = "diesel::sql_query", reason = "use the &'static str wrappers in fuzzle_bot::database (sql_query, sql, BatchExecute, PushSql); bind values instead of formatting them in" },
     { path = "diesel::dsl::sql", reason = "use the &'static str wrappers in fuzzle_bot::database (sql_query, sql, BatchExecute, PushSql); bind values instead of formatting them in" },

@@ -9,15 +9,15 @@ use qdrant_edge::{
     AnyVariants, Condition, CountRequest, CreateIndex, CreateVectorName, DeleteVectorName, Direction, Distance,
     EdgeConfigBuilder, EdgeShard, EdgeVectorParams, EdgeVectorParamsBuilder, FieldCondition, FieldIndexOperations, Filter,
     HasIdCondition, HasVectorCondition, IntegerIndexParamsBuilder, IsEmptyCondition, JsonPath, KeywordIndexParamsBuilder, Match,
-    Memory, OperationError, OrderBy, Payload, PayloadFieldSchema, PayloadOps, PayloadSchemaParams, PayloadSelector,
+    Memory, NamedQuery, OperationError, OrderBy, Payload, PayloadFieldSchema, PayloadOps, PayloadSchemaParams, PayloadSelector,
     PayloadSelectorInclude, PointId, PointInsertOperations, PointOperations, PointStructPersisted, PointVectorsPersisted,
-    QuantizationConfig, QueryRequest, Range, RetrieveRequest, ScoringQuery, ScrollRequest, SetPayloadOp, StartFrom, UpdateOperation, UpdateVectorsOp, VectorNameConfig, VectorNameOperations,
-    VectorOperations, VectorPersisted, VectorStorageDatatype, VectorStructPersisted, WithPayloadInterface, WithVector,
+    QuantizationConfig, QueryEnum, QueryRequest, Range, RetrieveRequest, ScoredPoint, ScoringQuery, ScrollRequest, SetPayloadOp, StartFrom, UpdateOperation, UpdateVectorsOp, VectorNameConfig, VectorNameOperations,
+    VectorOperations, VectorPersisted, VectorStorageDatatype, VectorStructInternal, VectorStructPersisted, WithPayloadInterface, WithVector,
     external::ordered_float::OrderedFloat,
 };
 use serde_json::{Value, json};
 
-use crate::models::{self, COLOR_HISTOGRAM, EmbeddingModel};
+use crate::models::{self, COLOR_HISTOGRAM, EmbeddingModel, SIMILARITY_PREVIEW};
 
 #[derive(Debug, Clone, thiserror::Error)]
 #[error("qdrant edge: {0}")]
@@ -89,6 +89,7 @@ pub struct StickerQuery {
     pub blacklist: Vec<String>,
     pub emojis: Vec<String>,
     pub order: Order,
+    pub similar_to: Option<String>,
     pub limit: usize,
     pub offset: usize,
 }
@@ -269,15 +270,18 @@ impl Edge {
         if !query.blacklist.is_empty() {
             must_not.push(any("tags", &query.blacklist));
         }
-        if must.is_empty() {
+        if let Some(file_id) = &query.similar_to {
+            must_not.push(has_id(point_id(Collection::Stickers, file_id)));
+        } else if must.is_empty() {
             must_not.push(Condition::IsEmpty(IsEmptyCondition::from(path("tags"))));
         }
         filter.must = (!must.is_empty()).then_some(must);
         filter.must_not = (!must_not.is_empty()).then_some(must_not);
 
-        let ids = match query.order {
-            Order::Newest => self.ordered(filter, NEWEST_FIELD, Direction::Desc, None, query.offset, query.limit)?,
-            Order::Random { seed } => {
+        let ids = match (&query.similar_to, query.order) {
+            (Some(file_id), _) => self.nearest(filter, file_id, query.offset, query.limit)?,
+            (None, Order::Newest) => self.ordered(filter, NEWEST_FIELD, Direction::Desc, None, query.offset, query.limit)?,
+            (None, Order::Random { seed }) => {
                 let start = u64::from_le_bytes(seed_start(seed)) % R_RANGE;
                 let mut ids = self.ordered(filter.clone(), R_FIELD, Direction::Asc, Some(start), query.offset, query.limit)?;
                 if ids.len() < query.limit {
@@ -292,7 +296,13 @@ impl Edge {
                 ids
             }
         };
-        let kind = if query.tags.is_empty() && !query.emojis.is_empty() { "emoji" } else { "tag" };
+        let kind = if query.similar_to.is_some() {
+            "similar"
+        } else if query.tags.is_empty() && !query.emojis.is_empty() {
+            "emoji"
+        } else {
+            "tag"
+        };
         metrics::histogram!("fuzzle_edge_query_duration_seconds", "kind" => kind).record(start.elapsed().as_secs_f64());
         Ok(ids)
     }
@@ -313,10 +323,28 @@ impl Edge {
             offset,
             ..QueryRequest::new(limit)
         })?;
-        Ok(points
-            .into_iter()
-            .filter_map(|point| point.payload.and_then(|p| p.0.get("file_id").and_then(Value::as_str).map(str::to_owned)))
-            .collect())
+        Ok(file_ids(points))
+    }
+
+    fn nearest(&self, filter: Filter, file_id: &str, offset: usize, limit: usize) -> Result<Vec<String>, EdgeError> {
+        let model = SIMILARITY_PREVIEW.id;
+        let found = self.stickers.retrieve(RetrieveRequest {
+            point_ids: vec![point_id(Collection::Stickers, file_id)],
+            with_payload: Some(WithPayloadInterface::Bool(false)),
+            with_vector: Some(WithVector::Selector(vec![model.to_owned()])),
+        })?;
+        let Some(VectorStructInternal::Named(mut vectors)) = found.into_iter().next().and_then(|record| record.vector) else {
+            return Ok(vec![]);
+        };
+        let Some(vector) = vectors.remove(model) else { return Ok(vec![]) };
+        let points = self.stickers.query(QueryRequest {
+            query: Some(ScoringQuery::Vector(QueryEnum::Nearest(NamedQuery { query: vector, using: Some(model.to_owned()) }))),
+            filter: Some(filter),
+            with_payload: include("file_id"),
+            offset,
+            ..QueryRequest::new(limit)
+        })?;
+        Ok(file_ids(points))
     }
 
     pub fn counts(&self, collection: Collection) -> Result<CollectionCounts, EdgeError> {
@@ -437,6 +465,13 @@ fn upsert(shard: &EdgeShard, id: PointId, vectors: HashMap<String, VectorPersist
         PointStructPersisted { id, vector: VectorStructPersisted::Named(vectors), payload: Some(to_payload(payload)) },
     ]))))?;
     Ok(())
+}
+
+fn file_ids(points: Vec<ScoredPoint>) -> Vec<String> {
+    points
+        .into_iter()
+        .filter_map(|point| point.payload.and_then(|p| p.0.get("file_id").and_then(Value::as_str).map(str::to_owned)))
+        .collect()
 }
 
 fn to_payload(value: Value) -> Payload {

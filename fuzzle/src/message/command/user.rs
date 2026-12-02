@@ -1,6 +1,6 @@
 use env::Env;
 use crate::callback::tagging_keyboard;
-use crate::bot::{Bot, BotError, TelegramExt, InternalError, RequestContext, SendDocumentExt};
+use crate::bot::{BotError, Telegram, TelegramExt, InternalError, RequestContext, UserError};
 
 use crate::callback::exit_mode;
 use crate::database::{export_database, Database, DialogState, Sticker, TagCreator};
@@ -9,57 +9,63 @@ use crate::message::Keyboard;
 use crate::tags::suggest_tags;
 use crate::text::{Markdown, Text};
 
+use flate2::{Compression, write::GzEncoder};
 use itertools::Itertools;
 use telegram::{KeyboardButton, KeyboardMarkup};
-use teloxide::types::{BotCommand, InputFile, MessageId};
+use telegram::{ChatId, InputFile, MessageId};
 use tracing::warn;
 
-use teloxide::{prelude::*, utils::command::BotCommands};
+use telegram::Message;
 
 use super::privacy::PrivacyPolicy;
-use super::StartParameter;
+use super::{CommandError, StartParameter, parse_arg, split_command};
 
-#[derive(BotCommands, Debug, Clone, Copy)]
-#[command(rename_rule = "lowercase", description = "Supported commands")]
+#[derive(Debug, Clone, Copy)]
 pub enum RegularCommand {
-    #[command(description = "show settings")]
     Settings,
-
-    #[command(description = "get a random sticker that needs tagging")]
     TagMe,
-
-    #[command(description = "tag multiple stickers with the same tag")]
     ContinuousTagMode,
-
-    #[command(description = "get sticker recommendations")]
     StickerRecommenderMode,
-
-    #[command(description = "add your own character or artist tags")]
     TagCreator,
-
-    #[command(description = "general statistics")]
     Stats,
-
-    #[command(description = "export a list of all stickers and taggings")]
     Export,
-
-    #[command(description = "clear recently used stickers")]
     ClearRecentlyUsed,
-
-    #[command(description = "show welcome message")]
     Start { start_parameter: StartParameter },
-
-    #[command(description = "display help text")]
     Help,
-
-    #[command(description = "show privacy information")]
     Privacy,
 }
 
 impl RegularCommand {
-    #[must_use]
-    pub fn list_visible() -> Vec<BotCommand> {
-        Self::bot_commands()
+    pub const COMMANDS: &[(&str, &str)] = &[
+        ("settings", "show settings"),
+        ("tagme", "get a random sticker that needs tagging"),
+        ("continuoustagmode", "tag multiple stickers with the same tag"),
+        ("stickerrecommendermode", "get sticker recommendations"),
+        ("tagcreator", "add your own character or artist tags"),
+        ("stats", "general statistics"),
+        ("export", "export a list of all stickers and taggings"),
+        ("clearrecentlyused", "clear recently used stickers"),
+        ("start", "show welcome message"),
+        ("help", "display help text"),
+        ("privacy", "show privacy information"),
+    ];
+
+    pub fn parse(text: &str, bot_username: &str) -> Result<Self, CommandError> {
+        let (name, args) = split_command(text, bot_username)?;
+        Ok(match name {
+            "settings" => Self::Settings,
+            "tagme" => Self::TagMe,
+            "continuoustagmode" => Self::ContinuousTagMode,
+            "stickerrecommendermode" => Self::StickerRecommenderMode,
+            "tagcreator" => Self::TagCreator,
+            "stats" => Self::Stats,
+            "export" => Self::Export,
+            "clearrecentlyused" => Self::ClearRecentlyUsed,
+            "start" => Self::Start { start_parameter: parse_arg(args)? },
+            "help" => Self::Help,
+            "privacy" => Self::Privacy,
+            _ => return Err(CommandError::Unknown(name.to_string())),
+        })
     }
 
     #[tracing::instrument(skip(self, msg, request_context))]
@@ -70,7 +76,7 @@ impl RegularCommand {
     ) -> Result<(), BotError> {
         match self {
             Self::Export => {
-                send_database_export_to_chat(msg.chat.id, request_context.database.clone(), request_context.bot.clone()).await?;
+                send_database_export_to_chat(msg.chat.id, request_context.database.clone(), &request_context.telegram).await?;
             }
             Self::Privacy => {
                 request_context
@@ -107,7 +113,7 @@ impl RegularCommand {
                             if let Some(sticker) = sticker {
                                 request_context
                                     .telegram
-                                    .send_sticker(msg.chat.id.0, sticker.telegram_file_identifier)
+                                    .send_sticker(msg.chat.id, sticker.telegram_file_identifier)
                                     .disable_notification(true)
                                     .await?;
                             } else {
@@ -119,7 +125,7 @@ impl RegularCommand {
                         request_context
                             .telegram
                             .send_markdown(msg.chat.id, Text::get_start_text())
-                            .reply_to_message_id(msg.id.0)
+                            .reply_to_message_id(msg.message_id)
                             .allow_sending_without_reply(true)
                             .await?;
                         request_context
@@ -172,7 +178,7 @@ impl RegularCommand {
                         sticker,
                         request_context.clone(),
                         msg.chat.id,
-                        msg.id,
+                        msg.message_id,
                     )
                     .await?;
                 } else {
@@ -302,7 +308,7 @@ impl RegularCommand {
                         msg.chat.id,
                         Markdown::escaped("Cleared recently used stickers"),
                     )
-                    .reply_to_message_id(msg.id.0)
+                    .reply_to_message_id(msg.message_id)
                     .allow_sending_without_reply(true)
                     .await?;
             } // TODO: this kind of reply markup can be used to have users check the correctness of tags
@@ -327,7 +333,7 @@ pub async fn send_sticker_with_tag_input<E: Env>(
 ) -> Result<(), BotError> {
     request_context
         .telegram
-        .send_sticker(message_chat_id.0, sticker.telegram_file_identifier)
+        .send_sticker(message_chat_id, sticker.telegram_file_identifier)
         .reply_markup(match request_context.dialog_state() {
             DialogState::Normal | DialogState::ContinuousTag { .. } => {
                 tagging_keyboard(&request_context, &sticker.id, request_context.is_continuous_tag_state()).await?
@@ -351,38 +357,36 @@ pub async fn send_sticker_with_tag_input<E: Env>(
             }
             DialogState::TagCreator(tag_creator) => Keyboard::tag_creator(&tag_creator),
         })
-        .reply_to_message_id(message_id.0)
+        .reply_to_message_id(message_id)
         .allow_sending_without_reply(true)
         .await?;
     Ok(())
 }
 
-pub async fn send_database_export_to_chat(
+pub async fn send_database_export_to_chat<E: Env>(
     chat_id: ChatId,
     database: Database,
-    bot: Bot,
-) -> Result<(), InternalError> {
+    telegram: &Telegram<E>,
+) -> Result<(), BotError> {
     let data = export_database(database).await?;
     let packs = data.sets.keys();
-    let data = serde_json::to_vec(&data)?; // TODO: stream?
-    // let mut gz = GzEncoder::new(&*data, Compression::best());
-    // let mut buffer = Vec::new();
-    // gz.read_to_end(&mut buffer)?;
-    let kbytes = data.len() / 1024;
-    tracing::info!("{} KiB exported", kbytes);
-    bot.send_document(
-        chat_id,
-        InputFile::memory(data).file_name("stickers.json"),
-    )
-    .markdown_caption(Markdown::escaped("all sticker sets, stickers, and tags"))
-    .await?;
+    let mut gz = GzEncoder::new(Vec::new(), Compression::best());
+    serde_json::to_writer(&mut gz, &data)?;
+    let data = gz.finish()?;
+    tracing::info!("{} KiB exported", data.len() / 1024);
+    let export = InputFile { name: "stickers.json.gz".to_owned(), bytes: data.into() };
+    match telegram
+        .send_document_markdown(chat_id, export, Some(Markdown::escaped("all sticker sets, stickers, and tags")))
+        .await
+    {
+        Err(telegram::Error::TooLarge { .. }) => return Err(UserError::ExportTooLarge.into()),
+        result => result?,
+    };
 
     let packs = packs.into_iter().map(|pack| format!("https://t.me/addstickers/{pack}")).join("\n");
-    bot.send_document(
-        chat_id,
-        InputFile::memory(packs).file_name("sticker_sets.txt"),
-    )
-    .markdown_caption(Markdown::escaped("list of all sticker pack links"))
-    .await?;
+    let packs = InputFile { name: "sticker_sets.txt".to_owned(), bytes: packs.into() };
+    telegram
+        .send_document_markdown(chat_id, packs, Some(Markdown::escaped("list of all sticker pack links")))
+        .await?;
     Ok(())
 }

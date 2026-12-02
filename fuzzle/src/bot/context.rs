@@ -1,7 +1,7 @@
 use env::Env;
-use teloxide::types::UserId;
+use telegram::UserId;
 
-use super::{Bot, BotError, Telegram};
+use super::{BotError, Telegram};
 use crate::{Config, background_tasks::{ TagManagerService, LiftService}, database::{Database, DialogState, User}, qdrant::VectorDatabase, services::Services, util::Required};
 use std::sync::Arc;
 
@@ -10,7 +10,6 @@ pub struct RequestContext<E: Env> {
     pub config: Arc<Config>,
     pub database: Database,
     pub tag_manager: TagManagerService,
-    pub bot: Bot,
     pub telegram: Telegram<E>,
     pub user: Arc<User>,
     pub lift: LiftService,
@@ -31,7 +30,7 @@ impl<E: Env> RequestContext<E> {
     }
 
     pub fn user_id(&self) -> UserId {
-        UserId(self.user.id as u64)
+        self.user.id
     }
     pub fn is_admin(&self) -> bool {
         self.user_id() == self.config.get_admin_user_id()

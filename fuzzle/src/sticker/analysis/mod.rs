@@ -9,7 +9,7 @@ use qdrant_client::qdrant::Vector;
 
 use crate::{
     Config, bot::{
-        Bot, BotError, InternalError, RequestContext, UserError, report_bot_error, report_internal_error_result, report_periodic_task_error
+        BotError, InternalError, RequestContext, UserError, report_bot_error, report_internal_error_result, report_periodic_task_error
     }, database::{Database, StickerType}, embedding_models, inference::Inference, util::Required
 };
 

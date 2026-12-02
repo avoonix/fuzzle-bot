@@ -10,8 +10,8 @@ use diesel::sql_types::BigInt;
 use diesel::sql_types::Text;
 use itertools::Itertools;
 use std::collections::HashMap;
-use teloxide::types::ChatId;
-use teloxide::types::UserId;
+use telegram::ChatId;
+use telegram::UserId;
 
 use crate::database::model::PopularTag;
 use crate::database::StringVec;
@@ -47,7 +47,7 @@ impl Database {
     #[tracing::instrument(skip(self), err(Debug))]
     pub async fn get_all_tags_by_linked_user_id(
         &self,
-        user_id: i64,
+        user_id: UserId,
     ) -> Result<Vec<Tag>, DatabaseError> {
         self
             .exec(move |conn| {
@@ -78,9 +78,9 @@ impl Database {
         &self,
         tag_id: &str,
         category: Category,
-        created_by_user_id: i64,
-        linked_channel_id: Option<i64>,
-        linked_user_id: Option<i64>,
+        created_by_user_id: UserId,
+        linked_channel_id: Option<ChatId>,
+        linked_user_id: Option<UserId>,
         aliases: Vec<String>,
         implications: Vec<String>,
     ) -> Result<(), DatabaseError> {

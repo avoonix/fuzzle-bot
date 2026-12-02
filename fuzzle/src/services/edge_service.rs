@@ -9,6 +9,7 @@ use crate::{
     background_tasks::TagManagerService,
     bot::InternalError,
     database::{Database, JobKind, Order, Sticker, retry_delay},
+    util::StickerFileId,
 };
 
 const PAYLOAD_BATCH: i64 = 1_000;
@@ -44,17 +45,39 @@ impl<E: Env> EdgeService<E> {
         offset: usize,
         order: Order,
     ) -> Result<Vec<Sticker>, InternalError> {
-        let query = StickerQuery {
+        let order = match order {
+            Order::LatestFirst => search::Order::Newest,
+            Order::Random { seed } => search::Order::Random { seed: seed.into() },
+        };
+        self.search(StickerQuery { order, ..self.query(&tags, &blacklist, emojis, limit, offset) }).await
+    }
+
+    #[tracing::instrument(skip(self), err(Debug))]
+    pub async fn find_similar(
+        &self,
+        file_id: &StickerFileId,
+        tags: Vec<String>,
+        blacklist: Vec<String>,
+        emojis: Vec<String>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<Sticker>, InternalError> {
+        self.search(StickerQuery { similar_to: Some(file_id.to_string()), ..self.query(&tags, &blacklist, emojis, limit, offset) }).await
+    }
+
+    fn query(&self, tags: &[String], blacklist: &[String], emojis: Vec<String>, limit: usize, offset: usize) -> StickerQuery {
+        StickerQuery {
             tags: tags.iter().map(|tag| self.implied_by(tag)).collect(),
             blacklist: blacklist.iter().flat_map(|tag| self.implied_by(tag)).unique().collect(),
             emojis,
-            order: match order {
-                Order::LatestFirst => search::Order::Newest,
-                Order::Random { seed } => search::Order::Random { seed: seed.into() },
-            },
+            order: search::Order::Newest,
+            similar_to: None,
             limit,
             offset,
-        };
+        }
+    }
+
+    async fn search(&self, query: StickerQuery) -> Result<Vec<Sticker>, InternalError> {
         let files = self.edge.run(vec![], move |edge| edge.search(&query)).await?;
         Ok(self.database.get_first_stickers(files).await?)
     }

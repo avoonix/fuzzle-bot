@@ -2,7 +2,6 @@ use std::{collections::HashMap, io::Cursor};
 
 use image::{Rgba, RgbaImage};
 use itertools::Itertools;
-use palette::{Hsv, IntoColor, Srgb};
 
 use crate::bot::InternalError;
 
@@ -79,13 +78,19 @@ pub fn calculate_color_histogram(buf: Vec<u8>) -> Result<Histogram, InternalErro
     Ok(Histogram::from_map(colors))
 }
 
-#[cached::proc_macro::once]
 fn all_colors() -> Vec<(u8, u8, u8)> {
     (0..(BINS as u8))
         .flat_map(move |r| {
             (0..(BINS as u8)).flat_map(move |g| (0..(BINS as u8)).map(move |b| (r, g, b)))
         })
         .collect()
+}
+
+fn hue_and_value(r: f32, g: f32, b: f32) -> (f32, f32) {
+    let (max, min, sep, coeff) = if r > g { (r, g, g - b, 0.0) } else { (g, r, b - r, 2.0) };
+    let (max, min, sep, coeff) = if b > max { (b, min, r - g, 4.0) } else { (max, min.min(b), sep, coeff) };
+    let hue = if max == min { 0.0 } else { (sep / (max - min) + coeff) * 60.0 };
+    (hue - (hue / 360.0).floor() * 360.0, max)
 }
 
 pub fn create_historgram_image(histogram: Histogram) -> anyhow::Result<Vec<u8>> {
@@ -97,19 +102,14 @@ pub fn create_historgram_image(histogram: Histogram) -> anyhow::Result<Vec<u8>> 
     let all_colors = all_colors()
         .into_iter()
         .sorted_by(|a, b| {
-            let rgb = Srgb::new(
+            let (hue_a, value_a) = hue_and_value(
                 f32::from(a.0 * scale) / 255.0,
                 f32::from(a.1 * scale) / 255.0,
                 f32::from(a.2 * scale) / 255.0,
             );
-            let hsl_a: Hsv = rgb.into_color();
-            let rgb = Srgb::new(f32::from(b.0) / 255.0, f32::from(b.1) / 255.0, f32::from(b.2) / 255.0);
-            let hsl_b: Hsv = rgb.into_color();
+            let (hue_b, value_b) = hue_and_value(f32::from(b.0) / 255.0, f32::from(b.1) / 255.0, f32::from(b.2) / 255.0);
 
-            let a = hsl_a.hue.into_positive_degrees();
-            let b = hsl_b.hue.into_positive_degrees();
-
-            a.total_cmp(&b).then(hsl_a.value.total_cmp(&hsl_b.value))
+            hue_a.total_cmp(&hue_b).then(value_a.total_cmp(&value_b))
         })
         .collect_vec();
 

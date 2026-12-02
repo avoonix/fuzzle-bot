@@ -1,13 +1,14 @@
 use nom::bytes::complete::tag;
 
 use nom::character::complete::{i64, u8};
-use nom::combinator::{eof, fail, map};
+use nom::combinator::{eof, fail, map, map_res};
 
 use nom::sequence::{preceded, terminated, tuple};
 
 use nom::{IResult, Parser};
 
-use nom::{branch::alt, character::complete::u64, combinator::opt};
+use nom::{branch::alt, combinator::opt};
+use telegram::UserId;
 use num_traits::{FromPrimitive, ToPrimitive};
 use serde::{Deserialize, Serialize};
 use std::fmt::Display;
@@ -81,7 +82,7 @@ pub enum CallbackData {
     RemoveBlacklistedTag(String),
     RemoveContinuousTag(String),
     RemoveAlias(String),
-    UserInfo(u64),
+    UserInfo(UserId),
     SetOrder(StickerOrder),
     SetCategory(Option<Category>),
     Privacy(Option<PrivacyPolicy>),
@@ -136,7 +137,7 @@ pub enum CallbackData {
         task_id: i64,
     },
     CreateTagForUser {
-        user_id: i64,
+        user_id: UserId,
     },
 }
 
@@ -161,8 +162,8 @@ impl CallbackData {
         }
     }
 
-    pub fn user_info(user_id: impl Into<u64>) -> Self {
-        Self::UserInfo(user_id.into())
+    pub fn user_info(user_id: UserId) -> Self {
+        Self::UserInfo(user_id)
     }
 }
 
@@ -224,7 +225,7 @@ fn parse_simple(input: &str) -> IResult<&str, CallbackData> {
 }
 
 fn parse_create_tag_for_user(input: &str) -> IResult<&str, CallbackData> {
-    map( tuple(( tag("ctfu;"), i64,)), |(_, user_id)| CallbackData::CreateTagForUser { user_id },).parse(input)
+    map( tuple(( tag("ctfu;"), map_res(i64, UserId::try_from),)), |(_, user_id)| CallbackData::CreateTagForUser { user_id },).parse(input)
 }
 
 fn parse_tag_list_action(input: &str) -> IResult<&str, CallbackData> {
@@ -395,7 +396,7 @@ fn parse_remove_alias(input: &str) -> IResult<&str, CallbackData> {
 fn parse_user_info_data(input: &str) -> IResult<&str, CallbackData> {
     let (input, _) = tag("userinfo")(input)?;
     let (input, _) = tag(";")(input)?;
-    let (input, user_id) = u64(input)?;
+    let (input, user_id) = map_res(i64, UserId::try_from).parse(input)?;
     Ok((input, CallbackData::UserInfo(user_id)))
 }
 

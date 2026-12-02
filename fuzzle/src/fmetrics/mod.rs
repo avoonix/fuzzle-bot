@@ -19,7 +19,6 @@ use pyroscope::backend::{pprof_backend, BackendConfig, PprofConfig};
 use rand::RngExt;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use tower_http::trace::TraceLayer;
 use tracing::{info, warn, Instrument, Level};
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};

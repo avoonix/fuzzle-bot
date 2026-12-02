@@ -1,3 +1,4 @@
+use telegram::{TelegramFileId, UserId};
 use base64::{engine::general_purpose, Engine};
 use diesel::{
     delete, dsl::{count_star, now}, insert_into, prelude::*, sql_types::{BigInt, Nullable, Text}, update, upsert::excluded
@@ -53,7 +54,7 @@ impl Database {
     pub async fn update_sticker(
         &self,
         sticker_id: StickerId,
-        file_id: StickerFileId,
+        file_id: TelegramFileId,
         emoji: Option<String>,
     ) -> Result<(), DatabaseError> {
         self
@@ -71,7 +72,7 @@ impl Database {
     pub async fn create_file(
         &self,
         sticker_file_id: &StickerFileId,
-        thumbnail_file_id: Option<String>,
+        thumbnail_file_id: Option<TelegramFileId>,
         sticker_type: StickerType,
     ) -> Result<(), DatabaseError> {
         let sticker_file_id = sticker_file_id.clone();
@@ -132,13 +133,13 @@ impl Database {
     pub async fn create_sticker(
         &self,
         sticker_id: &StickerId,
-        file_id: &StickerFileId,
+        file_id: &TelegramFileId,
         emoji: Option<Emoji>,
         set_id: &StickerSetId,
         sticker_file_id: &StickerFileId,
     ) -> Result<(), DatabaseError> {
         let sticker_id = sticker_id.to_string();
-        let file_id = file_id.to_string();
+        let file_id = file_id.clone();
         let set_id = set_id.to_string();
         let sticker_file_id = sticker_file_id.to_string();
         self
@@ -410,7 +411,7 @@ impl Database {
     pub async fn update_file_lock(
         &self,
         file_id: &StickerFileId,
-        user_id: i64,
+        user_id: UserId,
         locked: bool,
     ) -> Result<(), DatabaseError> {
         let file_id = file_id.to_string();
@@ -487,7 +488,7 @@ impl Database {
     pub async fn get_sticker_user(
         &self,
         sticker_id: &StickerId,
-        user_id: i64,
+        user_id: UserId,
     ) -> Result<Option<StickerUser>, DatabaseError> {
         let sticker_id = sticker_id.to_string();
         self
@@ -505,7 +506,7 @@ impl Database {
     #[tracing::instrument(skip(self), err(Debug))]
     pub async fn get_recently_used_stickers(
         &self,
-        user_id: i64,
+        user_id: UserId,
         limit: i64,
         offset: i64,
     ) -> Result<Vec<Sticker>, DatabaseError> {
@@ -572,7 +573,7 @@ impl Database {
         &self,
         canonical_file_id: &str,
         duplicate_file_id: &str,
-        user_id: Option<i64>,
+        user_id: Option<UserId>,
     ) -> Result<(), DatabaseError> {
         let canonical_file_id = canonical_file_id.to_string();
         let duplicate_file_id = duplicate_file_id.to_string();
@@ -670,16 +671,16 @@ impl Database {
     pub async fn ban_sticker(
         &self,
         sticker_id: &StickerId,
-        telegram_file_identifier: &str,
+        telegram_file_identifier: &TelegramFileId,
         sticker_set_id: &StickerSetId,
         sticker_file_id: &StickerFileId,
-        thumbnail_file_id: &Option<String>,
+        thumbnail_file_id: &Option<TelegramFileId>,
         sticker_type: StickerType,
         clip_max_match_distance: f32,
         ban_reason: BanReason,
     ) -> Result<(), DatabaseError> {
         let sticker_id = sticker_id.to_string();
-        let telegram_file_identifier = telegram_file_identifier.to_string();
+        let telegram_file_identifier = telegram_file_identifier.clone();
         let sticker_set_id = sticker_set_id.to_string();
         let sticker_file_id = sticker_file_id.to_string();
         let thumbnail_file_id = thumbnail_file_id.clone();

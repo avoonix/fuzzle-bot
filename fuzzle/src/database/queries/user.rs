@@ -1,3 +1,4 @@
+use telegram::UserId;
 use diesel::dsl::now;
 use diesel::{delete, insert_into, prelude::*, update};
 
@@ -14,7 +15,7 @@ impl Database {
     #[tracing::instrument(skip(self), err(Debug))]
     pub async fn update_dialog_state(
         &self,
-        user_id: i64,
+        user_id: UserId,
         dialog_state: &DialogState,
     ) -> Result<(), DatabaseError> {
         let dialog_state = dialog_state.clone();
@@ -33,7 +34,7 @@ impl Database {
     #[tracing::instrument(skip(self), err(Debug))]
     pub async fn update_settings(
         &self,
-        user_id: i64,
+        user_id: UserId,
         user_settings: &UserSettings,
     ) -> Result<(), DatabaseError> {
         let user_settings = user_settings.clone();
@@ -52,7 +53,7 @@ impl Database {
     #[tracing::instrument(skip(self), err(Debug))]
     pub async fn update_user_blacklist(
         &self,
-        user_id: i64,
+        user_id: UserId,
         new_blacklist: StringVec,
     ) -> Result<(), DatabaseError> {
         self
@@ -68,7 +69,7 @@ impl Database {
     }
 
     #[tracing::instrument(skip(self), err(Debug))]
-    pub async fn get_user_by_id(&self, user_id: i64) -> Result<Option<User>, DatabaseError> {
+    pub async fn get_user_by_id(&self, user_id: UserId) -> Result<Option<User>, DatabaseError> {
         self
             .exec(move |conn| {
                 Ok(user::table
@@ -83,7 +84,7 @@ impl Database {
     #[tracing::instrument(skip(self), err(Debug))]
     pub async fn create_user(
         &self,
-        user_id: i64,
+        user_id: UserId,
         default_blacklist: StringVec,
     ) -> Result<User, DatabaseError> {
         self
@@ -98,7 +99,7 @@ impl Database {
     #[tracing::instrument(skip(self), err(Debug))]
     pub async fn set_recently_used_sticker_favorite(
         &self,
-        user_id: i64,
+        user_id: UserId,
         sticker_id: &StickerId,
         is_favorite: bool,
     ) -> Result<(), DatabaseError> {
@@ -126,7 +127,7 @@ impl Database {
     #[tracing::instrument(skip(self), err(Debug))]
     pub async fn add_recently_used_sticker(
         &self,
-        user_id: i64,
+        user_id: UserId,
         sticker_id: &StickerId,
     ) -> Result<(), DatabaseError> {
         let sticker_id = sticker_id.to_string();
@@ -147,7 +148,7 @@ impl Database {
     }
 
     #[tracing::instrument(skip(self), err(Debug))]
-    pub async fn clear_recently_used_stickers(&self, user_id: i64) -> Result<(), DatabaseError> {
+    pub async fn clear_recently_used_stickers(&self, user_id: UserId) -> Result<(), DatabaseError> {
         self
             .exec(move |conn| {
                 delete(

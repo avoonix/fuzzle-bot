@@ -1,7 +1,7 @@
 use env::Env;
 use itertools::Itertools;
 use telegram::InlineKeyboardMarkup;
-use teloxide::types::UserId;
+use telegram::UserId;
 
 use crate::{
     bot::{Telegram, TelegramExt, InternalError},
@@ -20,7 +20,7 @@ pub async fn send_daily_report<E: Env>(
     let taggings = database.get_user_tagging_stats_24_hours().await?;
 
     bot.send_markdown(
-        admin_id,
+        admin_id.private_chat(),
         Text::daily_report(counts, stats, taggings.clone()),
     )
     .reply_markup(Keyboard::daily_report(taggings)?)
@@ -40,7 +40,7 @@ pub async fn send_moderation_tasks<E: Env>(
 
     for moderation_task in moderation_tasks {
         let (text, keyboard) = get_moderation_task_data(moderation_task, &database).await?;
-        bot.send_markdown(admin_id, text)
+        bot.send_markdown(admin_id.private_chat(), text)
             .reply_markup(keyboard)
             .await?;
     }
@@ -64,7 +64,7 @@ pub async fn get_moderation_task_data(
         } => {
             let user_username = if let Some(linked_user) = linked_user {
                 database
-                    .get_username(crate::database::UsernameKind::User, linked_user)
+                    .get_username(crate::database::UsernameKind::User, linked_user.private_chat())
                     .await?
             } else {
                 None

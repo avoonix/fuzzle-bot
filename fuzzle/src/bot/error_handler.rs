@@ -1,30 +1,6 @@
-use std::sync::Arc;
-
-use futures::future::BoxFuture;
-use teloxide::prelude::*;
-use teloxide::types::Recipient;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
-use crate::{bot::TelegramExt, text::Markdown};
-
-use super::{Bot, BotError, InternalError};
-
-#[derive(Debug)]
-pub struct ErrorHandler;
-
-impl ErrorHandler {
-    #[must_use]
-    pub(crate) fn new() -> Arc<Self> {
-        Arc::new(Self { })
-    }
-}
-
-impl teloxide::error_handlers::ErrorHandler<()> for ErrorHandler {
-    /// noop - errors are reported in handler wrappers
-    fn handle_error(self: Arc<Self>, error: ()) -> BoxFuture<'static, ()> {
-        Box::pin(async move {})
-    }
-}
+use super::{BotError, InternalError};
 
 pub fn report_periodic_task_error<T>(result: Result<T, InternalError>) {
     // errors are usually collected in jaeger

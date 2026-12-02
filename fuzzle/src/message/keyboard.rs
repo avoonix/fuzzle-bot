@@ -15,7 +15,7 @@ use crate::{
 use chrono::NaiveDateTime;
 use itertools::Itertools;
 use telegram::{InlineKeyboardButton, InlineKeyboardMarkup};
-use teloxide::types::UserId;
+use telegram::{ChatId, UserId};
 use url::Url;
 
 use super::PrivacyPolicy;
@@ -221,7 +221,7 @@ impl Keyboard {
 
     fn moderation_task_common(
         current_status: ModerationTaskStatus,
-        creator_id: i64,
+        creator_id: UserId,
         task_id: i64,
     ) -> Vec<InlineKeyboardButton> {
         let status_list = [
@@ -243,7 +243,7 @@ impl Keyboard {
             })
             .chain(vec![InlineKeyboardButton::callback(
                 format!("User {creator_id}"),
-                CallbackData::user_info(creator_id as u64),
+                CallbackData::user_info(creator_id),
             )])
             .collect_vec()
     }
@@ -251,7 +251,7 @@ impl Keyboard {
     #[must_use]
     pub fn create_tag_task(
         status: ModerationTaskStatus,
-        creator_id: i64,
+        creator_id: UserId,
         task_id: i64,
         user_username: Option<String>,
         channel_username: Option<String>,
@@ -302,7 +302,7 @@ impl Keyboard {
     #[must_use]
     pub fn report_sticker_set_task(
         status: ModerationTaskStatus,
-        creator_id: i64,
+        creator_id: UserId,
         task_id: i64,
         set_name: &StickerSetId,
         banned: bool,
@@ -329,7 +329,7 @@ impl Keyboard {
     #[must_use]
     pub fn review_new_sets_task(
         status: ModerationTaskStatus,
-        creator_id: i64,
+        creator_id: UserId,
         task_id: i64,
         added_sets: &[StickerSetId],
         indexed_sets: &[StickerSetId],
@@ -376,7 +376,7 @@ impl Keyboard {
         ]]);
         if let Some(ref channel) = state.linked_channel {
             markup = markup.append_row(vec![InlineKeyboardButton::callback(
-                format!("Remove linked channel {}", channel), // TODO: get username from db
+                format!("Remove linked channel {}", channel.0), // TODO: get username from db
                 CallbackData::RemoveLinkedChannel,
             )]);
         }
@@ -615,12 +615,12 @@ impl Keyboard {
     }
 
     #[must_use]
-    pub fn personal_stats(user_id: i64) -> InlineKeyboardMarkup {
+    pub fn personal_stats(user_id: UserId) -> InlineKeyboardMarkup {
         InlineKeyboardMarkup::new(vec![
             stat_tabs(StatTab::Personal),
             vec![InlineKeyboardButton::switch_inline_query_current_chat(
                 "My sets",
-                InlineQueryData::SetsByUserId { user_id: user_id },
+                InlineQueryData::SetsByUserId { user_id },
             )],
         ])
     }
@@ -744,7 +744,7 @@ impl Keyboard {
     }
 
     #[must_use]
-    pub fn user_stats(user_id: u64) -> Result<InlineKeyboardMarkup, InternalError> {
+    pub fn user_stats(user_id: UserId) -> Result<InlineKeyboardMarkup, InternalError> {
         Ok(InlineKeyboardMarkup::new([[InlineKeyboardButton::url(
             "Show User",
             Url::parse(format!("tg://user?id={user_id}").as_str())?,
@@ -753,7 +753,7 @@ impl Keyboard {
 
     #[must_use]
     pub fn daily_report(
-        tagging_stats: HashMap<Option<i64>, UserStats>,
+        tagging_stats: HashMap<Option<UserId>, UserStats>,
     ) -> Result<InlineKeyboardMarkup, InternalError> {
         Ok(InlineKeyboardMarkup::new(
             tagging_stats.into_iter().filter_map(
@@ -767,7 +767,7 @@ impl Keyboard {
                     user_id.map(|user_id| {
                         vec![InlineKeyboardButton::callback(
                             format!("{user_id}: +{added_tags} -{removed_tags}"),
-                            CallbackData::user_info(user_id as u64),
+                            CallbackData::user_info(user_id),
                         )]
                     })
                 },
@@ -824,11 +824,11 @@ impl Keyboard {
 
     #[must_use]
     fn owner(
-        sticker_pack_owner_user_id: Option<i64>,
+        sticker_pack_owner_user_id: Option<UserId>,
         set_count: i64,
         owner_username: Option<String>,
         owner_tags: Vec<Tag>,
-        channel_usernames: Vec<(i64, String)>,
+        channel_usernames: Vec<(ChatId, String)>,
     ) -> Vec<Vec<InlineKeyboardButton>> {
         let linked_tags = owner_tags
             .into_iter()
@@ -925,11 +925,11 @@ impl Keyboard {
     #[must_use]
     pub fn owner_page(
         sticker_id: &StickerId,
-        sticker_pack_owner_user_id: Option<i64>,
+        sticker_pack_owner_user_id: Option<UserId>,
         set_count: i64,
         owner_username: Option<String>,
         owner_tags: Vec<Tag>,
-        channel_usernames: Vec<(i64, String)>,
+        channel_usernames: Vec<(ChatId, String)>,
     ) -> InlineKeyboardMarkup {
         InlineKeyboardMarkup::new(
             vec![
@@ -948,11 +948,11 @@ impl Keyboard {
 
     #[must_use]
     pub fn owner_standalone(
-        sticker_pack_owner_user_id: Option<i64>,
+        sticker_pack_owner_user_id: Option<UserId>,
         set_count: i64,
         owner_username: Option<String>,
         owner_tags: Vec<Tag>,
-        channel_usernames: Vec<(i64, String)>,
+        channel_usernames: Vec<(ChatId, String)>,
     ) -> InlineKeyboardMarkup {
         InlineKeyboardMarkup::new(Self::owner(
             sticker_pack_owner_user_id,
@@ -1027,6 +1027,10 @@ impl Keyboard {
                             sticker_id.clone(),
                             crate::inline::SimilarityAspect::Embedding,
                         ),
+                    )],
+                    vec![InlineKeyboardButton::switch_inline_query_current_chat(
+                        "🦄 Similar stickers v2 (preview, supports tags)",
+                        InlineQueryData::similar_v2(sticker_id.clone()),
                     )],
                     vec![
                         InlineKeyboardButton::switch_inline_query_current_chat(
@@ -1181,7 +1185,7 @@ fn add_sticker_main_menu(
 fn user_button(user_id: UserId) -> InlineKeyboardButton {
     InlineKeyboardButton::url(
         format!("Show User {user_id}"),
-        Url::parse(format!("tg://user?id={}", user_id.0).as_str()).expect("url to be valid"),
+        Url::parse(format!("tg://user?id={user_id}").as_str()).expect("url to be valid"),
     )
 }
 

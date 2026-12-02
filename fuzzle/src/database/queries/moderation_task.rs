@@ -11,8 +11,8 @@ use diesel::sql_types::Text;
 use diesel::update;
 use itertools::Itertools;
 use std::collections::HashMap;
-use teloxide::types::ChatId;
-use teloxide::types::UserId;
+use telegram::ChatId;
+use telegram::UserId;
 
 use crate::database::model::PopularTag;
 use crate::database::ModerationTask;
@@ -35,7 +35,7 @@ impl Database {
     pub async fn create_moderation_task(
         &self,
         details: &ModerationTaskDetails,
-        created_by_user_id: i64,
+        created_by_user_id: UserId,
     ) -> Result<(), DatabaseError> {
         let details = details.clone();
         self

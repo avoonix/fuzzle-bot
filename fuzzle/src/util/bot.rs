@@ -1,8 +1,10 @@
+use telegram::UserId;
+
 use crate::bot::InternalError;
 
 #[derive(Debug)]
 pub struct DecodedStickerId {
-    pub owner_id: i64,
+    pub owner_id: UserId,
     pub set_id: i64,
 }
 
@@ -22,7 +24,7 @@ pub fn decode_sticker_set_id(set_id: i64) -> Result<DecodedStickerId, anyhow::Er
 
     Ok(
         DecodedStickerId {
-            owner_id: upper,
+            owner_id: UserId::try_from(upper)?,
             set_id: lower,
         }
     )

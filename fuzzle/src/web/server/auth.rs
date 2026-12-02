@@ -14,7 +14,7 @@ use std::{
     pin::Pin,
     sync::Arc,
 };
-use teloxide::types::UserId;
+use telegram::UserId;
 
 pub const AUTH_COOKIE_NAME: &str = "fuzzlebot_login_data";
 

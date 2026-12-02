@@ -1,6 +1,6 @@
 use env::Env;
 use crate::background_tasks::send_daily_report;
-use crate::bot::{Bot, BotError, TelegramExt, InternalError, RequestContext, SendDocumentExt};
+use crate::bot::{BotError, TelegramExt, InternalError, RequestContext};
 use crate::database::{export_database, Database, StickerIdStickerFileId};
 use crate::message::Keyboard;
 use crate::services::{ Services};
@@ -11,32 +11,36 @@ use flate2::read::GzEncoder;
 use flate2::Compression;
 use tracing::info;
 use std::io::prelude::*;
-use teloxide::types::{BotCommand, InputFile};
 
-use teloxide::{prelude::*, utils::command::BotCommands};
+use telegram::Message;
 
-use super::user::RegularCommand;
+use super::{CommandError, split_command};
 
-#[derive(BotCommands, Debug)]
-#[command(rename_rule = "lowercase", description = "Admin commands")]
+#[derive(Debug)]
 pub enum AdminCommand {
-    #[command(description = "ADMIN ban a set (set name is case sensitive)")]
     BanSet { set_name: String },
-
-    #[command(description = "ADMIN unban a set (set name is case sensitive)")]
     UnbanSet { set_name: String },
-
-    #[command(description = "ADMIN get pending moderation tasks")]
     Tasks,
-
-    #[command(description = "ADMIN ui")]
     Ui,
 }
 
 impl AdminCommand {
-    #[must_use]
-    pub fn list_visible() -> Vec<BotCommand> {
-        [RegularCommand::bot_commands(), Self::bot_commands()].concat()
+    pub const COMMANDS: &[(&str, &str)] = &[
+        ("banset", "ADMIN ban a set (set name is case sensitive)"),
+        ("unbanset", "ADMIN unban a set (set name is case sensitive)"),
+        ("tasks", "ADMIN get pending moderation tasks"),
+        ("ui", "ADMIN ui"),
+    ];
+
+    pub fn parse(text: &str, bot_username: &str) -> Result<Self, CommandError> {
+        let (name, args) = split_command(text, bot_username)?;
+        Ok(match name {
+            "banset" => Self::BanSet { set_name: args.to_string() },
+            "unbanset" => Self::UnbanSet { set_name: args.to_string() },
+            "tasks" => Self::Tasks,
+            "ui" => Self::Ui,
+            _ => return Err(CommandError::Unknown(name.to_string())),
+        })
     }
 
     #[tracing::instrument(skip(self, msg, request_context))]

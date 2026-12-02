@@ -12,8 +12,7 @@ use diesel::sql_types::Text;
 use itertools::Itertools;
 use num_traits::ToPrimitive;
 use std::collections::HashMap;
-use teloxide::types::ChatId;
-use teloxide::types::UserId;
+use telegram::ChatId;
 
 use crate::database::model::PopularTag;
 use crate::database::Tag;
@@ -50,7 +49,7 @@ impl Database {
         &self,
         name: &str,
         kind: UsernameKind,
-        telegram_id: i64,
+        telegram_id: ChatId,
     ) -> Result<(), DatabaseError> {
         let name = name.to_string();
         self
@@ -73,7 +72,7 @@ impl Database {
     pub async fn get_username(
         &self,
         kind: UsernameKind,
-        telegram_id: i64,
+        telegram_id: ChatId,
     ) -> Result<Option<String>, DatabaseError> {
         self
             .exec(move |conn| {
@@ -91,8 +90,8 @@ impl Database {
     pub async fn get_usernames(
         &self,
         kind: UsernameKind,
-        telegram_ids: Vec<i64>,
-    ) -> Result<Vec<(i64, String)>, DatabaseError> {
+        telegram_ids: Vec<ChatId>,
+    ) -> Result<Vec<(ChatId, String)>, DatabaseError> {
         self
             .exec(move |conn| {
                 Ok(username::table

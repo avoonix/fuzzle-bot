@@ -8,11 +8,8 @@ use flate2::read::GzEncoder;
 use flate2::{Compression, GzBuilder};
 use itertools::Itertools;
 
-use teloxide::dispatching::dialogue::GetChatId;
-use teloxide::payloads::AnswerCallbackQuerySetters;
-use teloxide::prelude::*;
-use telegram::{InlineKeyboardMarkup, ReplyMarkup};
-use teloxide::types::{InputFile, MediaKind, MessageCommon, MessageKind};
+use telegram::{CallbackQuery, Message};
+use telegram::{InlineKeyboardMarkup, ReplyMarkup, UserId};
 
 use crate::background_tasks::{get_moderation_task_data, TagManagerService};
 use crate::bot::{
@@ -164,7 +161,6 @@ pub async fn tagging_keyboard<E: Env>(
     let public_tags = request_context.database.get_sticker_tags_by_file_id(&file.id).await?;
     let suggested_tags = suggest_tags(
         sticker_id,
-        request_context.bot.clone(),
         request_context.tag_manager.clone(),
         request_context.database.clone(),
         request_context.lift.clone(),
@@ -296,7 +292,7 @@ pub async fn callback_handler<E: Env>(
             request_context
                 .telegram
                 .send_markdown(
-                    request_context.user_id(),
+                    request_context.user_id().private_chat(),
                     Markdown::escaped("Success! An admin should review your tag soon(ish) :3"),
                 )
                 .await?;
@@ -312,7 +308,7 @@ pub async fn callback_handler<E: Env>(
 
             let username = request_context
                 .database
-                .get_username(crate::database::UsernameKind::User, user_id)
+                .get_username(crate::database::UsernameKind::User, user_id.private_chat())
                 .await?
                 .required()?;
             let tag_id = create_tag_id(&username).to_lowercase();
@@ -674,7 +670,7 @@ pub async fn callback_handler<E: Env>(
             request_context
                 .telegram
                 .send_markdown(
-                    request_context.user_id(),
+                    request_context.user_id().private_chat(),
                     Markdown::escaped("I can search stickers based on text. But be warned, it doesn't work very well and the blacklist is ignored."),
                 )
                 .reply_markup(Keyboard::embedding())
@@ -696,13 +692,6 @@ pub async fn callback_handler<E: Env>(
             )
             .await?;
 
-            #[cfg(debug_assertions)]
-            {
-                // TODO: remove; this is just for testing
-                std::fs::create_dir("/tmp/stickers");
-                std::fs::write(format!("/tmp/stickers/{}", sticker.id.clone()), buf.clone())?;
-            }
-
             let file_path = file.file_path.unwrap_or_default();
             let (buf, path) = match FileKind::from(file_path.as_ref()) {
                 FileKind::Image | FileKind::Unknown => (buf, create_sticker_name(file_path)),
@@ -717,12 +706,9 @@ pub async fn callback_handler<E: Env>(
             };
 
             request_context
-                .bot
-                .send_document(
-                    request_context.user_id(),
-                    InputFile::memory(buf).file_name(path),
-                )
-                .disable_content_type_detection(true)
+                .telegram
+                .send_document_markdown(request_context.user_id().private_chat(), telegram::InputFile { name: path, bytes: buf.into() }, None)
+                .disable_content_type_detection()
                 .await?;
             Ok(())
         }
@@ -744,7 +730,7 @@ pub async fn callback_handler<E: Env>(
             let owner_username = if let Some(owner) = owner {
                 request_context
                     .database
-                    .get_username(crate::database::UsernameKind::User, owner)
+                    .get_username(crate::database::UsernameKind::User, owner.private_chat())
                     .await?
             } else {
                 None
@@ -885,14 +871,14 @@ pub async fn callback_handler<E: Env>(
 
             let user_stats = request_context
                 .database
-                .get_user_stats(user_id as i64)
+                .get_user_stats(user_id)
                 .await?;
             // TODO: allow each user to view their own stats
 
             request_context
                 .telegram
                 .send_markdown(
-                    request_context.user_id(),
+                    request_context.user_id().private_chat(),
                     Text::user_stats(user_stats, user_id),
                 )
                 .reply_markup(Keyboard::user_stats(user_id)?)
@@ -1109,7 +1095,7 @@ pub async fn exit_mode<E: Env>(
             request_context
                 .telegram
                 .send_markdown(
-                    request_context.user_id(),
+                    request_context.user_id().private_chat(),
                     Markdown::escaped("I wasn't doing anything"),
                 )
                 .reply_markup(ReplyMarkup::kb_remove())
@@ -1124,7 +1110,7 @@ pub async fn exit_mode<E: Env>(
         request_context
             .telegram
             .send_markdown(
-                request_context.user_id(),
+                request_context.user_id().private_chat(),
                 Markdown::escaped("Back in normal mode"),
             )
             .reply_markup(ReplyMarkup::kb_remove())
@@ -1317,16 +1303,10 @@ async fn answer_callback_query<E: Env>(
 ) -> Result<(), BotError> {
     let bot = request_context.telegram;
     if let Some(keyboard) = keyboard {
-        if let Some(Message { id, chat, kind, .. }) = q.message {
+        if let Some(Message { message_id: id, chat, sticker, .. }) = q.message {
             if let Some(text) = text {
-                // if the message is a sticker
-                if let MessageKind::Common(MessageCommon {
-                    media_kind: MediaKind::Sticker(_sticker),
-                    ..
-                }) = kind
-                {
-                    // bot.edit_message_media(chat.id, id, sticker).reply_markup(keyboard).await?;
-                    bot.edit_message_reply_markup(chat.id.0, id.0, keyboard)
+                if sticker.is_some() {
+                    bot.edit_message_reply_markup(chat.id, id, keyboard)
                         .into_future()
                         .instrument(tracing::info_span!("telegram_bot_edit_message"))
                         .await?;
@@ -1339,14 +1319,11 @@ async fn answer_callback_query<E: Env>(
                         .await?;
                 }
             } else {
-                bot.edit_message_reply_markup(chat.id.0, id.0, keyboard)
+                bot.edit_message_reply_markup(chat.id, id, keyboard)
                     .into_future()
                     .instrument(tracing::info_span!("telegram_bot_edit_message"))
                     .await?;
             }
-            // } else if let Some(id) = q.inline_message_id { // TODO: remove, as I don't send inline
-            // messages with buttons
-            //     bot.edit_message_text_inline(id, text).reply_markup(keyboard).await?;
         }
     }
 

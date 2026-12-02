@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+use crate::TelegramFileId;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InlineKeyboardMarkup {
     pub inline_keyboard: Vec<Vec<InlineKeyboardButton>>,
@@ -166,15 +168,75 @@ pub struct KeyboardButtonRequestUsers {
     pub request_username: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Message {
-    pub message_id: i32,
-    pub chat: Chat,
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum InlineQueryResult {
+    Article(InlineQueryResultArticle),
+    Sticker { id: String, sticker_file_id: TelegramFileId },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Chat {
-    pub id: i64,
+impl InlineQueryResult {
+    pub fn sticker(id: impl Into<String>, sticker_file_id: TelegramFileId) -> Self {
+        Self::Sticker { id: id.into(), sticker_file_id }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct InputTextMessageContent {
+    message_text: String,
+    parse_mode: &'static str,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct InlineQueryResultArticle {
+    id: String,
+    title: String,
+    input_message_content: InputTextMessageContent,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thumbnail_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thumbnail_width: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thumbnail_height: Option<u32>,
+}
+
+impl InlineQueryResultArticle {
+    pub fn new(id: impl Into<String>, title: impl Into<String>, markdown: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            title: title.into(),
+            input_message_content: InputTextMessageContent {
+                message_text: markdown.into(),
+                parse_mode: "MarkdownV2",
+            },
+            description: None,
+            thumbnail_url: None,
+            thumbnail_width: None,
+            thumbnail_height: None,
+        }
+    }
+
+    #[must_use]
+    pub fn description(mut self, description: impl Into<String>) -> Self {
+        self.description = Some(description.into());
+        self
+    }
+
+    #[must_use]
+    pub fn thumbnail(mut self, url: impl Into<String>, size: u32) -> Self {
+        self.thumbnail_url = Some(url.into());
+        self.thumbnail_width = Some(size);
+        self.thumbnail_height = Some(size);
+        self
+    }
+}
+
+impl From<InlineQueryResultArticle> for InlineQueryResult {
+    fn from(article: InlineQueryResultArticle) -> Self {
+        Self::Article(article)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -193,30 +255,37 @@ impl StickerSet {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Sticker {
-    pub file_id: String,
+    pub file_id: TelegramFileId,
     pub file_unique_id: String,
+    #[serde(rename = "type")]
+    pub sticker_type: String,
     pub is_animated: bool,
     pub is_video: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thumbnail: Option<PhotoSize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub emoji: Option<String>,
+    pub emoji: Option<String>,    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_name: Option<String>,
 }
 
 impl Sticker {
     pub const fn is_raster(&self) -> bool {
         !self.is_animated && !self.is_video
     }
+
+    pub fn is_regular(&self) -> bool {
+        self.sticker_type == "regular"
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PhotoSize {
-    pub file_id: String,
+    pub file_id: TelegramFileId,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct File {
-    pub file_id: String,
+    pub file_id: TelegramFileId,
     #[serde(default)]
     pub file_size: Option<u64>,
     #[serde(default)]

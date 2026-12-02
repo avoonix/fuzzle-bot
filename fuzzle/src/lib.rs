@@ -14,13 +14,13 @@ mod fmetrics;
 mod services;
 use search::{inference, models as embedding_models};
 
-pub use bot::{BotDeps, Config, UpdateListener, handle_update};
+pub use bot::{BotDeps, Config, Poller, UpdateListener};
 pub use qdrant::VectorDatabase;
 pub use fmetrics::setup_observability;
 pub use background_tasks::{TagManagerService, discover_step};
 pub use database::{BanReason, BatchExecute, Database, Order, Priority, sql_query};
 pub use tags::{Category, TagSync, TagSyncError, votes};
-pub use teloxide::types::Update;
+pub use telegram::Update;
 pub use util::{StickerFileId, StickerId};
 pub use services::EmbedStep;
 pub use sticker::calculate_sticker_file_hash;

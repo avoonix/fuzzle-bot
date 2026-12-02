@@ -3,7 +3,8 @@ use std::fmt::Display;
 use nom::Parser;
 use nom::bytes::streaming::tag;
 use nom::character::complete::{alphanumeric1, i64};
-use nom::combinator::{eof, map};
+use nom::combinator::{eof, map, map_res};
+use telegram::UserId;
 use nom::sequence::{preceded, terminated};
 use nom::{branch::alt, IResult};
 
@@ -14,7 +15,7 @@ pub(super) enum InlineQueryResultId {
     Sticker(StickerId),
     Tag(String),
     Emoji(Emoji),
-    User(i64),
+    User(UserId),
     Other(String),
 }
 
@@ -46,8 +47,8 @@ fn parse_result(input: &str) -> IResult<&str, InlineQueryResultId> {
             |description: &str| InlineQueryResultId::Other(description.to_string()),
         ),
         map(
-            preceded(tag("u:"), i64),
-            |user_id: i64| InlineQueryResultId::User(user_id),
+            preceded(tag("u:"), map_res(i64, UserId::try_from)),
+            InlineQueryResultId::User,
         ),
     )), eof).parse(input)
 }

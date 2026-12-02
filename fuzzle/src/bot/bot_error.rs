@@ -1,21 +1,14 @@
-use teloxide::utils::command::ParseError;
 use thiserror::Error;
 
-use crate::{background_tasks, database::DatabaseError, qdrant::VectorDatabaseError};
+use crate::{background_tasks, database::DatabaseError, message::CommandError, qdrant::VectorDatabaseError};
 
 // BotError inludes internal (like database errors) and user-facing errors (like invalid syntax for input); InternalError only has internal errros
 
 
 #[derive(Error, Debug)]
 pub enum InternalError {
-    #[error("teloxide error")]
-    Teloxide(#[from] teloxide::RequestError),
-
     #[error("telegram error: {0}")]
     Telegram(#[from] telegram::Error),
-
-    #[error("teloxide download error")]
-    Download(#[from] teloxide::DownloadError),
 
     #[error("reqwest error")]
     Reqwest(#[from] reqwest::Error),
@@ -59,8 +52,6 @@ impl InternalError {
         match self {
             Self::Reqwest(reqwest_error) => reqwest_error.is_timeout(),
             Self::Telegram(error) => error.is_timeout(),
-            Self::Teloxide(teloxide::RequestError::Network(network_error)) => network_error.is_timeout(),
-            Self::Download(teloxide::DownloadError::Network(network_error)) => network_error.is_timeout(),
             _ => false,
         }
     }
@@ -84,7 +75,7 @@ pub enum UserError {
     UnhandledMessageType,
 
     #[error("command parse error")]
-    CommandError(ParseError),
+    CommandError(CommandError),
 
     #[error("inline input parse error")]
     ParseError(usize, String),
@@ -120,6 +111,9 @@ pub enum UserError {
     StickerBanned,
     #[error("sticker set is banned")]
     StickerSetBanned,
+
+    #[error("export is over Telegram's upload limit for bots")]
+    ExportTooLarge,
 }
 
 impl InternalError {
@@ -136,7 +130,7 @@ impl UserError {
             UserError::UnsupportedStickerType => ("Those don't look like regular stickers.".to_string(), UserErrorSeverity::Error),
             UserError::StickerNotPartOfSet =>( "Stickers must be part of a set!".to_string(), UserErrorSeverity::Error),
             UserError::UnhandledMessageType =>( "I have no idea what to do with this. Send me text messages containing commands, stickers, or t.me/addsticker links!".to_string(),UserErrorSeverity::Error),
-            UserError::CommandError(ParseError::UnknownCommand(input)) => (format!("What the heck is a \"{input}\"?"),UserErrorSeverity::Error),
+            UserError::CommandError(CommandError::Unknown(input)) => (format!("What the heck is a \"/{input}\"?"),UserErrorSeverity::Error),
             UserError::CommandError(error) => ("Invalid arguments!".to_string(),UserErrorSeverity::Error),
             UserError::ParseError(position, rest) => (format!("Invalid input at position {position}: {}", rest.chars().take(10).collect::<String>()),UserErrorSeverity::Error),
             UserError::TagsNotFound(tags) => (format!("Could not find tags: {}", tags.join(", ")),UserErrorSeverity::Error),
@@ -150,6 +144,7 @@ impl UserError {
             UserError::NoSuitableStickerFound => (format!("Couldn't find a suitable sticker."), UserErrorSeverity::Info),
             UserError::StickerBanned => (format!("I can't or don't want to handle that sticker."), UserErrorSeverity::Error),
             UserError::StickerSetBanned => (format!("I can't or dont want to handle that sticker set."), UserErrorSeverity::Error),
+            UserError::ExportTooLarge => ("I can't send the export: it is larger than Telegram's upload limit for bots (50 MB).".to_string(), UserErrorSeverity::Error),
         }
     }
 }
@@ -188,6 +183,7 @@ macro_rules! impl_other_error {
     };
 }
 
+impl_other_error!(telegram::InvalidUserId);
 impl_other_error!(std::io::Error);
 impl_other_error!(serde_json::Error);
 impl_other_error!(url::ParseError);
@@ -210,8 +206,6 @@ impl_error!(VectorDatabaseError, VectorDatabase);
 impl_error!(crate::inference::InferenceError, Inference);
 impl_error!(search::EdgeError, Edge);
 impl_error!(image::ImageError, Image);
-impl_error!(teloxide::RequestError, Teloxide);
 impl_error!(reqwest::Error, Reqwest);
 impl_error!(telegram::Error, Telegram);
 impl_error!(anyhow::Error, Other);
-impl_error!(teloxide::DownloadError, Download);

@@ -1,12 +1,11 @@
 use crate::background_tasks::{TagManagerService, LiftService};
-use crate::bot::{Bot, BotError, InternalError};
+use crate::bot::{BotError, InternalError};
 use crate::database::Database;
 
 use crate::qdrant::VectorDatabase;
 use crate::tags::Category;
 use crate::util::{Emoji, Required, StickerId};
 use itertools::Itertools;
-use teloxide::requests::Requester;
 use tracing::Instrument;
 
 use std::collections::{HashMap, HashSet};
@@ -36,10 +35,9 @@ async fn empty_on_error(
 // - `TagSuggestions` should be a map
 // - each `Vec<ScoredTagSuggestion>` should also be a map
 
-#[tracing::instrument(skip(bot, tag_manager, database, lift_service, vector_db))]
+#[tracing::instrument(skip(tag_manager, database, lift_service, vector_db))]
 pub async fn suggest_tags(
     sticker_id: &StickerId,
-    bot: Bot,
     tag_manager: TagManagerService,
     database: Database,
     lift_service: LiftService,

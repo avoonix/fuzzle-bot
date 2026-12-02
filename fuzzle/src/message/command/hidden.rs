@@ -28,19 +28,17 @@ use nom::character::complete::{i64, multispace1};
 use nom::combinator::{eof, map, map_res};
 use nom::sequence::tuple;
 use nom::{Finish, Parser};
-use telegram::{InputSticker, StickerFormat};
+use telegram::{ChatId, InputSticker, StickerFormat, UserId};
 use num_traits::FromPrimitive;
 use rand::RngExt;
-use teloxide::dispatching::dialogue::GetChatId;
 use telegram::{
     InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, KeyboardButtonRequestChat,
     KeyboardButtonRequestUsers, KeyboardMarkup,
 };
 
-use teloxide::utils::command::ParseError;
-use teloxide::{prelude::*, utils::command::BotCommands};
+use telegram::Message;
 
-use super::{send_sticker_with_tag_input, unescape_sticker_unique_id_from_command};
+use super::{CommandError, parse_arg, send_sticker_with_tag_input, split_args, split_command, unescape_sticker_unique_id_from_command};
 
 #[derive(Debug)]
 pub struct TagList(Vec<String>);
@@ -53,77 +51,35 @@ impl FromStr for TagList {
     }
 }
 
-#[derive(BotCommands, Debug)]
-#[command(rename_rule = "lowercase", description = "Hidden commands")]
+#[derive(Debug)]
 pub enum HiddenCommand {
-    #[command(
-        description = "tag a sticker (do not use manually)",
-        parse_with = "split"
-    )]
     TagSticker {
         sticker_unique_id: String,
         tag: TagList,
     },
-    #[command(description = "add a tag to the blacklist (do not use manually)")]
     BlacklistTag { tag: String },
-    #[command(
-        description = "tags all stickers in a set (do not use manually)",
-        parse_with = "split"
-    )]
     TagSet { set_name: String, tag: TagList },
-    #[command(
-        description = "untags all stickers in a set (do not use manually)",
-        parse_with = "split"
-    )]
     UntagSet { set_name: String, tag: TagList },
-    #[command(description = "tags stickers continuously upon reply (do not use manually)")]
     TagContinuous { tag: TagList },
-    #[command(description = "untags stickers continuously upon reply (do not use manually)")]
     UntagContinuous { tag: TagList },
-    #[command(description = "cancel a pending operation (continuous tag mode)", aliases = ["x", "exit"], hide_aliases)]
     Cancel,
-    #[command(description = "get a random sticker")]
     Random,
-    #[command(
-        description = "suggest a sticker in continuous tag mode to be tagged (do not use outside continuous tag mode)"
-    )]
     AutoSuggest,
-    #[command(
-        description = "set the id of the tag to be created (do not use manually)",
-        parse_with = "split"
-    )]
     SetTag { kind: TagKind, tag_id: String },
-    #[command(
-        description = "create a new sticker set (do not use manually)",
-        parse_with = new_sticker_set_custom_parser
-    )]
     CreateSet {
         sticker_id: String,
         set_title: String,
     },
-    #[command(
-        description = "add sticker to existing set (do not use manually)",
-        parse_with = "split"
-    )]
     AddSticker { set_id: String, sticker_id: String },
-    #[command(
-        description = "remove sticker from existing set (do not use manually)",
-        parse_with = "split"
-    )]
     RemoveSticker { set_id: String, sticker_id: String },
-    #[command(description = "show information about an user", parse_with = "split")]
     User { user_id: i64 },
-    #[command(
-        description = "report a sticker set (do not use manually)",
-        parse_with = report_set_custom_parser
-    )]
     ReportSet {
         reason: ReportReason,
         set_id: String,
     },
 }
 
-fn report_set_custom_parser(input: String) -> Result<(ReportReason, String), ParseError> {
+fn report_set_custom_parser(input: &str) -> Result<(ReportReason, String), CommandError> {
     Ok(Finish::finish(map_res(
         tuple((i64, multispace1, set_name_literal)),
         |(reason, _, set_id)| {
@@ -132,27 +88,17 @@ fn report_set_custom_parser(input: String) -> Result<(ReportReason, String), Par
                 set_id.to_string(),
             ))
         },
-    ).parse(&input))
-    .map_err(|err| {
-        ParseError::Custom(Box::new(UserError::ParseError(
-            input.len() - err.input.len(),
-            err.input.to_string(),
-        )))
-    })?
+    ).parse(input))
+    .map_err(|_| CommandError::InvalidArguments)?
     .1)
 }
 
-fn new_sticker_set_custom_parser(input: String) -> Result<(String, String), ParseError> {
+fn new_sticker_set_custom_parser(input: &str) -> Result<(String, String), CommandError> {
     Ok(Finish::finish(map(
         tuple((sticker_id_literal, multispace1, take_while1(|_| true), eof)),
         |(sticker_id, _, set_title, _)| (sticker_id.to_string(), set_title.to_string()),
-    ).parse(&input))
-    .map_err(|err| {
-        ParseError::Custom(Box::new(UserError::ParseError(
-            input.len() - err.input.len(),
-            err.input.to_string(),
-        )))
-    })?
+    ).parse(input))
+    .map_err(|_| CommandError::InvalidArguments)?
     .1)
 }
 
@@ -184,6 +130,55 @@ async fn set_editor_keyboard<E: Env>(
 }
 
 impl HiddenCommand {
+    pub fn parse(text: &str, bot_username: &str) -> Result<Self, CommandError> {
+        let (name, args) = split_command(text, bot_username)?;
+        Ok(match name {
+            "tagsticker" => {
+                let [sticker_unique_id, tag] = split_args(args)?;
+                Self::TagSticker { sticker_unique_id: sticker_unique_id.to_string(), tag: parse_arg(tag)? }
+            }
+            "blacklisttag" => Self::BlacklistTag { tag: args.to_string() },
+            "tagset" => {
+                let [set_name, tag] = split_args(args)?;
+                Self::TagSet { set_name: set_name.to_string(), tag: parse_arg(tag)? }
+            }
+            "untagset" => {
+                let [set_name, tag] = split_args(args)?;
+                Self::UntagSet { set_name: set_name.to_string(), tag: parse_arg(tag)? }
+            }
+            "tagcontinuous" => Self::TagContinuous { tag: parse_arg(args)? },
+            "untagcontinuous" => Self::UntagContinuous { tag: parse_arg(args)? },
+            "cancel" | "x" | "exit" => Self::Cancel,
+            "random" => Self::Random,
+            "autosuggest" => Self::AutoSuggest,
+            "settag" => {
+                let [kind, tag_id] = split_args(args)?;
+                Self::SetTag { kind: parse_arg(kind)?, tag_id: tag_id.to_string() }
+            }
+            "createset" => {
+                let (sticker_id, set_title) = new_sticker_set_custom_parser(args)?;
+                Self::CreateSet { sticker_id, set_title }
+            }
+            "addsticker" => {
+                let [set_id, sticker_id] = split_args(args)?;
+                Self::AddSticker { set_id: set_id.to_string(), sticker_id: sticker_id.to_string() }
+            }
+            "removesticker" => {
+                let [set_id, sticker_id] = split_args(args)?;
+                Self::RemoveSticker { set_id: set_id.to_string(), sticker_id: sticker_id.to_string() }
+            }
+            "user" => {
+                let [user_id] = split_args(args)?;
+                Self::User { user_id: parse_arg(user_id)? }
+            }
+            "reportset" => {
+                let (reason, set_id) = report_set_custom_parser(args)?;
+                Self::ReportSet { reason, set_id }
+            }
+            _ => return Err(CommandError::Unknown(name.to_string())),
+        })
+    }
+
     #[tracing::instrument(skip(self, msg, request_context))]
     pub async fn execute<E: Env>(
         self,
@@ -208,7 +203,7 @@ impl HiddenCommand {
                 request_context
                     .telegram
                     .send_markdown(
-                        request_context.user_id(),
+                        request_context.user_id().private_chat(),
                         Markdown::escaped(
                             "Success! An admin should review your report soon(ish) :3",
                         ),
@@ -216,6 +211,7 @@ impl HiddenCommand {
                     .await?;
             }
             Self::User { user_id } => {
+                let user_id = UserId::try_from(user_id)?;
                 let set_count = request_context
                     .database
                     .get_owned_sticker_set_count(user_id)
@@ -226,7 +222,7 @@ impl HiddenCommand {
                 }
                 let owner_username = request_context
                     .database
-                    .get_username(crate::database::UsernameKind::User, user_id)
+                    .get_username(crate::database::UsernameKind::User, user_id.private_chat())
                     .await?;
                 let owner_tags = request_context
                     .database
@@ -254,7 +250,7 @@ impl HiddenCommand {
                     .telegram
                     .send_markdown(msg.chat.id, Markdown::escaped("User Info"))
                     .reply_markup(keyboard)
-                    .reply_to_message_id(msg.id.0)
+                    .reply_to_message_id(msg.message_id)
                     .allow_sending_without_reply(true)
                     .await?;
             }
@@ -265,6 +261,11 @@ impl HiddenCommand {
                     .get_sticker_by_id(&sticker_id)
                     .await?
                     .required()?;
+                let set_id = StickerSetId::from(set_id);
+                let owner = request_context.database.get_sticker_set_by_id(&set_id).await?.and_then(|set| set.created_by_user_id);
+                if sticker.sticker_set_id != set_id || owner != Some(request_context.user.id) {
+                    return Err(UserError::NoPermissionForAction("remove sticker".to_string()).into());
+                }
                 let tags = request_context
                     .database
                     .get_sticker_tags(&sticker_id)
@@ -274,8 +275,8 @@ impl HiddenCommand {
                     .collect_vec();
 
                 request_context
-                    .bot
-                    .delete_sticker_from_set(&sticker.telegram_file_identifier)
+                    .telegram
+                    .delete_sticker_from_set(sticker.telegram_file_identifier.clone())
                     .await?;
                 request_context.database.delete_sticker(&sticker_id).await?;
 
@@ -298,9 +299,9 @@ impl HiddenCommand {
                     // sticker is deleted; find another equivalent sticker
                     request_context
                         .telegram
-                        .send_sticker(msg.chat.id.0, sticker.telegram_file_identifier)
+                        .send_sticker(msg.chat.id, sticker.telegram_file_identifier)
                         .reply_markup(set_editor_keyboard(request_context.clone(), &sticker.id).await?)
-                        .reply_to_message_id(msg.id.0)
+                        .reply_to_message_id(msg.message_id)
                         .allow_sending_without_reply(true)
                         .await?;
                 }
@@ -324,10 +325,10 @@ impl HiddenCommand {
                 request_context
                     .telegram
                     .add_sticker_to_set(
-                        request_context.user_id().0,
+                        request_context.user_id(),
                         set_id.to_string(),
                         InputSticker::new(
-                            &sticker.telegram_file_identifier,
+                            sticker.telegram_file_identifier.clone(),
                             StickerFormat::Static, // TODO: store format?
                             sticker.emoji.unwrap_or("😊".to_string()),
                             &tags,
@@ -350,9 +351,9 @@ impl HiddenCommand {
                     .await?;
                 request_context
                     .telegram
-                    .send_sticker(msg.chat.id.0, sticker.telegram_file_identifier)
+                    .send_sticker(msg.chat.id, sticker.telegram_file_identifier)
                     .reply_markup(set_editor_keyboard(request_context.clone(), &sticker.id).await?)
-                    .reply_to_message_id(msg.id.0)
+                    .reply_to_message_id(msg.message_id)
                     .allow_sending_without_reply(true)
                     .await?;
             }
@@ -387,11 +388,11 @@ impl HiddenCommand {
                 request_context
                     .telegram
                     .create_new_sticker_set(
-                        request_context.user_id().0,
+                        request_context.user_id(),
                         set_id.to_string(),
                         &set_title,
                         InputSticker::new(
-                            &sticker.telegram_file_identifier,
+                            sticker.telegram_file_identifier.clone(),
                             match sticker_file.sticker_type {
                                 crate::database::StickerType::Animated => StickerFormat::Animated,
                                 crate::database::StickerType::Video => StickerFormat::Video,
@@ -435,9 +436,9 @@ impl HiddenCommand {
                     .await?;
                 request_context
                     .telegram
-                    .send_sticker(msg.chat.id.0, sticker.telegram_file_identifier)
+                    .send_sticker(msg.chat.id, sticker.telegram_file_identifier)
                     .reply_markup(set_editor_keyboard(request_context.clone(), &sticker.id).await?)
-                    .reply_to_message_id(msg.id.0)
+                    .reply_to_message_id(msg.message_id)
                     .allow_sending_without_reply(true)
                     .await?;
             }
@@ -452,7 +453,7 @@ impl HiddenCommand {
                     .get_random_sticker_to_tag()
                     .await?
                     .required()?;
-                send_sticker_with_tag_input(sticker, request_context.clone(), msg.chat.id, msg.id)
+                send_sticker_with_tag_input(sticker, request_context.clone(), msg.chat.id, msg.message_id)
                     .await?;
             }
             Self::AutoSuggest => match request_context.dialog_state() {
@@ -507,7 +508,7 @@ impl HiddenCommand {
                     }
                     request_context
                         .telegram
-                        .send_sticker(msg.chat.id.0, sticker.telegram_file_identifier) // TODO: fetch
+                        .send_sticker(msg.chat.id, sticker.telegram_file_identifier) // TODO: fetch
                         // file id
                         // from
                         // database
@@ -577,7 +578,7 @@ impl HiddenCommand {
 }
 
 async fn suggest_sticker<E: Env>(
-    user_id: i64,
+    user_id: UserId,
     tag_state: &ContinuousTag,
     database: Database,
     vector_db: VectorDatabase,
@@ -756,7 +757,7 @@ async fn modify_continuous_tag<E: Env>(
         .update_dialog_state(request_context.user.id, &new_dialog_state)
         .await?;
     if state_changed {
-        let message = request_context.telegram.send_markdown(
+        request_context.telegram.send_markdown(
                     msg.chat.id,
                     Markdown::escaped("You are now in continuous tag mode. Send stickers to tag them with all selected tags")
                 )
@@ -775,7 +776,6 @@ async fn modify_continuous_tag<E: Env>(
                 "Continuous Tag Mode")
             )
                 .await?;
-        // request_context.bot.pin_chat_message(msg.chat.id, message.id).await?; // TODO: pin does not work until the user leaves and opens the chat??
     }
     let message = request_context
         .telegram
@@ -831,7 +831,7 @@ async fn set_tag_operation<E: Env>(
             msg.chat.id,
             message, // TODO: do not escape the `` -> tags should be inline code
         )
-        .reply_to_message_id(msg.id.0)
+        .reply_to_message_id(msg.message_id)
         .allow_sending_without_reply(true)
         .reply_markup(Keyboard::make_set_keyboard(set_name))
         .await?;
@@ -843,7 +843,7 @@ pub async fn set_tag_id<E: Env>(
     chat_id: ChatId,
     tag_id: String,
     kind: TagKind,
-    linked_user_id: Option<i64>,
+    linked_user_id: Option<UserId>,
 ) -> Result<(), BotError> {
     let tag_id = create_tag_id(&tag_id);
     // TODO: validate with parser (and trim whitespace before)
@@ -870,7 +870,7 @@ pub async fn set_tag_id<E: Env>(
     if let Some(linked_user_id) = linked_user_id {
         let username = request_context
             .database
-            .get_username(crate::database::UsernameKind::User, linked_user_id)
+            .get_username(crate::database::UsernameKind::User, linked_user_id.private_chat())
             .await?;
         if let Some(username) = username {
             tag_creator.linked_user = Some(linked_user_id);
@@ -959,9 +959,9 @@ async fn suggest_sticker_continuous_tag<E: Env>(
 
     request_context
         .telegram
-        .send_sticker(msg.chat.id.0, sticker.telegram_file_identifier)
+        .send_sticker(msg.chat.id, sticker.telegram_file_identifier)
         .reply_markup(Keyboard::continuous_tag_confirm(&sticker.id))
-        .reply_to_message_id(msg.id.0)
+        .reply_to_message_id(msg.message_id)
         .allow_sending_without_reply(true)
         .await?;
     Ok(())
@@ -1003,7 +1003,7 @@ async fn suggest_sticker_recommender<E: Env>(
     let sticker_ids = recommended.into_iter().map(|m| m.sticker_id).collect_vec();
     for id in sticker_ids {
         if let Some(sticker) = request_context.database.get_sticker_by_id(&id).await? {
-            send_sticker_with_tag_input(sticker, request_context.clone(), msg.chat.id, msg.id)
+            send_sticker_with_tag_input(sticker, request_context.clone(), msg.chat.id, msg.message_id)
                 .await?;
             return Ok(());
         }

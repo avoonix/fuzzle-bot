@@ -26,6 +26,7 @@ use std::str::FromStr;
 
 use crate::bot::UserError;
 use crate::util::StickerId;
+use telegram::UserId;
 use crate::util::StickerSetId;
 use crate::util::{parse_emoji, set_name_literal, sticker_id_literal, tag_literal, Emoji};
 
@@ -77,6 +78,11 @@ pub enum InlineQueryData {
         unique_id: StickerId,
         aspect: SimilarityAspect,
     },
+    SearchSimilarStickers {
+        unique_id: StickerId,
+        tags: Vec<String>,
+        emoji: Vec<Emoji>,
+    },
     ListMostDuplicatedStickers,
     ListMostUsedEmojis,
     ListAllSets,
@@ -86,7 +92,7 @@ pub enum InlineQueryData {
         query: String,
     },
     SetsByUserId {
-        user_id: i64,
+        user_id: UserId,
     },
     TagCreatorTagId {
         tag_id: String,
@@ -136,6 +142,11 @@ impl InlineQueryData {
     #[must_use]
     pub fn similar(unique_id: StickerId, aspect: SimilarityAspect) -> Self {
         Self::ListSimilarStickers { unique_id, aspect, }
+    }
+
+    #[must_use]
+    pub fn similar_v2(unique_id: StickerId) -> Self {
+        Self::SearchSimilarStickers { unique_id, tags: vec![], emoji: vec![] }
     }
 
     #[must_use]
@@ -348,10 +359,10 @@ fn parse_inline_query_data(input: &str) -> IResult<&str, InlineQueryData> {
                 ),
                 map(
                     terminated(
-                        preceded(tag("(usersets:"), map_res(digit1, str::parse)),
+                        preceded(tag("(usersets:"), map_res(map_res(digit1, str::parse::<i64>), UserId::try_from)),
                         tag(")"),
                     ),
-                    |user_id: i64| InlineQueryData::SetsByUserId { user_id: user_id },
+                    |user_id| InlineQueryData::SetsByUserId { user_id },
                 ),
                 map(
                     terminated(preceded(tag("(settags:"), sticker_id_literal), tag(")")),
@@ -444,6 +455,14 @@ fn parse_inline_query_data(input: &str) -> IResult<&str, InlineQueryData> {
                     |unique_id| InlineQueryData::ListSimilarStickers {
                         aspect: SimilarityAspect::Embedding,
                         unique_id: StickerId::from(unique_id),
+                    },
+                ),
+                map(
+                    (terminated(preceded(tag("(similar:"), sticker_id_literal), tag(")")), parse_tags_and_emojis),
+                    |(unique_id, (tags, emoji))| InlineQueryData::SearchSimilarStickers {
+                        unique_id: StickerId::from(unique_id),
+                        tags,
+                        emoji,
                     },
                 ),
                 map(
@@ -567,6 +586,10 @@ impl Display for InlineQueryData {
                 aspect: SimilarityAspect::Embedding,
                 unique_id,
             } => write!(f, "(embed:{unique_id}) "),
+            InlineQueryData::SearchSimilarStickers { unique_id, tags, emoji } => {
+                let search = InlineQueryData::SearchStickers { tags: tags.clone(), emoji: emoji.clone() };
+                write!(f, "(similar:{unique_id}) {search}")
+            }
             InlineQueryData::SearchByEmbedding { query } => write!(f, "(embed) {query}"),
             InlineQueryData::ListMostDuplicatedStickers => write!(f, "(dup) "),
             InlineQueryData::ListMostUsedEmojis => write!(f, "(emo) "),
@@ -655,6 +678,19 @@ mod tests {
             query,
             InlineQueryData::blacklist_query(vec!["attribution".to_string()])
         );
+        Ok(())
+    }
+    #[test]
+    fn parse_similar_query() -> Result<(), UserError> {
+        let query = InlineQueryData::try_from("(similar:AgADnBkAAh2r) 🦊 fox -feline".to_string())?;
+        let want = InlineQueryData::SearchSimilarStickers {
+            unique_id: StickerId::from("AgADnBkAAh2r"),
+            tags: vec!["fox".to_string(), "-feline".to_string()],
+            emoji: vec![Emoji::new_from_string_single("🦊")],
+        };
+        assert_eq!(query, want);
+        assert_eq!(InlineQueryData::try_from(want.to_string())?, want);
+        assert_eq!(InlineQueryData::similar_v2(StickerId::from("AgADnBkAAh2r")).to_string(), "(similar:AgADnBkAAh2r) ");
         Ok(())
     }
 }

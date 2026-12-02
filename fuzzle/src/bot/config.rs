@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
-use teloxide::types::UserId;
+use telegram::UserId;
 
 use crate::util::StickerId;
 
@@ -28,7 +28,7 @@ pub struct Config {
     pub http_listen_address: String,
     pub admin_http_listen_address: String, // TODO: set this env var
 
-    pub admin_telegram_user_id: u64,
+    pub admin_telegram_user_id: UserId,
     pub telegram_bot_token: String,
     pub telegram_api_url: String,
     pub telegram_bot_username: String,
@@ -37,7 +37,7 @@ pub struct Config {
 impl Config {
     #[must_use]
     pub const fn get_admin_user_id(&self) -> UserId {
-        UserId(self.admin_telegram_user_id)
+        self.admin_telegram_user_id
     }
 
     #[must_use]

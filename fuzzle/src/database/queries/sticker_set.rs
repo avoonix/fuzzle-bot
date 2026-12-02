@@ -1,3 +1,4 @@
+use telegram::UserId;
 use base64::{engine::general_purpose, Engine};
 use chrono::NaiveDateTime;
 use diesel::{
@@ -31,7 +32,7 @@ impl Database {
         &self,
         set_id: &StickerSetId,
         title: &str,
-        added_by_user_id: Option<i64>, // only set if the set is new, not updated
+        added_by_user_id: Option<UserId>, // only set if the set is new, not updated
     ) -> Result<(), DatabaseError> {
         let set_id = set_id.clone();
         let title = title.to_string();
@@ -61,8 +62,8 @@ impl Database {
     pub async fn upsert_sticker_set_with_creator(
         &self,
         set_id: &StickerSetId,
-        created_by_user_id: i64,
-        added_by_user_id: Option<i64>,
+        created_by_user_id: UserId,
+        added_by_user_id: Option<UserId>,
     ) -> Result<(), DatabaseError> {
         let set_id = set_id.clone();
         self
@@ -87,13 +88,23 @@ impl Database {
             .await
     }
 
+    #[tracing::instrument(skip(self), err(Debug))]
+    pub async fn set_telegram_pack_id(&self, set_id: &StickerSetId, telegram_pack_id: i64) -> Result<(), DatabaseError> {
+        let set_id = set_id.clone();
+        self.exec(move |conn| {
+            diesel::update(sticker_set::table.find(set_id)).set(sticker_set::telegram_pack_id.eq(telegram_pack_id)).execute(conn)?;
+            Ok(())
+        })
+        .await
+    }
+
     /// title and creator is sometimes not known immediately
     /// does not update last_fetched
     #[tracing::instrument(skip(self), err(Debug))]
     pub async fn upsert_sticker_set(
         &self,
         set_id: &StickerSetId,
-        added_by_user_id: Option<i64>,
+        added_by_user_id: Option<UserId>,
     ) -> Result<(), DatabaseError> {
         let set_id = set_id.clone();
         self
@@ -168,11 +179,11 @@ impl Database {
     }
 
     #[tracing::instrument(skip(self), err(Debug))]
-    pub async fn unban_set(&self, set_id: &StickerSetId) -> Result<Option<i64>, DatabaseError> {
+    pub async fn unban_set(&self, set_id: &StickerSetId) -> Result<Option<UserId>, DatabaseError> {
         let set_id = set_id.to_string();
         self
             .exec(move |conn| {
-                let original_adder: Option<i64> = delete(removed_set::table.filter(removed_set::id.eq(set_id))).returning(removed_set::added_by_user_id).get_result(conn)?;
+                let original_adder: Option<UserId> = delete(removed_set::table.filter(removed_set::id.eq(set_id))).returning(removed_set::added_by_user_id).get_result(conn)?;
                 Ok(original_adder)
             })
             .await
@@ -182,7 +193,7 @@ impl Database {
     pub async fn ban_set(
         &self,
         set_id: &StickerSetId,
-        added_by_user_id: Option<i64>,
+        added_by_user_id: Option<UserId>,
     ) -> Result<(), DatabaseError> {
         let set_id = set_id.to_string();
         self
@@ -284,7 +295,7 @@ impl Database {
     pub async fn get_owned_sticker_sets_by_bot(
         &self,
         bot_username: &str,
-        user_id: i64,
+        user_id: UserId,
     ) -> Result<Vec<StickerSet>, DatabaseError> {
         let bot_username = bot_username.to_string();
         self
@@ -301,7 +312,7 @@ impl Database {
     #[tracing::instrument(skip(self), err(Debug))]
     pub async fn get_owned_sticker_sets(
         &self,
-        user_id: i64,
+        user_id: UserId,
         limit: i64,
         offset: i64,
     ) -> Result<Vec<StickerSet>, DatabaseError> {
@@ -341,7 +352,7 @@ impl Database {
         &self,
         limit: i64,
         offset: i64,
-        created_by_user_id: i64,
+        created_by_user_id: UserId,
     ) -> Result<Vec<StickerSet>, DatabaseError> {
         self
             .exec(move |conn| {
@@ -385,7 +396,7 @@ impl Database {
     }
 
     #[tracing::instrument(skip(self), err(Debug))]
-    pub async fn get_owned_sticker_set_count(&self, user_id: i64) -> Result<i64, DatabaseError> {
+    pub async fn get_owned_sticker_set_count(&self, user_id: UserId) -> Result<i64, DatabaseError> {
         self
             .exec(move |conn| {
                 Ok(sticker_set::table
@@ -457,7 +468,7 @@ impl Database {
     #[tracing::instrument(skip(self), err(Debug))]
     pub async fn get_discovery_offset(&self) -> Result<usize, DatabaseError> {
         self.exec(|conn| {
-            let offset: i64 = diesel::select(sql::<BigInt>("(SELECT discovery_offset FROM bot_state)")).get_result(conn)?;
+            let offset: i64 = bot_state::table.select(bot_state::discovery_offset).first(conn)?;
             Ok(offset as usize)
         })
         .await
@@ -466,7 +477,7 @@ impl Database {
     #[tracing::instrument(skip(self), err(Debug))]
     pub async fn set_discovery_offset(&self, offset: usize) -> Result<(), DatabaseError> {
         self.exec(move |conn| {
-            sql_query("UPDATE bot_state SET discovery_offset = ?1").bind::<BigInt, _>(offset as i64).execute(conn)?;
+            diesel::update(bot_state::table).set(bot_state::discovery_offset.eq(offset as i64)).execute(conn)?;
             Ok(())
         })
         .await

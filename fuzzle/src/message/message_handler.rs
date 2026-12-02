@@ -8,17 +8,7 @@ use nom::combinator::map;
 use nom::sequence::tuple;
 use nom::{Finish, character::complete::multispace0};
 use regex::Regex;
-use teloxide::types::ChatId;
-use teloxide::{
-    dispatching::dialogue::GetChatId,
-    payloads::{SendMessageSetters, SendPhotoSetters},
-    requests::Requester,
-    types::{
-        ChatShared, InputFile, Message, MessageEntityKind, MessageEntityRef,
-        Sticker, UsersShared,
-    },
-    utils::command::{BotCommands, ParseError},
-};
+use telegram::{ChatId, ChatShared, Message, MessageEntity, Sticker, UsersShared};
 use tracing::{Instrument, info};
 use url::Url;
 
@@ -28,7 +18,7 @@ use crate::util::StickerId;
 use crate::util::StickerSetId;
 use crate::{
     bot::{
-        Bot, BotError, TelegramExt, RequestContext, UserError, report_bot_error, report_internal_error,
+        BotError, TelegramExt, RequestContext, UserError, report_bot_error, report_internal_error,
         report_internal_error_result,
     },
     callback::TagOperation,
@@ -43,31 +33,23 @@ use super::send_database_export_to_chat;
 use super::{
     Keyboard,
     command::{
-        AdminCommand, HiddenCommand, RegularCommand, fix_underline_command_separator_and_normalize,
+        AdminCommand, CommandError, HiddenCommand, RegularCommand, fix_underline_command_separator_and_normalize,
     },
     send_sticker_with_tag_input,
 };
 
-const fn is_unknown_command(err: &ParseError) -> bool {
-    matches!(err, ParseError::UnknownCommand(_))
+const fn is_unknown_command(err: &CommandError) -> bool {
+    matches!(err, CommandError::Unknown(_))
 }
 
-fn get_all_entities_from_message(msg: &Message) -> Vec<MessageEntityRef<'_>> {
-    msg.parse_caption_entities()
-        .unwrap_or_default()
-        .into_iter()
-        .chain(msg.parse_entities().unwrap_or_default())
-        .collect_vec()
-}
-
-fn get_all_urls_from_entities(entities: Vec<MessageEntityRef<'_>>) -> Vec<Url> {
+fn get_all_urls_from_entities<'a>(entities: impl IntoIterator<Item = (&'a MessageEntity, &'a str)>) -> Vec<Url> {
     entities
         .into_iter()
-        .filter_map(|entity| match entity.kind() {
-            MessageEntityKind::Url => Url::parse(entity.text())
-                .or_else(|_| Url::parse(&format!("https://{}", entity.text())))
+        .filter_map(|(entity, text)| match entity.kind.as_str() {
+            "url" => Url::parse(text)
+                .or_else(|_| Url::parse(&format!("https://{text}")))
                 .ok(),
-            MessageEntityKind::TextLink { url } => Some(url.clone()),
+            "text_link" => entity.url.as_deref().and_then(|url| Url::parse(url).ok()),
             _ => None,
         })
         .collect_vec()
@@ -88,8 +70,7 @@ fn get_sticker_set_name_from_url(url: &Url) -> Option<StickerSetId> {
 }
 
 fn find_sticker_set_urls(msg: &Message) -> Vec<StickerSetId> {
-    let entities = get_all_entities_from_message(msg);
-    let urls = get_all_urls_from_entities(entities);
+    let urls = get_all_urls_from_entities(msg.entities());
     urls.iter()
         .filter_map(get_sticker_set_name_from_url)
         .collect_vec()
@@ -109,7 +90,7 @@ async fn handle_sticker_sets<E: Env>(
             .next();
         if let Some(sticker) = sticker {
             // message only contains a single set which already exists, show the first sticker
-            send_sticker_with_tag_input(sticker, request_context, msg.chat.id, msg.id).await?;
+            send_sticker_with_tag_input(sticker, request_context, msg.chat.id, msg.message_id).await?;
             return Ok(());
         }
     }
@@ -131,7 +112,7 @@ async fn handle_sticker_sets<E: Env>(
             msg.chat.id,
             Text::get_processed_sticker_sets_text(potential_sticker_set_names),
         )
-        .reply_to_message_id(msg.id.0)
+        .reply_to_message_id(msg.message_id)
         .await?;
     Ok(())
 }
@@ -253,7 +234,7 @@ pub async fn show_error<E: Env>(
             msg.chat.id,
             Markdown::escaped(format!("{icon} {}", error.0)),
         )
-        .reply_to_message_id(msg.id.0)
+        .reply_to_message_id(msg.message_id)
         .allow_sending_without_reply(true)
         .disable_notification(false)
         .await?;
@@ -272,34 +253,25 @@ pub async fn message_handler<E: Env>(
                 .add_username_details(
                     username,
                     crate::database::UsernameKind::User,
-                    user.id.0 as i64,
+                    user.id.private_chat(),
                 )
                 .await?;
         }
     }
-    if let Some(forward) = msg.forward_from_chat() {
-        let username = match forward.kind.clone() {
-            teloxide::types::ChatKind::Public(chat) => match chat.kind {
-                teloxide::types::PublicChatKind::Channel(channel) => channel.username,
-                teloxide::types::PublicChatKind::Group(group) => None,
-                teloxide::types::PublicChatKind::Supergroup(supergroup) => supergroup.username,
-            },
-            teloxide::types::ChatKind::Private(chat) => chat.username,
-        };
-
-        if let Some(username) = username {
+    for chat in msg.mentioned_chats() {
+        if let Some(username) = &chat.username {
             request_context
                 .database
                 .add_username_details(
-                    &username,
+                    username,
                     crate::database::UsernameKind::Channel,
-                    forward.id.0 as i64,
+                    chat.id,
                 )
                 .await?;
         }
     }
-    for entity in get_all_entities_from_message(&msg) {
-        let urls = get_all_urls_from_entities(vec![entity.clone()]);
+    for (entity, text) in msg.entities() {
+        let urls = get_all_urls_from_entities([(entity, text)]);
         for url in urls {
             match url.host_str() {
                 Some("t.me") | Some("telegram.me") => {
@@ -315,42 +287,36 @@ pub async fn message_handler<E: Env>(
                 _ => {}
             }
         }
-        match entity.kind() {
-            MessageEntityKind::Mention => {
-                let text = entity.text();
-                if text.starts_with("@") {
-                    let text = text.trim_start_matches("@");
-                    let matched = Regex::new(r"^[_a-zA-Z0-9]+$")
-                        .expect("hardcoded url to compile")
-                        .is_match(text);
-                    if matched {
-                        request_context.database.add_username(text).await?;
-                    }
-                }
+        if entity.kind == "mention" && text.starts_with("@") {
+            let text = text.trim_start_matches("@");
+            let matched = Regex::new(r"^[_a-zA-Z0-9]+$")
+                .expect("hardcoded url to compile")
+                .is_match(text);
+            if matched {
+                request_context.database.add_username(text).await?;
             }
-            _ => {}
         }
     }
     let potential_sticker_set_names = find_sticker_set_urls(&msg);
     if !potential_sticker_set_names.is_empty() {
         handle_sticker_sets(&msg, potential_sticker_set_names, request_context).await
-    } else if let Some(text) = msg.text() {
+    } else if let Some(text) = msg.text.as_deref() {
         handle_text_message(text, request_context, msg.clone()).await
-    } else if let Some(sticker) = msg.sticker() {
+    } else if let Some(sticker) = msg.sticker.as_ref() {
         handle_sticker_message(sticker, request_context, msg.clone()).await
-    } else if let Some(shared_chat) = msg.shared_chat() {
+    } else if let Some(shared_chat) = msg.chat_shared.as_ref() {
         if let Some(username) = &shared_chat.username {
             request_context
                 .database
                 .add_username_details(
                     &username,
                     crate::database::UsernameKind::Channel,
-                    shared_chat.chat_id.0 as i64,
+                    shared_chat.chat_id,
                 )
                 .await?;
         }
         handle_shared_chat(&request_context, &msg, shared_chat).await
-    } else if let Some(shared_users) = msg.shared_users() {
+    } else if let Some(shared_users) = msg.users_shared.as_ref() {
         for user in &shared_users.users {
             if let Some(username) = &user.username {
                 request_context
@@ -358,7 +324,7 @@ pub async fn message_handler<E: Env>(
                     .add_username_details(
                         username,
                         crate::database::UsernameKind::User,
-                        user.user_id.0 as i64,
+                        user.user_id.private_chat(),
                     )
                     .await?;
             }
@@ -376,7 +342,7 @@ pub async fn handle_readonly<E: Env>(
     if !request_context.config.is_readonly {
         return Ok(false);
     }
-    if let Some(sticker) = msg.sticker() {
+    if let Some(sticker) = msg.sticker.as_ref() {
         if let Some(ref set_id) = sticker.set_name {
             request_context
                 .database
@@ -424,7 +390,7 @@ async fn handle_shared_chat<E: Env>(
     let Some(ref username) = shared_chat.username else {
         return Err(UserError::ChannelWithoutUsername.into());
     };
-    state.linked_channel = Some(shared_chat.chat_id.0);
+    state.linked_channel = Some(shared_chat.chat_id);
     // TODO: ensure username is saved in database
     let state = state;
     request_context
@@ -466,7 +432,7 @@ async fn handle_shared_users<E: Env>(
     let Some(ref username) = user.username else {
         return Err(UserError::ChannelWithoutUsername.into());
     };
-    state.linked_user = Some(user.user_id.0 as i64);
+    state.linked_user = Some(user.user_id);
     // TODO: ensure username is saved in database
     let state = state;
     request_context
@@ -490,7 +456,7 @@ async fn handle_shared_users<E: Env>(
     Ok(())
 }
 
-#[tracing::instrument(skip(request_context, sticker, msg), fields(sticker_id = sticker.file.unique_id, set_id = sticker.set_name))]
+#[tracing::instrument(skip(request_context, sticker, msg), fields(sticker_id = sticker.file_unique_id, set_id = sticker.set_name))]
 async fn handle_sticker_message<E: Env>(
     sticker: &Sticker,
     request_context: RequestContext<E>,
@@ -518,7 +484,7 @@ async fn handle_sticker_message<E: Env>(
     // };
     // TODO: make return value indicate if the set is new or not -> message admin + tell user that set is new
 
-    let sticker_id = StickerId::from(&sticker.file.unique_id);
+    let sticker_id = StickerId::from(&sticker.file_unique_id);
     match request_context.dialog_state() {
         DialogState::Normal => handle_sticker_1(msg, sticker, request_context, false).await?,
         DialogState::ContinuousTag(continuous_tag) => {
@@ -564,7 +530,7 @@ async fn handle_sticker_message<E: Env>(
                     is_favorited,
                 ))
                 .allow_sending_without_reply(true)
-                .reply_to_message_id(msg.id.0)
+                .reply_to_message_id(msg.message_id)
                 .into_future()
                 .instrument(tracing::info_span!("telegram_bot_send_markdown"))
                 .await?;
@@ -598,7 +564,7 @@ async fn handle_sticker_message<E: Env>(
                 .send_markdown(msg.chat.id, Markdown::escaped("UwU")) // TODO: change message
                 .reply_markup(Keyboard::tag_creator_sticker(&tag_creator, &sticker))
                 .allow_sending_without_reply(true)
-                .reply_to_message_id(msg.id.0)
+                .reply_to_message_id(msg.message_id)
                 .into_future()
                 .instrument(tracing::info_span!("telegram_bot_send_markdown"))
                 .await?;
@@ -608,7 +574,7 @@ async fn handle_sticker_message<E: Env>(
     Ok(())
 }
 
-#[tracing::instrument(skip(request_context, msg, sticker), fields(sticker_id = sticker.file.unique_id))]
+#[tracing::instrument(skip(request_context, msg, sticker), fields(sticker_id = sticker.file_unique_id))]
 async fn handle_sticker_1<E: Env>(
     // TODO: rename
     msg: Message,
@@ -616,7 +582,7 @@ async fn handle_sticker_1<E: Env>(
     request_context: RequestContext<E>,
     is_continuous_tag: bool,
 ) -> Result<(), BotError> {
-    let sticker_id = StickerId::from(&sticker.file.unique_id);
+    let sticker_id = StickerId::from(&sticker.file_unique_id);
     let set = request_context
         .database
         .get_sticker_set_by_sticker_id(&sticker_id)
@@ -642,7 +608,7 @@ async fn handle_sticker_1<E: Env>(
         )
         .reply_markup(tagging_keyboard(&request_context, &sticker_id, is_continuous_tag).await?)
         .allow_sending_without_reply(true)
-        .reply_to_message_id(msg.id.0)
+        .reply_to_message_id(msg.message_id)
         .into_future()
         .instrument(tracing::info_span!("telegram_bot_send_markdown"))
         .await?;

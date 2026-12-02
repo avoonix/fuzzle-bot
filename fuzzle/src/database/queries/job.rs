@@ -1,10 +1,11 @@
+use telegram::UserId;
 use chrono::{NaiveDateTime, TimeDelta};
 use diesel::{
     prelude::*,
     sql_types::{BigInt, Integer, Nullable, Text, Timestamp},
 };
 
-use super::{super::{DatabaseError, sql_query}, Database};
+use super::{super::{DatabaseError, schema::{backfill, banned_sticker, job, sticker_file, tag, tag_alias}, sql_query}, Database};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(i32)]
@@ -41,7 +42,7 @@ pub enum Priority {
 }
 
 impl Priority {
-    const fn from_i32(value: i32) -> Self {
+    const fn from_i64(value: i64) -> Self {
         match value {
             1 => Self::Person,
             2 => Self::Discovery,
@@ -58,48 +59,24 @@ pub struct Job {
     pub target: String,
     pub model: String,
     pub priority: Priority,
-    pub user_id: Option<i64>,
+    pub user_id: Option<UserId>,
     pub telegram_pack_id: Option<i64>,
-    pub attempts: i32,
-    pub version: i32,
+    pub attempts: i64,
+    pub version: i64,
 }
 
-#[derive(QueryableByName)]
+#[derive(Queryable, QueryableByName, Selectable)]
+#[diesel(table_name = job)]
 struct JobRow {
-    #[diesel(sql_type = BigInt)]
     id: i64,
-    #[diesel(sql_type = Integer)]
-    kind: i32,
-    #[diesel(sql_type = Text)]
+    kind: i64,
     target: String,
-    #[diesel(sql_type = Text)]
     model: String,
-    #[diesel(sql_type = Integer)]
-    priority: i32,
-    #[diesel(sql_type = Nullable<BigInt>)]
-    user_id: Option<i64>,
-    #[diesel(sql_type = Nullable<BigInt>)]
+    priority: i64,
+    user_id: Option<UserId>,
     telegram_pack_id: Option<i64>,
-    #[diesel(sql_type = Integer)]
-    attempts: i32,
-    #[diesel(sql_type = Integer)]
-    version: i32,
-}
-
-#[derive(QueryableByName)]
-struct Count {
-    #[diesel(sql_type = BigInt)]
-    count: i64,
-}
-
-#[derive(QueryableByName)]
-struct Backfill {
-    #[diesel(sql_type = Integer)]
-    pass: i32,
-    #[diesel(sql_type = Text)]
-    cursor: String,
-    #[diesel(sql_type = Nullable<Timestamp>)]
-    done_at: Option<NaiveDateTime>,
+    attempts: i64,
+    version: i64,
 }
 
 #[derive(QueryableByName)]
@@ -120,10 +97,10 @@ const BACKFILL_PASSES: [&str; 3] = [
      ORDER BY id LIMIT ?2",
 ];
 
-pub const MAX_ATTEMPTS: i32 = 10;
+pub const MAX_ATTEMPTS: i64 = 10;
 
 #[must_use]
-pub fn retry_delay(attempts: i32) -> TimeDelta {
+pub fn retry_delay(attempts: i64) -> TimeDelta {
     TimeDelta::minutes(1 << (attempts - 1).clamp(0, 6)).min(TimeDelta::hours(1))
 }
 
@@ -135,7 +112,7 @@ impl Database {
         target: String,
         model: &'static str,
         priority: Priority,
-        user_id: Option<i64>,
+        user_id: Option<UserId>,
         telegram_pack_id: Option<i64>,
         now: NaiveDateTime,
     ) -> Result<(), DatabaseError> {
@@ -164,8 +141,8 @@ impl Database {
 
     #[tracing::instrument(skip(self), err(Debug))]
     pub async fn next_job(&self, kinds: &[JobKind], models: &[&str], now: NaiveDateTime) -> Result<Option<Job>, DatabaseError> {
-        let kinds = serde_json::to_string(&kinds.iter().map(|kind| *kind as i32).collect::<Vec<_>>())?;
-        let models = serde_json::to_string(models)?;
+        let kinds = kinds.iter().map(|kind| *kind as i64).collect::<Vec<_>>();
+        let models = models.iter().map(|model| (*model).to_owned()).collect::<Vec<_>>();
         self.exec(move |conn| {
             let person = sql_query(
                 "SELECT id, kind, target, model, priority, user_id, telegram_pack_id, attempts, version FROM job j
@@ -173,30 +150,26 @@ impl Database {
                  ORDER BY (SELECT count(*) FROM job e WHERE e.kind = j.kind AND e.priority = 1 AND e.user_id IS j.user_id AND e.id < j.id), id
                  LIMIT 1",
             )
-            .bind::<Text, _>(&kinds)
+            .bind::<Text, _>(serde_json::to_string(&kinds)?)
             .bind::<Timestamp, _>(now)
-            .bind::<Text, _>(&models)
+            .bind::<Text, _>(serde_json::to_string(&models)?)
             .get_result::<JobRow>(conn)
             .optional()?;
             let row = match person {
                 Some(row) => Some(row),
-                None => sql_query(
-                    "SELECT id, kind, target, model, priority, user_id, telegram_pack_id, attempts, version FROM job
-                     WHERE kind IN (SELECT value FROM json_each(?1)) AND model IN (SELECT value FROM json_each(?3)) AND not_before <= ?2
-                     ORDER BY priority, id LIMIT 1",
-                )
-                .bind::<Text, _>(&kinds)
-                .bind::<Timestamp, _>(now)
-                .bind::<Text, _>(&models)
-                .get_result::<JobRow>(conn)
-                .optional()?,
+                None => job::table
+                    .filter(job::kind.eq_any(kinds).and(job::model.eq_any(models)).and(job::not_before.le(now)))
+                    .order_by((job::priority, job::id))
+                    .select(JobRow::as_select())
+                    .first(conn)
+                    .optional()?,
             };
             Ok(row.map(|row| Job {
                 id: row.id,
-                kind: JobKind::ALL.into_iter().find(|kind| *kind as i32 == row.kind).unwrap_or(JobKind::Fetch),
+                kind: JobKind::ALL.into_iter().find(|kind| *kind as i64 == row.kind).unwrap_or(JobKind::Fetch),
                 target: row.target,
                 model: row.model,
-                priority: Priority::from_i32(row.priority),
+                priority: Priority::from_i64(row.priority),
                 user_id: row.user_id,
                 telegram_pack_id: row.telegram_pack_id,
                 attempts: row.attempts,
@@ -210,7 +183,7 @@ impl Database {
     pub async fn finish_job(&self, job: &Job) -> Result<(), DatabaseError> {
         let (id, version) = (job.id, job.version);
         self.exec(move |conn| {
-            sql_query("DELETE FROM job WHERE id = ?1 AND version = ?2").bind::<BigInt, _>(id).bind::<Integer, _>(version).execute(conn)?;
+            diesel::delete(job::table.filter(job::id.eq(id).and(job::version.eq(version)))).execute(conn)?;
             Ok(())
         })
         .await
@@ -244,25 +217,14 @@ impl Database {
 
     #[tracing::instrument(skip(self, job), err(Debug))]
     pub async fn due_jobs_like(&self, job: &Job, now: NaiveDateTime, limit: i64) -> Result<Vec<(i64, String)>, DatabaseError> {
-        #[derive(QueryableByName)]
-        struct Row {
-            #[diesel(sql_type = BigInt)]
-            id: i64,
-            #[diesel(sql_type = Text)]
-            target: String,
-        }
-        let (kind, model, id) = (job.kind as i32, job.model.clone(), job.id);
+        let (kind, model, id) = (job.kind as i64, job.model.clone(), job.id);
         self.exec(move |conn| {
-            let rows: Vec<Row> = sql_query(
-                "SELECT id, target FROM job WHERE kind = ?1 AND model = ?2 AND id != ?3 AND not_before <= ?4 ORDER BY priority, id LIMIT ?5",
-            )
-            .bind::<Integer, _>(kind)
-            .bind::<Text, _>(model)
-            .bind::<BigInt, _>(id)
-            .bind::<Timestamp, _>(now)
-            .bind::<BigInt, _>(limit)
-            .load(conn)?;
-            Ok(rows.into_iter().map(|row| (row.id, row.target)).collect())
+            Ok(job::table
+                .filter(job::kind.eq(kind).and(job::model.eq(model)).and(job::id.ne(id)).and(job::not_before.le(now)))
+                .order_by((job::priority, job::id))
+                .limit(limit)
+                .select((job::id, job::target))
+                .load(conn)?)
         })
         .await
     }
@@ -270,26 +232,21 @@ impl Database {
     #[tracing::instrument(skip(self), err(Debug))]
     pub async fn waiting_targets(&self, kind: JobKind, model: &'static str) -> Result<Vec<String>, DatabaseError> {
         self.exec(move |conn| {
-            let ids: Vec<Id> = sql_query("SELECT target AS id FROM job WHERE kind = ?1 AND model = ?2")
-                .bind::<Integer, _>(kind as i32)
-                .bind::<Text, _>(model)
-                .load(conn)?;
-            Ok(ids.into_iter().map(|row| row.id).collect())
+            Ok(job::table.filter(job::kind.eq(kind as i64).and(job::model.eq(model))).select(job::target).load(conn)?)
         })
         .await
     }
 
     #[tracing::instrument(skip(self, names), err(Debug))]
     pub async fn tag_and_alias_names(&self, names: Option<Vec<String>>) -> Result<Vec<String>, DatabaseError> {
-        let names = names.map(|names| serde_json::to_string(&names)).transpose()?;
         self.exec(move |conn| {
-            let ids: Vec<Id> = sql_query(
-                "SELECT id FROM (SELECT id FROM tag UNION SELECT alias AS id FROM tag_alias)
-                 WHERE ?1 IS NULL OR id IN (SELECT value FROM json_each(?1))",
-            )
-            .bind::<Nullable<Text>, _>(names)
-            .load(conn)?;
-            Ok(ids.into_iter().map(|row| row.id).collect())
+            let mut tags = tag::table.select(tag::id).into_boxed();
+            let mut aliases = tag_alias::table.select(tag_alias::alias).into_boxed();
+            if let Some(names) = names {
+                tags = tags.filter(tag::id.eq_any(names.clone()));
+                aliases = aliases.filter(tag_alias::alias.eq_any(names));
+            }
+            Ok(tags.union(aliases).load(conn)?)
         })
         .await
     }
@@ -297,20 +254,16 @@ impl Database {
     #[tracing::instrument(skip(self), err(Debug))]
     pub async fn delete_job(&self, id: i64) -> Result<(), DatabaseError> {
         self.exec(move |conn| {
-            sql_query("DELETE FROM job WHERE id = ?1").bind::<BigInt, _>(id).execute(conn)?;
+            diesel::delete(job::table.find(id)).execute(conn)?;
             Ok(())
         })
         .await
     }
 
     #[tracing::instrument(skip(self), err(Debug))]
-    pub async fn retry_job(&self, id: i64, attempts: i32, not_before: NaiveDateTime) -> Result<(), DatabaseError> {
+    pub async fn retry_job(&self, id: i64, attempts: i64, not_before: NaiveDateTime) -> Result<(), DatabaseError> {
         self.exec(move |conn| {
-            sql_query("UPDATE job SET attempts = ?2, not_before = ?3 WHERE id = ?1")
-                .bind::<BigInt, _>(id)
-                .bind::<Integer, _>(attempts)
-                .bind::<Timestamp, _>(not_before)
-                .execute(conn)?;
+            diesel::update(job::table.find(id)).set((job::attempts.eq(attempts), job::not_before.eq(not_before))).execute(conn)?;
             Ok(())
         })
         .await
@@ -367,10 +320,7 @@ impl Database {
     #[tracing::instrument(skip(self), err(Debug))]
     pub async fn set_file_unavailable(&self, file_id: String, unavailable: bool) -> Result<(), DatabaseError> {
         self.exec(move |conn| {
-            sql_query("UPDATE sticker_file SET file_unavailable = ?2 WHERE id = ?1")
-                .bind::<Text, _>(file_id)
-                .bind::<diesel::sql_types::Bool, _>(unavailable)
-                .execute(conn)?;
+            diesel::update(sticker_file::table.find(file_id)).set(sticker_file::file_unavailable.eq(unavailable)).execute(conn)?;
             Ok(())
         })
         .await
@@ -379,10 +329,7 @@ impl Database {
     #[tracing::instrument(skip(self), err(Debug))]
     pub async fn is_file_unavailable(&self, file_id: String) -> Result<bool, DatabaseError> {
         self.exec(move |conn| {
-            let count = sql_query("SELECT count(*) AS count FROM sticker_file WHERE id = ?1 AND file_unavailable")
-                .bind::<Text, _>(file_id)
-                .get_result::<Count>(conn)?;
-            Ok(count.count > 0)
+            Ok(diesel::select(diesel::dsl::exists(sticker_file::table.find(file_id).filter(sticker_file::file_unavailable))).get_result(conn)?)
         })
         .await
     }
@@ -391,23 +338,24 @@ impl Database {
     pub async fn backfill_step(&self, model: &'static str, queued: i64, now: NaiveDateTime) -> Result<bool, DatabaseError> {
         self.exec(move |conn| {
             conn.immediate_transaction(|conn| {
-                sql_query("INSERT OR IGNORE INTO backfill (model) VALUES (?1)").bind::<Text, _>(model).execute(conn)?;
-                let waiting: Count = sql_query("SELECT count(*) AS count FROM job WHERE kind IN (1, 4) AND model = ?1 AND priority = 4")
-                    .bind::<Text, _>(model)
+                diesel::insert_or_ignore_into(backfill::table).values(backfill::model.eq(model)).execute(conn)?;
+                let waiting: i64 = job::table
+                    .filter(job::kind.eq_any([JobKind::Embed as i64, JobKind::EmbedBanned as i64]))
+                    .filter(job::model.eq(model).and(job::priority.eq(Priority::Backfill as i64)))
+                    .count()
                     .get_result(conn)?;
-                let mut room = queued - waiting.count;
+                let mut room = queued - waiting;
                 loop {
-                    let state: Backfill =
-                        sql_query("SELECT pass, cursor, done_at FROM backfill WHERE model = ?1").bind::<Text, _>(model).get_result(conn)?;
-                    if state.done_at.is_some() {
+                    let (pass, cursor, done_at): (i64, String, Option<NaiveDateTime>) =
+                        backfill::table.find(model).select((backfill::pass, backfill::cursor, backfill::done_at)).first(conn)?;
+                    if done_at.is_some() {
                         return Ok(false);
                     }
                     if room <= 0 {
                         return Ok(true);
                     }
-                    let ids: Vec<Id> =
-                        sql_query(BACKFILL_PASSES[state.pass as usize]).bind::<Text, _>(state.cursor).bind::<BigInt, _>(room).load(conn)?;
-                    let kind = if state.pass == 0 { JobKind::EmbedBanned } else { JobKind::Embed };
+                    let ids: Vec<Id> = sql_query(BACKFILL_PASSES[pass as usize]).bind::<Text, _>(cursor).bind::<BigInt, _>(room).load(conn)?;
+                    let kind = if pass == 0 { JobKind::EmbedBanned } else { JobKind::Embed };
                     sql_query(
                         "INSERT OR IGNORE INTO job (kind, target, model, priority, not_before, created_at)
                          SELECT ?1, value, ?2, 4, ?3, ?3 FROM json_each(?4)",
@@ -418,16 +366,13 @@ impl Database {
                     .bind::<Text, _>(serde_json::to_string(&ids.iter().map(|row| &row.id).collect::<Vec<_>>())?)
                     .execute(conn)?;
                     let (pass, cursor, done_at) = match ids.last() {
-                        Some(last) if ids.len() as i64 == room => (state.pass, last.id.clone(), None),
-                        _ if state.pass < 2 => (state.pass + 1, String::new(), None),
-                        _ => (state.pass, String::new(), Some(now)),
+                        Some(last) if ids.len() as i64 == room => (pass, last.id.clone(), None),
+                        _ if pass < 2 => (pass + 1, String::new(), None),
+                        _ => (pass, String::new(), Some(now)),
                     };
                     room -= ids.len() as i64;
-                    sql_query("UPDATE backfill SET pass = ?2, cursor = ?3, done_at = ?4 WHERE model = ?1")
-                        .bind::<Text, _>(model)
-                        .bind::<Integer, _>(pass)
-                        .bind::<Text, _>(cursor)
-                        .bind::<Nullable<Timestamp>, _>(done_at)
+                    diesel::update(backfill::table.find(model))
+                        .set((backfill::pass.eq(pass), backfill::cursor.eq(cursor), backfill::done_at.eq(done_at)))
                         .execute(conn)?;
                 }
             })
@@ -437,9 +382,8 @@ impl Database {
 
     #[tracing::instrument(skip(self), err(Debug))]
     pub async fn delete_backfills_except(&self, models: Vec<&'static str>) -> Result<(), DatabaseError> {
-        let models = serde_json::to_string(&models)?;
         self.exec(move |conn| {
-            sql_query("DELETE FROM backfill WHERE model NOT IN (SELECT value FROM json_each(?1))").bind::<Text, _>(models).execute(conn)?;
+            diesel::delete(backfill::table.filter(backfill::model.ne_all(models))).execute(conn)?;
             Ok(())
         })
         .await
@@ -448,26 +392,16 @@ impl Database {
     #[tracing::instrument(skip(self), err(Debug))]
     pub async fn set_banned_file_unavailable(&self, sticker_id: String) -> Result<(), DatabaseError> {
         self.exec(move |conn| {
-            sql_query("UPDATE banned_sticker SET file_unavailable = 1 WHERE id = ?1").bind::<Text, _>(sticker_id).execute(conn)?;
+            diesel::update(banned_sticker::table.find(sticker_id)).set(banned_sticker::file_unavailable.eq(true)).execute(conn)?;
             Ok(())
         })
         .await
     }
 
     #[tracing::instrument(skip(self), err(Debug))]
-    pub async fn count_waiting_jobs(&self) -> Result<Vec<(i32, i32, i64)>, DatabaseError> {
-        #[derive(QueryableByName)]
-        struct Row {
-            #[diesel(sql_type = Integer)]
-            kind: i32,
-            #[diesel(sql_type = Integer)]
-            priority: i32,
-            #[diesel(sql_type = BigInt)]
-            count: i64,
-        }
+    pub async fn count_waiting_jobs(&self) -> Result<Vec<(i64, i64, i64)>, DatabaseError> {
         self.exec(|conn| {
-            let rows = sql_query("SELECT kind, priority, count(*) AS count FROM job GROUP BY kind, priority").load::<Row>(conn)?;
-            Ok(rows.into_iter().map(|r| (r.kind, r.priority, r.count)).collect())
+            Ok(job::table.group_by((job::kind, job::priority)).select((job::kind, job::priority, diesel::dsl::count_star())).load(conn)?)
         })
         .await
     }

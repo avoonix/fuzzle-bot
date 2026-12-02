@@ -7,12 +7,11 @@ use crate::database::{Database, User};
 use crate::fmetrics::TracedMessage;
 use crate::qdrant::VectorDatabase;
 use crate::services::Services;
-use itertools::Itertools;
-use teloxide::prelude::*;
-use teloxide::types::ChatKind;
 use tracing::Instrument;
 
-use super::{Bot, BotDeps, BotError, RequestContext};
+use telegram::{Update, UserId};
+
+use super::{BotDeps, BotError, RequestContext};
 
 // TODO: this should be refactored; we dont need that many separate service structs
 pub async fn handle_incoming_telegram_update<E: Env>(
@@ -29,13 +28,11 @@ pub async fn handle_incoming_telegram_update<E: Env>(
             update.clone(),
             deps.config.clone(),
             deps.database.clone(),
-            deps.bot.clone(),
         )
         .await
         {
             Ok(user) => Some(TracedMessage {
                 message: RequestContext {
-                    bot: deps.bot,
                     telegram: deps.telegram,
                     config: deps.config,
                     database: deps.database,
@@ -57,12 +54,11 @@ pub async fn handle_incoming_telegram_update<E: Env>(
     .await
 }
 
-#[tracing::instrument(skip(config, database, bot, update), err(Debug))]
+#[tracing::instrument(skip(config, database, update), err(Debug))]
 async fn get_user(
     update: Update,
     config: Arc<Config>,
     database: Database,
-    bot: Bot,
 ) -> Result<User, BotError> {
     let Some(user_id) = (match (update.from(), update.chat()) {
         (Some(user), _) => Some(user.id),
@@ -72,21 +68,20 @@ async fn get_user(
         return Err(anyhow::anyhow!("user missing from telegram update").into());
     };
 
-    get_or_create_user(user_id, config, database, bot).await
+    get_or_create_user(user_id, config, database).await
 }
 
 pub async fn get_or_create_user(
     user_id: UserId,
     config: Arc<Config>,
     database: Database,
-    bot: Bot,
 ) -> Result<User, BotError> {
-    let user = database.get_user_by_id(user_id.0 as i64).await?;
+    let user = database.get_user_by_id(user_id).await?;
     let user = match user {
         Some(user) => user,
         None => {
             database
-                .create_user(user_id.0 as i64, config.default_blacklist.clone().into())
+                .create_user(user_id, config.default_blacklist.clone().into())
                 .await?
         }
     };

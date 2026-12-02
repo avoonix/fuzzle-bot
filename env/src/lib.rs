@@ -10,16 +10,18 @@ pub struct Request {
     pub url: String,
     pub headers: Vec<(&'static str, String)>,
     pub body: Option<Body>,
+    pub timeout: Option<Duration>,
 }
 
+#[derive(Clone)]
 pub struct Body {
-    pub content_type: &'static str,
+    pub content_type: String,
     pub bytes: Bytes,
 }
 
 impl Body {
-    pub const fn json(bytes: Bytes) -> Self {
-        Self { content_type: "application/json", bytes }
+    pub fn json(bytes: Bytes) -> Self {
+        Self { content_type: "application/json".to_owned(), bytes }
     }
 }
 
@@ -29,6 +31,7 @@ impl Request {
             url: url.into(),
             headers: vec![],
             body: None,
+            timeout: None,
         }
     }
 }
@@ -119,6 +122,9 @@ impl Transport for ReqwestTransport {
         };
         for (name, value) in request.headers {
             builder = builder.header(name, value);
+        }
+        if let Some(timeout) = request.timeout {
+            builder = builder.timeout(timeout);
         }
         let response = builder.send().await.map_err(map_err)?;
         let status = response.status().as_u16();

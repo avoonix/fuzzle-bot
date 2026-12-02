@@ -1,6 +1,15 @@
 use std::fmt::Display;
 
-use teloxide::utils::markdown::escape;
+pub fn escape(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for c in text.chars() {
+        if "\\_*[]()~`>#+-=|{}.!".contains(c) {
+            escaped.push('\\');
+        }
+        escaped.push(c);
+    }
+    escaped
+}
 
 #[derive(Debug)]
 pub struct Markdown(String);

@@ -1,3 +1,4 @@
+use telegram::UserId;
 use env::Env;
 use crate::background_tasks::{TagManagerService};
 use crate::bot::{
@@ -15,8 +16,8 @@ use crate::sticker::{
     find_with_text_embedding,
     resolve_file_hashes_to_sticker_ids_and_clean_up_unreferenced_files, Match,
 };
-use crate::text::{Markdown, Text};
-use crate::util::{Emoji, Required, StickerId, StickerSetId, create_sticker_set_id, create_tag_id, format_relative_time};
+use crate::text::{Markdown, Text, escape};
+use crate::util::{Emoji, Required, StickerFileId, StickerId, StickerSetId, create_sticker_set_id, create_tag_id, format_relative_time};
 use chrono::DateTime;
 use itertools::Itertools;
 use num_traits::ToPrimitive;
@@ -24,15 +25,8 @@ use rand::RngExt;
 use std::convert::TryFrom;
 use std::future::IntoFuture;
 use std::sync::Arc;
-use teloxide::types::Recipient;
-use teloxide::utils::markdown::escape;
-use teloxide::{
-    prelude::*,
-    types::{
-        InlineQueryResult, InlineQueryResultArticle, InlineQueryResultCachedSticker,
-        InputMessageContent, InputMessageContentText,
-    },
-};
+use telegram::{InlineQueryResult, InlineQueryResultArticle};
+use telegram::InlineQuery;
 use tracing::{warn, Instrument};
 use url::Url;
 
@@ -54,9 +48,7 @@ fn create_query_set(
     // // TODO: do not rely on this service for images (base64 does not work)
     let set_title = set.title_or_id();
 
-    let content = InputMessageContent::Text(InputMessageContentText::new(
-        Text::get_set_article_link(&set.id, &set_title),
-    ));
+    let content = Text::get_set_article_link(&set.id, &set_title);
 
     let mut rng = rand::rng();
     let mut article = InlineQueryResultArticle::new(
@@ -69,10 +61,7 @@ fn create_query_set(
     // format!("https://placehold.co/{THUMBNAIL_SIZE}/007f0e/black.png?text={thumb}");
     let thumbnail_url = Url::parse(&thumb_url)?;
     article = article
-        .thumb_url(thumbnail_url)
-        .thumb_width(THUMBNAIL_SIZE)
-        .thumb_height(THUMBNAIL_SIZE)
-        .hide_url(true);
+        .thumbnail(thumbnail_url, THUMBNAIL_SIZE);
 
     Ok(article.into())
 }
@@ -92,17 +81,14 @@ fn create_query_article(
         format!("https://placehold.co/{THUMBNAIL_SIZE}/{color}/black.png?text={name}");
     let thumbnail_url = Url::parse(&thumbnail_url)?;
 
-    let content = InputMessageContent::Text(InputMessageContentText::new(escape(command_str)));
+    let content = escape(command_str);
 
     Ok(InlineQueryResultArticle::new(
         InlineQueryResultId::Tag(tag.to_string()).to_string(),
         tag,
         content,
     )
-    .thumb_url(thumbnail_url)
-    .thumb_width(THUMBNAIL_SIZE)
-    .thumb_height(THUMBNAIL_SIZE)
-    .hide_url(true)
+    .thumbnail(thumbnail_url, THUMBNAIL_SIZE)
     .description(description)
     .into())
 }
@@ -195,7 +181,7 @@ async fn search_tags_for_sticker_set<E: Env>(
     // .collect::<Result<Vec<_>, _>>()?;
     require_some_results("tags", current_offset, results.len())?;
     request_context
-        .bot
+        .telegram
         .answer_inline_query(q.id, results.clone())
         .next_offset(current_offset.next_query_offset(results.len()))
         .cache_time(60)
@@ -256,7 +242,7 @@ async fn search_tags_for_sticker<E: Env>(
         .collect::<Result<Vec<_>, _>>()?;
     require_some_results("tags", current_offset, results.len())?;
     request_context
-        .bot
+        .telegram
         .answer_inline_query(q.id, results.clone())
         .next_offset(current_offset.next_query_offset(results.len()))
         .cache_time(0)
@@ -275,6 +261,7 @@ pub async fn query_stickers<E: Env>(
     limit: usize,
     offset: usize,
     seed: i32,
+    similar_to: Option<&StickerFileId>,
 ) -> Result<Vec<Sticker>, BotError> {
     // TODO: fall back to default blacklist if blacklist is not set
     let query_empty = tags.is_empty() && emoji.is_empty();
@@ -290,7 +277,7 @@ pub async fn query_stickers<E: Env>(
         .map(|emoji| emoji.to_string_without_variant())
         .collect_vec();
 
-    let stickers = if query_empty {
+    let stickers = if query_empty && similar_to.is_none() {
         let stickers = database
             .get_recently_used_stickers(user.id, limit as i64, offset as i64)
             .await?;
@@ -331,7 +318,10 @@ pub async fn query_stickers<E: Env>(
         // };
 
         // TODO: if tags are empty -> show the user's recently used or favorited (if implemented alread) stickers
-        edge.find_stickers(tags.clone(), blacklist, emoji, limit, offset, order).await?
+        match similar_to {
+            Some(file_id) => edge.find_similar(file_id, tags, blacklist, emoji, limit, offset).await?,
+            None => edge.find_stickers(tags, blacklist, emoji, limit, offset, order).await?,
+        }
     };
 
     Ok(stickers)
@@ -360,22 +350,17 @@ async fn handle_similar_sticker_query<E: Env>(
     let sticker_result = stickers
         .into_iter()
         .map(|(sticker, _)| {
-            InlineQueryResultCachedSticker::new(
-                InlineQueryResultId::Sticker(sticker.id).to_string(),
-                sticker.telegram_file_identifier,
-            )
-            .into()
+            InlineQueryResult::sticker(InlineQueryResultId::Sticker(sticker.id).to_string(), sticker.telegram_file_identifier)
         })
         .collect_vec();
 
     require_some_results("stickers", current_offset, original_len)?;
     request_context
-        .bot
+        .telegram
         .answer_inline_query(q.id, sticker_result.clone())
         .next_offset(current_offset.next_query_offset(original_len))
         .cache_time(0)
-        .switch_pm_text(Text::switch_pm_text())
-        .switch_pm_parameter(StartParameter::Greeting.to_string())
+        .start_button(Text::switch_pm_text(), StartParameter::Greeting.to_string())
         .is_personal(true)
         .await?;
     Ok(())
@@ -386,6 +371,7 @@ async fn search_stickers<E: Env>(
     current_offset: QueryPage,
     tags: Vec<String>,
     emoji: Vec<Emoji>,
+    similar_to: Option<StickerFileId>,
     q: InlineQuery,
     request_context: RequestContext<E>,
 ) -> Result<(), BotError> {
@@ -399,6 +385,7 @@ async fn search_stickers<E: Env>(
         current_offset.page_size(),
         current_offset.skip(),
         current_offset.seed(),
+        similar_to.as_ref(),
     )
     .await?;
 
@@ -407,24 +394,19 @@ async fn search_stickers<E: Env>(
     let sticker_result = stickers
         .into_iter()
         .map(|sticker| {
-            InlineQueryResultCachedSticker::new(
-                InlineQueryResultId::Sticker(sticker.id).to_string(),
-                sticker.telegram_file_identifier,
-            )
-            .into()
+            InlineQueryResult::sticker(InlineQueryResultId::Sticker(sticker.id).to_string(), sticker.telegram_file_identifier)
         })
         .collect_vec();
 
     require_some_results("stickers", current_offset, sticker_result.len())?;
     request_context
-        .bot
+        .telegram
         .answer_inline_query(q.id, sticker_result.clone())
         .next_offset(current_offset.next_query_offset(sticker_result.len()))
         .cache_time(0)
         // TODO: this button could switch to a web app; or the blacklist start parameter
-        // also it should be possible to display the actually resolved tags (maybe when teloxide implements the new bot api)
-        .switch_pm_text(Text::switch_pm_text())
-        .switch_pm_parameter(StartParameter::Greeting.to_string())
+        // also it should be possible to display the actually resolved tags
+        .start_button(Text::switch_pm_text(), StartParameter::Greeting.to_string())
         .is_personal(true)
         .into_future()
         .instrument(tracing::info_span!("telegram_bot_answer_inline_query"))
@@ -460,7 +442,7 @@ async fn search_tags_for_blacklist<E: Env>(
 
     require_some_results("tags", current_offset, results.len())?;
     request_context
-        .bot
+        .telegram
         .answer_inline_query(q.id, results.clone())
         .next_offset(current_offset.next_query_offset(results.len()))
         .cache_time(0) // in seconds // TODO: constant?
@@ -509,7 +491,7 @@ async fn handle_continuous_tag_query<E: Env>(
 
     require_some_results("tags", current_offset, results.len())?;
     request_context
-        .bot
+        .telegram
         .answer_inline_query(q.id, results.clone())
         .next_offset(current_offset.next_query_offset(results.len()))
         .cache_time(300) // in seconds // TODO: constant?
@@ -555,27 +537,22 @@ pub async fn show_error<E: Env>(
         ))?,
     };
 
-    let content =
-        InputMessageContent::Text(InputMessageContentText::new(Markdown::escaped(&error.0)));
+    let content = Markdown::escaped(&error.0);
 
     let error_message = InlineQueryResultArticle::new(
         InlineQueryResultId::Other("error".to_string()).to_string(),
         &error.0,
         content,
     )
-    .thumb_url(thumbnail_url)
-    .thumb_width(THUMBNAIL_SIZE)
-    .thumb_height(THUMBNAIL_SIZE)
-    .hide_url(true)
+    .thumbnail(thumbnail_url, THUMBNAIL_SIZE)
     .into();
 
     request_context
-        .bot
+        .telegram
         .answer_inline_query(q.id, vec![error_message])
         .next_offset("")
         .cache_time(0)
-        .switch_pm_text(Text::switch_pm_text())
-        .switch_pm_parameter(StartParameter::Greeting.to_string())
+        .start_button(Text::switch_pm_text(), StartParameter::Greeting.to_string())
         .is_personal(true)
         .await?;
     Ok(())
@@ -586,8 +563,7 @@ pub async fn inline_query_handler<E: Env>(
     q: InlineQuery,
     request_context: RequestContext<E>,
 ) -> Result<(), BotError> {
-    let in_bot_chat = q.chat_type.unwrap_or(teloxide::types::ChatType::Sender)
-        == teloxide::types::ChatType::Sender;
+    let in_bot_chat = q.chat_type.as_deref().is_none_or(|chat_type| chat_type == "sender");
 
     let query = InlineQueryData::try_from(q.query.clone())?;
 
@@ -612,7 +588,14 @@ pub async fn inline_query_handler<E: Env>(
             search_tags_for_sticker(current_offset, tags, unique_id, q, request_context).await
         }
         InlineQueryData::SearchStickers { emoji, tags } => {
-            search_stickers(current_offset, tags, emoji, q, request_context).await
+            search_stickers(current_offset, tags, emoji, None, q, request_context).await
+        }
+        InlineQueryData::SearchSimilarStickers { unique_id, tags, emoji } => {
+            let file_id = request_context.database.get_sticker_by_id(&unique_id).await?.ok_or(UserError::NoSuitableStickerFound)?.sticker_file_id;
+            if !request_context.services.import.has_similarity_vector_or_queue(&file_id, request_context.user.id).await? {
+                return Err(UserError::VectorNotFound.into());
+            }
+            search_stickers(current_offset, tags, emoji, Some(file_id), q, request_context).await
         }
         InlineQueryData::SearchTagsForBlacklist { tags } => {
             search_tags_for_blacklist(current_offset, tags, q, request_context).await
@@ -708,7 +691,7 @@ async fn handle_sticker_contained_query<E: Env>(
 
     require_some_results("sets", current_offset, results.len())?;
     request_context
-        .bot
+        .telegram
         .answer_inline_query(q.id, results.clone())
         .next_offset(current_offset.next_query_offset(results.len()))
         .cache_time(0) // in seconds // TODO: constant?
@@ -750,7 +733,7 @@ async fn handle_all_set_tags<E: Env>(
 
     require_some_results("tags", current_offset, r.len())?;
     request_context
-        .bot
+        .telegram
         .answer_inline_query(q.id, r.clone())
         .next_offset(current_offset.next_query_offset(r.len()))
         .cache_time(0) // in seconds // TODO: constant?
@@ -817,7 +800,7 @@ async fn handle_overlapping_sets<E: Env>(
 
     require_some_results("sets", current_offset, r.len())?;
     request_context
-        .bot
+        .telegram
         .answer_inline_query(q.id, r.clone())
         .next_offset(current_offset.next_query_offset(r.len()))
         .cache_time(0) // in seconds // TODO: constant?
@@ -859,22 +842,17 @@ async fn handle_embedding_query<E: Env>(
         .into_iter()
         .flatten()
         .map(|sticker| {
-            InlineQueryResultCachedSticker::new(
-                InlineQueryResultId::Sticker(sticker.id).to_string(),
-                sticker.telegram_file_identifier,
-            )
-            .into()
+            InlineQueryResult::sticker(InlineQueryResultId::Sticker(sticker.id).to_string(), sticker.telegram_file_identifier)
         })
         .collect_vec();
 
     require_some_results("stickers", current_offset, original_result_len)?;
     request_context
-        .bot
+        .telegram
         .answer_inline_query(q.id, sticker_result.clone())
         .next_offset(current_offset.next_query_offset(original_result_len))
         .cache_time(0)
-        .switch_pm_text(Text::switch_pm_text())
-        .switch_pm_parameter(StartParameter::Greeting.to_string())
+        .start_button(Text::switch_pm_text(), StartParameter::Greeting.to_string())
         .is_personal(true)
         .await?;
     Ok(())
@@ -907,15 +885,10 @@ async fn handle_most_used_emojis<E: Env>(
                 InlineQueryResultArticle::new(
                     InlineQueryResultId::Emoji(emoji.clone()).to_string(),
                     format!("{} {}", emoji.to_string_with_variant(), description),
-                    InputMessageContent::Text(InputMessageContentText::new(Markdown::escaped(
-                        emoji.to_string_with_variant(),
-                    ))),
+                    Markdown::escaped(emoji.to_string_with_variant()),
                 )
                 .description(Markdown::escaped(format!("used by {count} stickers")))
-                .thumb_url(thumbnail_url)
-                .thumb_width(THUMBNAIL_SIZE)
-                .thumb_height(THUMBNAIL_SIZE)
-                .hide_url(true)
+                .thumbnail(thumbnail_url, THUMBNAIL_SIZE)
                 .into(),
             )
         })
@@ -923,12 +896,11 @@ async fn handle_most_used_emojis<E: Env>(
 
     require_some_results("emojis", current_offset, articles.len())?;
     request_context
-        .bot
+        .telegram
         .answer_inline_query(q.id, articles.clone())
         .next_offset(current_offset.next_query_offset(articles.len()))
         .cache_time(0)
-        .switch_pm_text(Text::switch_pm_text())
-        .switch_pm_parameter(StartParameter::Greeting.to_string())
+        .start_button(Text::switch_pm_text(), StartParameter::Greeting.to_string())
         .is_personal(true)
         .await?;
     Ok(())
@@ -951,22 +923,17 @@ async fn handle_most_duplicated_stickers<E: Env>(
     let sticker_result = stickers
         .into_iter()
         .map(|sticker| {
-            InlineQueryResultCachedSticker::new(
-                InlineQueryResultId::Sticker(sticker.id).to_string(),
-                sticker.telegram_file_identifier,
-            )
-            .into()
+            InlineQueryResult::sticker(InlineQueryResultId::Sticker(sticker.id).to_string(), sticker.telegram_file_identifier)
         })
         .collect_vec();
 
     require_some_results("stickers", current_offset, sticker_result.len())?;
     request_context
-        .bot
+        .telegram
         .answer_inline_query(q.id, sticker_result.clone())
         .next_offset(current_offset.next_query_offset(sticker_result.len()))
         .cache_time(0)
-        .switch_pm_text(Text::switch_pm_text())
-        .switch_pm_parameter(StartParameter::Greeting.to_string())
+        .start_button(Text::switch_pm_text(), StartParameter::Greeting.to_string())
         .is_personal(true)
         .await?;
     Ok(())
@@ -1028,22 +995,17 @@ async fn get_recommended_stickers_in_recommender_mode<E: Env>(
     let sticker_result = stickers
         .into_iter()
         .map(|sticker| {
-            InlineQueryResultCachedSticker::new(
-                InlineQueryResultId::Sticker(sticker.id).to_string(),
-                sticker.telegram_file_identifier,
-            )
-            .into()
+            InlineQueryResult::sticker(InlineQueryResultId::Sticker(sticker.id).to_string(), sticker.telegram_file_identifier)
         })
         .collect_vec();
 
     require_some_results("stickers", current_offset, original_result_len)?;
     request_context
-        .bot
+        .telegram
         .answer_inline_query(q.id, sticker_result.clone())
         .next_offset(current_offset.next_query_offset(original_result_len))
         .cache_time(0)
-        .switch_pm_text(Text::switch_pm_text())
-        .switch_pm_parameter(StartParameter::Greeting.to_string())
+        .start_button(Text::switch_pm_text(), StartParameter::Greeting.to_string())
         .is_personal(true)
         .await?;
     Ok(())
@@ -1061,9 +1023,7 @@ pub async fn handle_tag_creator<E: Env>(
 
     let tag_id = create_tag_id(&tag_id);
 
-    let content = InputMessageContent::Text(InputMessageContentText::new(Markdown::escaped(
-        format!("/settag {} {tag_id}", kind.to_u8().unwrap_or_default()),
-    )));
+    let content = Markdown::escaped(format!("/settag {} {tag_id}", kind.to_u8().unwrap_or_default()));
 
     let most_similar_tag = request_context
         .tag_manager
@@ -1083,13 +1043,10 @@ pub async fn handle_tag_creator<E: Env>(
             TagKind::Main => "Set the main tag name",
             TagKind::Alias => "Add alias",
         },
-        content.clone(),
+        content.to_string(),
     )
     .description(tag_id)
-    .thumb_url(thumbnail_url)
-    .thumb_width(THUMBNAIL_SIZE)
-    .thumb_height(THUMBNAIL_SIZE)
-    .hide_url(true)
+    .thumbnail(thumbnail_url, THUMBNAIL_SIZE)
     .into();
 
     let mut articles = vec![tag_creator_message];
@@ -1105,21 +1062,17 @@ pub async fn handle_tag_creator<E: Env>(
             content,
         )
         .description(most_similar_tag)
-        .thumb_url(url)
-        .thumb_width(THUMBNAIL_SIZE)
-        .thumb_height(THUMBNAIL_SIZE)
-        .hide_url(true)
+        .thumbnail(url, THUMBNAIL_SIZE)
         .into();
         articles.push(info_message)
     }
 
     request_context
-        .bot
+        .telegram
         .answer_inline_query(q.id, articles)
         .next_offset("")
         .cache_time(0)
-        .switch_pm_text(Text::switch_pm_text())
-        .switch_pm_parameter(StartParameter::Greeting.to_string())
+        .start_button(Text::switch_pm_text(), StartParameter::Greeting.to_string())
         .is_personal(true)
         .await?;
     Ok(())
@@ -1173,13 +1126,13 @@ async fn handle_user_sets<E: Env>(
             .sticker_set_contains_file(&set.id, &sticker_file.id)
             .await?;
 
-        let content = InputMessageContent::Text(InputMessageContentText::new(Markdown::escaped(
+        let content = Markdown::escaped(
             if let Some(ref sticker_id) = sticker_in_set {
                 format!("/removesticker {} {}", &set.id, &sticker_id)
             } else {
                 format!("/addsticker {} {}", &set.id, &sticker_id)
             },
-        )));
+        );
 
         let mut rng = rand::rng();
         let mut article = InlineQueryResultArticle::new(
@@ -1194,10 +1147,7 @@ async fn handle_user_sets<E: Env>(
         });
         let thumbnail_url = Url::parse(&url)?;
         article = article
-            .thumb_url(thumbnail_url)
-            .thumb_width(THUMBNAIL_SIZE)
-            .thumb_height(THUMBNAIL_SIZE)
-            .hide_url(true);
+            .thumbnail(thumbnail_url, THUMBNAIL_SIZE);
 
         articles.push(article.into());
     }
@@ -1211,9 +1161,7 @@ async fn handle_user_sets<E: Env>(
     let url = Url::parse(&format!(
         "https://fuzzle-bot.avoonix.com/assets/fuzzle_happy.png"
     ))?;
-    let content = InputMessageContent::Text(InputMessageContentText::new(Markdown::escaped(
-        format!("/createset {sticker_id} {set_title_with_fallback}"),
-    )));
+    let content = Markdown::escaped(format!("/createset {sticker_id} {set_title_with_fallback}"));
 
     let info_message = InlineQueryResultArticle::new(
         InlineQueryResultId::Other("createset".to_string()).to_string(),
@@ -1225,16 +1173,13 @@ async fn handle_user_sets<E: Env>(
     } else {
         "Create a new set"
     })
-    .thumb_url(url)
-    .thumb_width(THUMBNAIL_SIZE)
-    .thumb_height(THUMBNAIL_SIZE)
-    .hide_url(true)
+    .thumbnail(url, THUMBNAIL_SIZE)
     .into();
 
     articles.push(info_message);
 
     request_context
-        .bot
+        .telegram
         .answer_inline_query(q.id, articles)
         .next_offset("") // TODO: paginate
         .cache_time(0) // in seconds // TODO: constant?
@@ -1264,18 +1209,12 @@ async fn handle_stickers_by_date<E: Env>(
             let mut res = vec![InlineQueryResultArticle::new(
                 InlineQueryResultId::Other(header.clone()).to_string(),
                 format!("{}", &header),
-                InputMessageContent::Text(InputMessageContentText::new(Markdown::escaped(
-                    format!("{}", header),
-                ))),
+                Markdown::escaped(format!("{}", header)),
             )
             .into()];
             for sticker in stickers {
                 res.push(
-                    InlineQueryResultCachedSticker::new(
-                        InlineQueryResultId::Sticker(sticker.id).to_string(),
-                        sticker.telegram_file_identifier,
-                    )
-                    .into(),
+                    InlineQueryResult::sticker(InlineQueryResultId::Sticker(sticker.id).to_string(), sticker.telegram_file_identifier),
                 );
             }
             res
@@ -1286,7 +1225,7 @@ async fn handle_stickers_by_date<E: Env>(
 
     require_some_results("stickers", current_offset, r.len())?;
     request_context
-        .bot
+        .telegram
         .answer_inline_query(q.id, r.clone())
         .next_offset(current_offset.next_query_offset(r.len()))
         .cache_time(0) // in seconds // TODO: constant?
@@ -1298,7 +1237,7 @@ async fn handle_stickers_by_date<E: Env>(
 #[tracing::instrument(skip(q, request_context))]
 async fn get_all_sticker_sets_owned_by_a_user<E: Env>(
     current_offset: QueryPage,
-    user_id: i64,
+    user_id: UserId,
     q: InlineQuery,
     request_context: RequestContext<E>,
 ) -> Result<(), BotError> {
@@ -1325,7 +1264,7 @@ async fn get_all_sticker_sets_owned_by_a_user<E: Env>(
 
     require_some_results("sets", current_offset, r.len())?;
     request_context
-        .bot
+        .telegram
         .answer_inline_query(q.id, r.clone())
         .next_offset(current_offset.next_query_offset(r.len()))
         .cache_time(0) // in seconds // TODO: constant?
@@ -1365,9 +1304,7 @@ async fn handle_top_owners<E: Env>(
                 InlineQueryResultArticle::new(
                     InlineQueryResultId::User(stat.user_id).to_string(),
                     username,
-                    InputMessageContent::Text(InputMessageContentText::new(Markdown::escaped(
-                        format!("/user {}", stat.user_id),
-                    ))),
+                    Markdown::escaped(format!("/user {}", stat.user_id)),
                 )
                 .description(Markdown::escaped(format!("Owns {} sets", stat.set_count)))
                 // .thumb_url(thumbnail_url)
@@ -1381,12 +1318,11 @@ async fn handle_top_owners<E: Env>(
 
     require_some_results("emojis", current_offset, articles.len())?;
     request_context
-        .bot
+        .telegram
         .answer_inline_query(q.id, articles.clone())
         .next_offset(current_offset.next_query_offset(articles.len()))
         .cache_time(0)
-        .switch_pm_text(Text::switch_pm_text())
-        .switch_pm_parameter(StartParameter::Greeting.to_string())
+        .start_button(Text::switch_pm_text(), StartParameter::Greeting.to_string())
         .is_personal(true)
         .await?;
     Ok(())
@@ -1404,9 +1340,9 @@ async fn handle_report<E: Env>(
         .into_iter()
         .map(|reason| {
             let content =
-                InputMessageContent::Text(InputMessageContentText::new(Markdown::escaped(
+                Markdown::escaped(
                     format!("/reportset {} {}", reason.to_i64().unwrap(), &set_id), // todo!
-                )));
+                );
 
             InlineQueryResultArticle::new(
                 InlineQueryResultId::Other(reason.to_i64().unwrap().to_string()).to_string(),
@@ -1419,7 +1355,7 @@ async fn handle_report<E: Env>(
         .collect_vec();
 
     request_context
-        .bot
+        .telegram
         .answer_inline_query(q.id, reasons)
         .next_offset("")
         .cache_time(0)
@@ -1456,7 +1392,7 @@ async fn list_all_sets<E: Env>(
 
     require_some_results("sets", current_offset, r.len())?;
     request_context
-        .bot
+        .telegram
         .answer_inline_query(q.id, r.clone())
         .next_offset(current_offset.next_query_offset(r.len()))
         .cache_time(60) // in seconds // TODO: constant?

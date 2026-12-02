@@ -15,6 +15,7 @@ use actix_web_lab::{
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 use tracing::Instrument;
+use telegram::UserId;
 
 use crate::{
     bot::{BotError, InternalError}, database::{BanReason, BannedSticker, Sticker, StickerSet}, services::Services, sticker::{
@@ -119,7 +120,7 @@ async fn get_tags(data: Data<AppState>,
 #[derive(Deserialize)]
 pub struct CreatorQuery {
     #[serde(rename = "userId")]
-    user_id: i64
+    user_id: UserId
 }
 
 

@@ -1,3 +1,4 @@
+use telegram::UserId;
 use diesel::delete;
 use diesel::dsl::count_star;
 use diesel::dsl::exists;
@@ -34,7 +35,7 @@ impl Database {
         files: Vec<StickerFileId>,
         add: Vec<String>,
         remove: Vec<String>,
-        user: i64,
+        user: UserId,
     ) -> Result<usize, DatabaseError> {
         let min_votes = self.public_tag_min_votes;
         self.exec(move |conn| {
@@ -56,11 +57,10 @@ impl Database {
                     }
                     changed.push(file.to_string());
                     for (tag, voter) in before.keys().filter(|key| !after.contains_key(key)) {
-                        sql_query("DELETE FROM sticker_file_tag_vote WHERE sticker_file_id = ?1 AND tag = ?2 AND user_id IS ?3")
-                            .bind::<Text, _>(file)
-                            .bind::<Text, _>(tag)
-                            .bind::<Nullable<BigInt>, _>(voter)
-                            .execute(conn)?;
+                        diesel::delete(sticker_file_tag_vote::table.filter(
+                            sticker_file_tag_vote::sticker_file_id.eq(file).and(sticker_file_tag_vote::tag.eq(tag)).and(sticker_file_tag_vote::user_id.is(voter)),
+                        ))
+                        .execute(conn)?;
                     }
                     for ((tag, voter), vote) in after.iter().filter(|(key, vote)| before.get(key) != Some(vote)) {
                         sql_query(
@@ -89,7 +89,7 @@ impl Database {
         set_id: &StickerSetId,
         add: Vec<String>,
         remove: Vec<String>,
-        user: i64,
+        user: UserId,
     ) -> Result<usize, DatabaseError> {
         let set_id = set_id.to_string();
         let files = self
@@ -109,7 +109,7 @@ impl Database {
     }
 
     #[tracing::instrument(skip(self), err(Debug))]
-    pub async fn get_user_tag_view(&self, file: &StickerFileId, user: i64) -> Result<Vec<String>, DatabaseError> {
+    pub async fn get_user_tag_view(&self, file: &StickerFileId, user: UserId) -> Result<Vec<String>, DatabaseError> {
         let file = file.clone();
         let min_votes = self.public_tag_min_votes;
         self.exec(move |conn| {
@@ -153,7 +153,7 @@ impl Database {
     #[tracing::instrument(skip(self), err(Debug))]
     pub async fn get_all_sticker_set_tag_counts_by_owner_id(
         &self,
-        owner_id: i64,
+        owner_id: UserId,
     ) -> Result<Vec<(String, i64)>, DatabaseError> {
         self.exec(move |conn| {
             tag_counts(
@@ -270,28 +270,19 @@ fn load_votes(conn: &mut SqliteConnection, file: &StickerFileId) -> QueryResult<
     Ok(sticker_file_tag_vote::table
         .filter(sticker_file_tag_vote::sticker_file_id.eq(file))
         .select((sticker_file_tag_vote::tag, sticker_file_tag_vote::user_id, sticker_file_tag_vote::vote))
-        .load::<(String, Option<i64>, i64)>(conn)?
+        .load::<(String, Option<UserId>, i64)>(conn)?
         .into_iter()
         .map(|(tag, user, vote)| ((tag, user), vote))
         .collect())
 }
 
-#[derive(QueryableByName)]
-struct ClosureRow {
-    #[diesel(sql_type = Text)]
-    tag: String,
-    #[diesel(sql_type = Text)]
-    implied: String,
-}
-
 fn load_closure<'a>(conn: &mut SqliteConnection, tags: impl Iterator<Item = &'a String>) -> QueryResult<Closure> {
-    let tags = serde_json::to_string(&tags.collect_vec()).unwrap_or_default();
     let mut closure = Closure::new();
-    for row in sql_query("SELECT tag, implied FROM tag_closure WHERE tag != implied AND tag IN (SELECT value FROM json_each(?1))")
-        .bind::<Text, _>(tags)
-        .load::<ClosureRow>(conn)?
+    for (tag, implied) in tag_closure::table
+        .filter(tag_closure::tag.ne(tag_closure::implied).and(tag_closure::tag.eq_any(tags)))
+        .load::<(String, String)>(conn)?
     {
-        closure.entry(row.tag).or_default().insert(row.implied);
+        closure.entry(tag).or_default().insert(implied);
     }
     Ok(closure)
 }

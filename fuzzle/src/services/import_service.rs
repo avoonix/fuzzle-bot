@@ -4,7 +4,7 @@ use std::{collections::HashSet, sync::Arc};
 use chrono::{NaiveDateTime, TimeDelta};
 use itertools::Itertools;
 use regex::Regex;
-use teloxide::types::UserId;
+use telegram::{TelegramFileId, UserId};
 use tokio::task;
 use search::{
     Collection,
@@ -82,17 +82,26 @@ impl<E: Env> ImportService<E> {
         user_id: Option<UserId>,
         telegram_pack_id: Option<i64>,
     ) -> Result<(), DatabaseError> {
-        let user_id = user_id.map(|id| id.0 as i64);
         self.database
             .queue_job(JobKind::Fetch, set_id.to_string(), "", priority, user_id, telegram_pack_id, self.now())
             .await
     }
 
-    async fn queue_embed(&self, file_id: &StickerFileId, model: &'static EmbeddingModel, priority: Priority, user_id: Option<i64>) -> Result<(), DatabaseError> {
+    async fn queue_embed(&self, file_id: &StickerFileId, model: &'static EmbeddingModel, priority: Priority, user_id: Option<UserId>) -> Result<(), DatabaseError> {
         self.database.queue_job(JobKind::Embed, file_id.to_string(), model.id, priority, user_id, None, self.now()).await
     }
 
-    async fn queue_embeds(&self, file_id: &StickerFileId, priority: Priority, user_id: Option<i64>) -> Result<(), DatabaseError> {
+    pub async fn has_similarity_vector_or_queue(&self, file_id: &StickerFileId, user_id: UserId) -> Result<bool, InternalError> {
+        let model = &embedding_models::SIMILARITY_PREVIEW;
+        let file = file_id.to_string();
+        if self.edge.index().run(false, move |edge| edge.has_vector(Collection::Stickers, &file, model)).await? {
+            return Ok(true);
+        }
+        self.queue_embed(file_id, model, Priority::Person, Some(user_id)).await?;
+        Ok(false)
+    }
+
+    async fn queue_embeds(&self, file_id: &StickerFileId, priority: Priority, user_id: Option<UserId>) -> Result<(), DatabaseError> {
         for model in embedding_models::ACTIVE {
             self.queue_embed(file_id, model, priority, user_id).await?;
         }
@@ -148,7 +157,7 @@ impl<E: Env> ImportService<E> {
         for kind in JobKind::ALL {
             let name = kind.label();
             for priority in 1..=4 {
-                let count = counts.iter().find(|c| c.0 == kind as i32 && c.1 == priority).map_or(0, |c| c.2);
+                let count = counts.iter().find(|c| c.0 == kind as i64 && c.1 == priority).map_or(0, |c| c.2);
                 metrics::gauge!("fuzzle_jobs_waiting", "kind" => name, "priority" => priority.to_string()).set(count as f64);
             }
         }
@@ -250,7 +259,7 @@ impl<E: Env> ImportService<E> {
 
         self.database.upsert_sticker_set_with_title(&set_id, &set.title, job.user_id).await?;
 
-        if self.database.get_sticker_set_by_id(&set_id).await?.is_some_and(|set| set.created_by_user_id.is_none()) {
+        if self.database.get_sticker_set_by_id(&set_id).await?.is_some_and(|set| set.telegram_pack_id.is_none()) {
             // TODO: also periodically check if the owner is still the same (one user could delete a pack and another could create a new one with the same name)
             let numeric_set_id = match job.telegram_pack_id {
                 Some(id) => Some(id),
@@ -259,6 +268,7 @@ impl<E: Env> ImportService<E> {
             if let Some(telegram_pack_id) = numeric_set_id {
                 let creator_id = decode_sticker_set_id(telegram_pack_id)?.owner_id;
                 self.database.upsert_sticker_set_with_creator(&set_id, creator_id, job.user_id).await?;
+                self.database.set_telegram_pack_id(&set_id, telegram_pack_id).await?;
             }
         }
 
@@ -287,7 +297,7 @@ impl<E: Env> ImportService<E> {
             }
             if s.file_id != saved.telegram_file_identifier || emoji != saved.emoji {
                 // TODO: might be updated too frequently
-                self.database.update_sticker(saved.id.clone(), StickerFileId::from(&s.file_id), emoji).await?;
+                self.database.update_sticker(saved.id.clone(), s.file_id.clone(), emoji).await?;
                 self.database.set_file_unavailable(saved.sticker_file_id.to_string(), false).await?;
             }
             let files = self.database.get_sticker_files_by_ids(&[saved.sticker_file_id.clone()]).await?;
@@ -347,15 +357,15 @@ impl<E: Env> ImportService<E> {
     //        5. queue the whole set for crawling
     //        6. (bonus) if an error happens, still crawl the rest of the pack (some stickers don't load), and inform an admin about the error
 
-    #[tracing::instrument(skip(self, sticker), fields(sticker_unique_id = sticker.file.unique_id))]
+    #[tracing::instrument(skip(self, sticker), fields(sticker_unique_id = sticker.file_unique_id))]
     pub async fn import_individual_sticker_and_queue_set(
         &self,
-        sticker: teloxide::types::Sticker,
+        sticker: telegram::Sticker,
         added_by_user_id: UserId,
     ) -> Result<(), BotError> {
         // TODO: should be internal error
         let set_id = sticker.set_name.clone().ok_or(UserError::StickerNotPartOfSet)?.into();
-        let sticker_id = StickerId::from(&sticker.file.unique_id);
+        let sticker_id = StickerId::from(&sticker.file_unique_id);
 
         if !sticker.is_regular() {
             return Err(UserError::UnsupportedStickerType.into());
@@ -371,7 +381,7 @@ impl<E: Env> ImportService<E> {
         }
 
         // sticker is not in database; ensure that the set exists before inserting the sticker
-        self.database.upsert_sticker_set(&set_id, Some(added_by_user_id.0 as i64)).await?;
+        self.database.upsert_sticker_set(&set_id, Some(added_by_user_id)).await?;
         tracing::info!("sticker not in database");
 
         if self.database.is_sticker_banned(&sticker_id).await? {
@@ -382,8 +392,8 @@ impl<E: Env> ImportService<E> {
             return Ok(());
         }
 
-        let file_id = self.save_sticker(&own_sticker(&sticker), &set_id).await?;
-        self.queue_embeds(&file_id, Priority::Person, Some(added_by_user_id.0 as i64)).await?;
+        let file_id = self.save_sticker(&sticker, &set_id).await?;
+        self.queue_embeds(&file_id, Priority::Person, Some(added_by_user_id)).await?;
         self.queue_fetch(&set_id, Priority::Person, Some(added_by_user_id), None).await?;
         Ok(())
     }
@@ -411,7 +421,7 @@ impl<E: Env> ImportService<E> {
         self.database
             .create_sticker(
                 &sticker.file_unique_id.clone().into(),
-                &StickerFileId::from(sticker.file_id.clone()),
+                &sticker.file_id,
                 emoji,
                 set_name,
                 &canonical_file_hash,
@@ -530,7 +540,7 @@ impl<E: Env> ImportService<E> {
         Ok(())
     }
 
-    async fn download_for_embedding(&self, source: Option<String>) -> Result<Option<Vec<u8>>, InternalError> {
+    async fn download_for_embedding(&self, source: Option<TelegramFileId>) -> Result<Option<Vec<u8>>, InternalError> {
         let Some(source) = source else { return Ok(None) };
         match fetch_sticker_file(source, &self.telegram).await {
             Err(InternalError::Telegram(e)) if e.is_wrong_file_id() => Ok(None),
@@ -548,15 +558,15 @@ impl<E: Env> ImportService<E> {
     async fn download_and_embed(
         &self,
         sticker_type: StickerType,
-        telegram_file_identifier: &str,
-        thumbnail_file_id: &Option<String>,
+        telegram_file_identifier: &TelegramFileId,
+        thumbnail_file_id: &Option<TelegramFileId>,
     ) -> Result<Vec<f32>, InternalError> {
         let source = if sticker_type == StickerType::Static {
-            telegram_file_identifier.to_owned()
+            telegram_file_identifier.clone()
         } else {
             thumbnail_file_id
                 .clone()
-                .ok_or_else(|| anyhow::anyhow!("no thumbnail for {telegram_file_identifier}, needed for the embedding"))?
+                .ok_or_else(|| anyhow::anyhow!("no thumbnail for {}, needed for the embedding", telegram_file_identifier.0))?
         };
         let (buf, _) = fetch_sticker_file(source, &self.telegram).await?;
         Ok(self.embed_image(buf).await?.1)
@@ -648,7 +658,7 @@ impl<E: Env> ImportService<E> {
     pub async fn unban_sticker_set(&self, set_id: &StickerSetId) -> Result<(), DatabaseError> {
         let original_adder = self.database.unban_set(set_id).await?;
         self.database.upsert_sticker_set(set_id, original_adder).await?;
-        self.queue_fetch(set_id, Priority::Person, original_adder.map(|id| UserId(id as u64)), None).await
+        self.queue_fetch(set_id, Priority::Person, original_adder, None).await
     }
 
     /// ban a sticker that already exists in the database
@@ -707,16 +717,5 @@ impl<E: Env> ImportService<E> {
         }
         self.queue_fetch(&set_id, Priority::Person, None, None).await?;
         Ok(())
-    }
-}
-
-fn own_sticker(sticker: &teloxide::types::Sticker) -> telegram::Sticker {
-    telegram::Sticker {
-        file_id: sticker.file.id.clone(),
-        file_unique_id: sticker.file.unique_id.clone(),
-        is_animated: sticker.format == teloxide::types::StickerFormat::Animated,
-        is_video: sticker.format == teloxide::types::StickerFormat::Video,
-        thumbnail: sticker.thumb.as_ref().map(|thumb| telegram::PhotoSize { file_id: thumb.file.id.clone() }),
-        emoji: sticker.emoji.clone(),
     }
 }

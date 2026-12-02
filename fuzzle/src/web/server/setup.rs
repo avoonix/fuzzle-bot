@@ -6,7 +6,7 @@ use crate::services::Services;
 use crate::web::shared::AppState;
 
 use crate::{
-    background_tasks::{TagManagerService, LiftService}, bot::Bot, database::Database, qdrant::VectorDatabase, web::server::page, Config
+    background_tasks::{TagManagerService, LiftService}, database::Database, qdrant::VectorDatabase, web::server::page, Config
 };
 
 use super::service;
@@ -15,7 +15,6 @@ pub fn setup_public_server(
     config: Arc<Config>,
     database: Database,
     tag_manager: TagManagerService,
-    bot: Bot,
     lift_service: LiftService,
     // tag_worker: TagWorker,
     vector_db: VectorDatabase,
@@ -31,7 +30,6 @@ pub fn setup_public_server(
                     config: config.clone(),
                     database: database.clone(),
                     tag_manager: tag_manager.clone(),
-                    bot: bot.clone(),
                     lift_service: lift_service.clone(),
                     // tag_worker: tag_worker.clone(),
                     vector_db: vector_db.clone(),

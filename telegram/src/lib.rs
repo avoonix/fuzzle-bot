@@ -1,4 +1,6 @@
+mod ids;
 mod types;
+mod update;
 
 use std::{
     collections::HashMap,
@@ -10,10 +12,12 @@ use std::{
 
 use bytes::Bytes;
 use chrono::{DateTime, TimeDelta, Utc};
-use env::{Body, Clock, Env, Request, Transport, TransportError};
+use env::{Body, Clock, Env, Request, Rng, Transport, TransportError};
 use serde::{Deserialize, Serialize, de::DeserializeOwned, de::IgnoredAny};
 
+pub use ids::*;
 pub use types::*;
+pub use update::*;
 
 const RETRIES: usize = 3;
 
@@ -33,6 +37,8 @@ pub enum Error {
     },
     #[error("file download answered {0}")]
     Download(u16),
+    #[error("{method} failed: request too large")]
+    TooLarge { method: &'static str },
 }
 
 impl Error {
@@ -58,7 +64,15 @@ pub trait Method: Serialize + Send + Sync {
     const NAME: &'static str;
     type Response: DeserializeOwned + Send;
 
-    fn limited_chat(&self) -> Option<i64> {
+    fn limited_chat(&self) -> Option<ChatId> {
+        None
+    }
+
+    fn document(&self) -> Option<&InputFile> {
+        None
+    }
+
+    fn timeout(&self) -> Option<Duration> {
         None
     }
 }
@@ -96,7 +110,7 @@ impl<E: Env> Client<E> {
 
     pub async fn call<M: Method>(&self, method: &M) -> Result<M::Response, Error> {
         let json_error = |source| Error::Json { method: M::NAME, source };
-        let body = Bytes::from(serde_json::to_vec(method).map_err(json_error)?);
+        let body = self.body(method).map_err(json_error)?;
         if let Some(chat) = method.limited_chat() {
             let now = self.env.clock().now();
             let at = self.limiter.lock().unwrap_or_else(std::sync::PoisonError::into_inner).reserve(chat, now);
@@ -109,10 +123,14 @@ impl<E: Env> Client<E> {
         let mut attempt = 0;
         loop {
             let request = Request {
-                body: Some(Body::json(body.clone())),
+                body: Some(body.clone()),
+                timeout: method.timeout(),
                 ..Request::get(format!("{}/{}", self.url, M::NAME))
             };
             let response = self.env.transport().send(request).await?;
+            if response.status == 413 {
+                return Err(Error::TooLarge { method: M::NAME });
+            }
             let response: ApiResponse<M::Response> = serde_json::from_slice(&response.body).map_err(json_error)?;
             if response.ok
                 && let Some(result) = response.result
@@ -134,6 +152,25 @@ impl<E: Env> Client<E> {
         }
     }
 
+    fn body<M: Method>(&self, method: &M) -> Result<Body, serde_json::Error> {
+        let Some(file) = method.document() else {
+            return Ok(Body::json(serde_json::to_vec(method)?.into()));
+        };
+        let boundary = format!("{:016x}{:016x}", self.env.rng().next_u64(), self.env.rng().next_u64());
+        let mut bytes = vec![];
+        for (name, value) in serde_json::to_value(method)?.as_object().into_iter().flatten() {
+            let value = value.as_str().map_or_else(|| value.to_string(), str::to_owned);
+            bytes.extend(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n").as_bytes());
+        }
+        bytes.extend(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"document\"; filename=\"{}\"\r\n\r\n", file.name).as_bytes());
+        bytes.extend(&file.bytes);
+        bytes.extend(format!("\r\n--{boundary}--\r\n").as_bytes());
+        Ok(Body {
+            content_type: format!("multipart/form-data; boundary={boundary}"),
+            bytes: bytes.into(),
+        })
+    }
+
     pub async fn download(&self, file_path: &str) -> Result<Bytes, Error> {
         let response = self.env.transport().send(Request::get(format!("{}/{file_path}", self.file_url))).await?;
         if response.status != 200 {
@@ -146,11 +183,23 @@ impl<E: Env> Client<E> {
         self.prepare(GetStickerSet { name: name.into() })
     }
 
-    pub fn get_file(&self, file_id: impl Into<String>) -> Call<'_, E, GetFile> {
-        self.prepare(GetFile { file_id: file_id.into() })
+    pub fn get_file(&self, file_id: TelegramFileId) -> Call<'_, E, GetFile> {
+        self.prepare(GetFile { file_id })
     }
 
-    pub fn send_message(&self, chat_id: i64, text: impl Into<String>) -> Call<'_, E, SendMessage> {
+    pub fn get_updates(&self, offset: i64, timeout: u32) -> Call<'_, E, GetUpdates> {
+        self.prepare(GetUpdates {
+            offset,
+            timeout,
+            allowed_updates: &["message", "callback_query", "inline_query", "chosen_inline_result"],
+        })
+    }
+
+    pub fn delete_webhook(&self) -> Call<'_, E, DeleteWebhook> {
+        self.prepare(DeleteWebhook {})
+    }
+
+    pub fn send_message(&self, chat_id: ChatId, text: impl Into<String>) -> Call<'_, E, SendMessage> {
         self.prepare(SendMessage {
             chat_id,
             text: text.into(),
@@ -160,15 +209,25 @@ impl<E: Env> Client<E> {
         })
     }
 
-    pub fn send_sticker(&self, chat_id: i64, sticker: impl Into<String>) -> Call<'_, E, SendSticker> {
+    pub fn send_document(&self, chat_id: ChatId, document: InputFile, caption: Option<String>) -> Call<'_, E, SendDocument> {
+        self.prepare(SendDocument {
+            chat_id,
+            document,
+            caption,
+            parse_mode: "MarkdownV2",
+            disable_content_type_detection: None,
+        })
+    }
+
+    pub fn send_sticker(&self, chat_id: ChatId, sticker: TelegramFileId) -> Call<'_, E, SendSticker> {
         self.prepare(SendSticker {
             chat_id,
-            sticker: sticker.into(),
+            sticker,
             options: SendOptions::default(),
         })
     }
 
-    pub fn edit_message_text(&self, chat_id: i64, message_id: i32, text: impl Into<String>) -> Call<'_, E, EditMessageText> {
+    pub fn edit_message_text(&self, chat_id: ChatId, message_id: MessageId, text: impl Into<String>) -> Call<'_, E, EditMessageText> {
         self.prepare(EditMessageText {
             chat_id,
             message_id,
@@ -179,7 +238,7 @@ impl<E: Env> Client<E> {
         })
     }
 
-    pub fn edit_message_reply_markup(&self, chat_id: i64, message_id: i32, reply_markup: InlineKeyboardMarkup) -> Call<'_, E, EditMessageReplyMarkup> {
+    pub fn edit_message_reply_markup(&self, chat_id: ChatId, message_id: MessageId, reply_markup: InlineKeyboardMarkup) -> Call<'_, E, EditMessageReplyMarkup> {
         self.prepare(EditMessageReplyMarkup {
             chat_id,
             message_id,
@@ -195,6 +254,17 @@ impl<E: Env> Client<E> {
         })
     }
 
+    pub fn answer_inline_query(&self, inline_query_id: impl Into<String>, results: Vec<InlineQueryResult>) -> Call<'_, E, AnswerInlineQuery> {
+        self.prepare(AnswerInlineQuery {
+            inline_query_id: inline_query_id.into(),
+            results,
+            cache_time: None,
+            is_personal: None,
+            next_offset: None,
+            button: None,
+        })
+    }
+
     pub fn set_my_description(&self, description: impl Into<String>) -> Call<'_, E, SetMyDescription> {
         self.prepare(SetMyDescription { description: description.into() })
     }
@@ -205,7 +275,7 @@ impl<E: Env> Client<E> {
         })
     }
 
-    pub fn create_new_sticker_set(&self, user_id: u64, name: impl Into<String>, title: impl Into<String>, sticker: InputSticker) -> Call<'_, E, CreateNewStickerSet> {
+    pub fn create_new_sticker_set(&self, user_id: UserId, name: impl Into<String>, title: impl Into<String>, sticker: InputSticker) -> Call<'_, E, CreateNewStickerSet> {
         self.prepare(CreateNewStickerSet {
             user_id,
             name: name.into(),
@@ -214,12 +284,24 @@ impl<E: Env> Client<E> {
         })
     }
 
-    pub fn add_sticker_to_set(&self, user_id: u64, name: impl Into<String>, sticker: InputSticker) -> Call<'_, E, AddStickerToSet> {
+    pub fn add_sticker_to_set(&self, user_id: UserId, name: impl Into<String>, sticker: InputSticker) -> Call<'_, E, AddStickerToSet> {
         self.prepare(AddStickerToSet {
             user_id,
             name: name.into(),
             sticker,
         })
+    }
+
+    pub fn delete_sticker_from_set(&self, sticker: TelegramFileId) -> Call<'_, E, DeleteStickerFromSet> {
+        self.prepare(DeleteStickerFromSet { sticker })
+    }
+
+    pub fn set_my_commands(&self, commands: Vec<BotCommand>) -> Call<'_, E, SetMyCommands> {
+        self.prepare(SetMyCommands { commands, scope: None })
+    }
+
+    pub fn set_chat_menu_button(&self, menu_button: MenuButton) -> Call<'_, E, SetChatMenuButton> {
+        self.prepare(SetChatMenuButton { menu_button })
     }
 
     const fn prepare<M: Method>(&self, method: M) -> Call<'_, E, M> {
@@ -230,16 +312,16 @@ impl<E: Env> Client<E> {
 #[derive(Default)]
 struct Limiter {
     overall: DateTime<Utc>,
-    chats: HashMap<i64, DateTime<Utc>>,
+    chats: HashMap<ChatId, DateTime<Utc>>,
 }
 
 impl Limiter {
-    fn reserve(&mut self, chat: i64, now: DateTime<Utc>) -> DateTime<Utc> {
+    fn reserve(&mut self, chat: ChatId, now: DateTime<Utc>) -> DateTime<Utc> {
         self.chats.retain(|_, next| *next > now);
         let overall = now.max(self.overall);
         self.overall = overall + TimeDelta::milliseconds(1000 / 30);
         let at = overall.max(self.chats.get(&chat).copied().unwrap_or(now));
-        let per_chat = if chat < 0 { TimeDelta::seconds(3) } else { TimeDelta::seconds(1) };
+        let per_chat = if chat.0 < 0 { TimeDelta::seconds(3) } else { TimeDelta::seconds(1) };
         self.chats.insert(chat, at + per_chat);
         at
     }
@@ -261,14 +343,25 @@ impl<'a, E: Env, M: Method + 'a> IntoFuture for Call<'a, E, M> {
 
 #[derive(Debug, Default, Serialize)]
 pub struct SendOptions {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    reply_to_message_id: Option<i32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    allow_sending_without_reply: Option<bool>,
+    #[serde(skip_serializing_if = "ReplyParameters::is_unset")]
+    reply_parameters: ReplyParameters,
     #[serde(skip_serializing_if = "Option::is_none")]
     disable_notification: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reply_markup: Option<ReplyMarkup>,
+}
+
+#[derive(Debug, Default, Serialize)]
+struct ReplyParameters {
+    message_id: Option<MessageId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    allow_sending_without_reply: Option<bool>,
+}
+
+impl ReplyParameters {
+    const fn is_unset(&self) -> bool {
+        self.message_id.is_none()
+    }
 }
 
 pub trait SendRequest {
@@ -283,14 +376,14 @@ impl<E: Env, M: SendRequest> Call<'_, E, M> {
     }
 
     #[must_use]
-    pub fn reply_to_message_id(mut self, message_id: i32) -> Self {
-        self.method.options().reply_to_message_id = Some(message_id);
+    pub fn reply_to_message_id(mut self, message_id: MessageId) -> Self {
+        self.method.options().reply_parameters.message_id = Some(message_id);
         self
     }
 
     #[must_use]
     pub fn allow_sending_without_reply(mut self, allow: bool) -> Self {
-        self.method.options().allow_sending_without_reply = Some(allow);
+        self.method.options().reply_parameters.allow_sending_without_reply = Some(allow);
         self
     }
 
@@ -308,7 +401,7 @@ pub struct LinkPreviewOptions {
 
 #[derive(Debug, Serialize)]
 pub struct SendMessage {
-    pub chat_id: i64,
+    pub chat_id: ChatId,
     pub text: String,
     parse_mode: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -327,7 +420,7 @@ impl Method for SendMessage {
     const NAME: &'static str = "sendMessage";
     type Response = Message;
 
-    fn limited_chat(&self) -> Option<i64> {
+    fn limited_chat(&self) -> Option<ChatId> {
         Some(self.chat_id)
     }
 }
@@ -340,10 +433,49 @@ impl<E: Env> Call<'_, E, SendMessage> {
     }
 }
 
+#[derive(Debug)]
+pub struct InputFile {
+    pub name: String,
+    pub bytes: Bytes,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SendDocument {
+    pub chat_id: ChatId,
+    #[serde(skip)]
+    pub document: InputFile,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    caption: Option<String>,
+    parse_mode: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    disable_content_type_detection: Option<bool>,
+}
+
+impl Method for SendDocument {
+    const NAME: &'static str = "sendDocument";
+    type Response = IgnoredAny;
+
+    fn limited_chat(&self) -> Option<ChatId> {
+        Some(self.chat_id)
+    }
+
+    fn document(&self) -> Option<&InputFile> {
+        Some(&self.document)
+    }
+}
+
+impl<E: Env> Call<'_, E, SendDocument> {
+    #[must_use]
+    pub const fn disable_content_type_detection(mut self) -> Self {
+        self.method.disable_content_type_detection = Some(true);
+        self
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct SendSticker {
-    pub chat_id: i64,
-    pub sticker: String,
+    pub chat_id: ChatId,
+    pub sticker: TelegramFileId,
     #[serde(flatten)]
     pub options: SendOptions,
 }
@@ -358,15 +490,15 @@ impl Method for SendSticker {
     const NAME: &'static str = "sendSticker";
     type Response = Message;
 
-    fn limited_chat(&self) -> Option<i64> {
+    fn limited_chat(&self) -> Option<ChatId> {
         Some(self.chat_id)
     }
 }
 
 #[derive(Debug, Serialize)]
 pub struct EditMessageText {
-    pub chat_id: i64,
-    pub message_id: i32,
+    pub chat_id: ChatId,
+    pub message_id: MessageId,
     pub text: String,
     parse_mode: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -396,8 +528,8 @@ impl<E: Env> Call<'_, E, EditMessageText> {
 
 #[derive(Debug, Serialize)]
 pub struct EditMessageReplyMarkup {
-    pub chat_id: i64,
-    pub message_id: i32,
+    pub chat_id: ChatId,
+    pub message_id: MessageId,
     pub reply_markup: InlineKeyboardMarkup,
 }
 
@@ -435,6 +567,60 @@ impl<E: Env> Call<'_, E, AnswerCallbackQuery> {
 }
 
 #[derive(Debug, Serialize)]
+pub struct InlineQueryResultsButton {
+    text: String,
+    start_parameter: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AnswerInlineQuery {
+    pub inline_query_id: String,
+    pub results: Vec<InlineQueryResult>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_time: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    is_personal: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_offset: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    button: Option<InlineQueryResultsButton>,
+}
+
+impl Method for AnswerInlineQuery {
+    const NAME: &'static str = "answerInlineQuery";
+    type Response = IgnoredAny;
+}
+
+impl<E: Env> Call<'_, E, AnswerInlineQuery> {
+    #[must_use]
+    pub const fn cache_time(mut self, seconds: u32) -> Self {
+        self.method.cache_time = Some(seconds);
+        self
+    }
+
+    #[must_use]
+    pub const fn is_personal(mut self, is_personal: bool) -> Self {
+        self.method.is_personal = Some(is_personal);
+        self
+    }
+
+    #[must_use]
+    pub fn next_offset(mut self, offset: impl Into<String>) -> Self {
+        self.method.next_offset = Some(offset.into());
+        self
+    }
+
+    #[must_use]
+    pub fn start_button(mut self, text: impl Into<String>, start_parameter: impl Into<String>) -> Self {
+        self.method.button = Some(InlineQueryResultsButton {
+            text: text.into(),
+            start_parameter: start_parameter.into(),
+        });
+        self
+    }
+}
+
+#[derive(Debug, Serialize)]
 pub struct GetStickerSet {
     pub name: String,
 }
@@ -446,12 +632,37 @@ impl Method for GetStickerSet {
 
 #[derive(Debug, Serialize)]
 pub struct GetFile {
-    pub file_id: String,
+    pub file_id: TelegramFileId,
 }
 
 impl Method for GetFile {
     const NAME: &'static str = "getFile";
     type Response = File;
+}
+
+/// updates stay raw, so one the bot can't parse doesn't hold up the others
+#[derive(Debug, Serialize)]
+pub struct GetUpdates {
+    offset: i64,
+    timeout: u32,
+    allowed_updates: &'static [&'static str],
+}
+
+impl Method for GetUpdates {
+    const NAME: &'static str = "getUpdates";
+    type Response = Vec<serde_json::Value>;
+
+    fn timeout(&self) -> Option<Duration> {
+        Some(Duration::from_secs(60))
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct DeleteWebhook {}
+
+impl Method for DeleteWebhook {
+    const NAME: &'static str = "deleteWebhook";
+    type Response = bool;
 }
 
 #[derive(Debug, Serialize)]
@@ -484,14 +695,14 @@ pub enum StickerFormat {
 
 #[derive(Debug, Serialize)]
 pub struct InputSticker {
-    sticker: String,
+    sticker: TelegramFileId,
     format: StickerFormat,
     emoji_list: Vec<String>,
     keywords: Vec<String>,
 }
 
 impl InputSticker {
-    pub fn new(sticker: impl Into<String>, format: StickerFormat, emoji: impl Into<String>, keywords: &[String]) -> Self {
+    pub fn new(sticker: TelegramFileId, format: StickerFormat, emoji: impl Into<String>, keywords: &[String]) -> Self {
         let mut len = 0;
         let keywords = keywords
             .iter()
@@ -502,7 +713,7 @@ impl InputSticker {
             .cloned()
             .collect();
         Self {
-            sticker: sticker.into(),
+            sticker,
             format,
             emoji_list: vec![emoji.into()],
             keywords,
@@ -512,7 +723,7 @@ impl InputSticker {
 
 #[derive(Debug, Serialize)]
 pub struct CreateNewStickerSet {
-    pub user_id: u64,
+    pub user_id: UserId,
     pub name: String,
     pub title: String,
     pub stickers: Vec<InputSticker>,
@@ -525,13 +736,71 @@ impl Method for CreateNewStickerSet {
 
 #[derive(Debug, Serialize)]
 pub struct AddStickerToSet {
-    pub user_id: u64,
+    pub user_id: UserId,
     pub name: String,
     pub sticker: InputSticker,
 }
 
 impl Method for AddStickerToSet {
     const NAME: &'static str = "addStickerToSet";
+    type Response = IgnoredAny;
+}
+
+#[derive(Debug, Serialize)]
+pub struct DeleteStickerFromSet {
+    pub sticker: TelegramFileId,
+}
+
+impl Method for DeleteStickerFromSet {
+    const NAME: &'static str = "deleteStickerFromSet";
+    type Response = IgnoredAny;
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BotCommand {
+    pub command: String,
+    pub description: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum BotCommandScope {
+    Chat { chat_id: ChatId },
+}
+
+#[derive(Debug, Serialize)]
+pub struct SetMyCommands {
+    pub commands: Vec<BotCommand>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scope: Option<BotCommandScope>,
+}
+
+impl Method for SetMyCommands {
+    const NAME: &'static str = "setMyCommands";
+    type Response = IgnoredAny;
+}
+
+impl<E: Env> Call<'_, E, SetMyCommands> {
+    #[must_use]
+    pub fn scope(mut self, scope: BotCommandScope) -> Self {
+        self.method.scope = Some(scope);
+        self
+    }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum MenuButton {
+    Commands,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SetChatMenuButton {
+    pub menu_button: MenuButton,
+}
+
+impl Method for SetChatMenuButton {
+    const NAME: &'static str = "setChatMenuButton";
     type Response = IgnoredAny;
 }
 

@@ -4,7 +4,8 @@ use chrono::NaiveDateTime;
 use crate::database::BatchExecute;
 use diesel::prelude::*;
 use crate::database::sql_query;
-use diesel::sql_types::{BigInt, Integer, Nullable, Text, Timestamp};
+use diesel::sql_types::Text;
+use crate::database::schema::{bot_state, e621_alias, e621_implication, e621_tag, sticker_file_tag_vote, tag, tag_alias, tag_closure};
 use itertools::Itertools;
 use num_traits::FromPrimitive;
 
@@ -32,18 +33,6 @@ pub struct TagSnapshot {
 }
 
 #[derive(QueryableByName)]
-struct SyncRow {
-    #[diesel(sql_type = Timestamp)]
-    checked_at: NaiveDateTime,
-    #[diesel(sql_type = Nullable<Text>)]
-    tags_checksum: Option<String>,
-    #[diesel(sql_type = Nullable<Text>)]
-    aliases_checksum: Option<String>,
-    #[diesel(sql_type = Nullable<Text>)]
-    implications_checksum: Option<String>,
-}
-
-#[derive(QueryableByName)]
 struct Pair {
     #[diesel(sql_type = Text)]
     a: String,
@@ -51,47 +40,19 @@ struct Pair {
     b: String,
 }
 
-#[derive(QueryableByName)]
-struct CategoryRow {
-    #[diesel(sql_type = Text)]
-    id: String,
-    #[diesel(sql_type = BigInt)]
-    category: i64,
-}
-
-#[derive(QueryableByName)]
-struct Name {
-    #[diesel(sql_type = Text)]
-    name: String,
-}
-
-#[derive(QueryableByName)]
-struct Count {
-    #[diesel(sql_type = BigInt)]
-    count: i64,
-}
-
 impl Database {
     #[tracing::instrument(skip(self), err(Debug))]
     pub async fn get_e621_sync(&self) -> Result<Option<(NaiveDateTime, E621Checksums)>, DatabaseError> {
         self.exec(|conn| {
-            let row: Option<SyncRow> = sql_query(
-                "SELECT e621_checked_at AS checked_at, e621_tags_checksum AS tags_checksum,
-                     e621_aliases_checksum AS aliases_checksum, e621_implications_checksum AS implications_checksum
-                 FROM bot_state WHERE e621_checked_at IS NOT NULL",
-            )
-            .get_result(conn)
-            .optional()?;
-            Ok(row.map(|r| {
-                (
-                    r.checked_at,
-                    E621Checksums {
-                        tags: r.tags_checksum,
-                        aliases: r.aliases_checksum,
-                        implications: r.implications_checksum,
-                    },
-                )
-            }))
+            let (checked_at, tags, aliases, implications): (Option<NaiveDateTime>, _, _, _) = bot_state::table
+                .select((
+                    bot_state::e621_checked_at,
+                    bot_state::e621_tags_checksum,
+                    bot_state::e621_aliases_checksum,
+                    bot_state::e621_implications_checksum,
+                ))
+                .first(conn)?;
+            Ok(checked_at.map(|checked_at| (checked_at, E621Checksums { tags, aliases, implications })))
         })
         .await
     }
@@ -99,9 +60,7 @@ impl Database {
     #[tracing::instrument(skip(self), err(Debug))]
     pub async fn set_e621_checked(&self, checked_at: NaiveDateTime) -> Result<(), DatabaseError> {
         self.exec(move |conn| {
-            sql_query("UPDATE bot_state SET e621_checked_at = ?1")
-            .bind::<Timestamp, _>(checked_at)
-            .execute(conn)?;
+            diesel::update(bot_state::table).set(bot_state::e621_checked_at.eq(checked_at)).execute(conn)?;
             Ok(())
         })
         .await
@@ -125,35 +84,27 @@ impl Database {
         let min_votes = self.public_tag_min_votes;
         self.exec(move |conn| {
             conn.immediate_transaction::<_, DatabaseError, _>(|conn| {
-                for (delete, insert, rows) in [
+                diesel::delete(e621_tag::table).execute(conn)?;
+                diesel::delete(e621_alias::table).execute(conn)?;
+                diesel::delete(e621_implication::table).execute(conn)?;
+                for (insert, rows) in [
                     (
-                        "DELETE FROM e621_tag",
                         "INSERT OR IGNORE INTO e621_tag (name, category, post_count) SELECT value ->> 0, value ->> 1, value ->> 2 FROM json_each(?1)",
                         &tag_rows,
                     ),
-                    (
-                        "DELETE FROM e621_alias",
-                        "INSERT OR IGNORE INTO e621_alias (alias, tag) SELECT value ->> 0, value ->> 1 FROM json_each(?1)",
-                        &aliases,
-                    ),
-                    (
-                        "DELETE FROM e621_implication",
-                        "INSERT OR IGNORE INTO e621_implication (tag, implied) SELECT value ->> 0, value ->> 1 FROM json_each(?1)",
-                        &implications,
-                    ),
+                    ("INSERT OR IGNORE INTO e621_alias (alias, tag) SELECT value ->> 0, value ->> 1 FROM json_each(?1)", &aliases),
+                    ("INSERT OR IGNORE INTO e621_implication (tag, implied) SELECT value ->> 0, value ->> 1 FROM json_each(?1)", &implications),
                 ] {
-                    sql_query(delete).execute(conn)?;
                     sql_query(insert).bind::<Text, _>(rows).execute(conn)?;
                 }
-                sql_query(
-                    "UPDATE bot_state SET e621_checked_at = ?1, e621_tags_checksum = ?2,
-                         e621_aliases_checksum = ?3, e621_implications_checksum = ?4",
-                )
-                .bind::<Timestamp, _>(checked_at)
-                .bind::<Nullable<Text>, _>(&checksums.tags)
-                .bind::<Nullable<Text>, _>(&checksums.aliases)
-                .bind::<Nullable<Text>, _>(&checksums.implications)
-                .execute(conn)?;
+                diesel::update(bot_state::table)
+                    .set((
+                        bot_state::e621_checked_at.eq(checked_at),
+                        bot_state::e621_tags_checksum.eq(&checksums.tags),
+                        bot_state::e621_aliases_checksum.eq(&checksums.aliases),
+                        bot_state::e621_implications_checksum.eq(&checksums.implications),
+                    ))
+                    .execute(conn)?;
                 Self::rebuild_tag_tables(conn, min_votes)
             })
         })
@@ -191,13 +142,11 @@ impl Database {
              INSERT INTO tag_closure (tag, implied) SELECT tag, implied FROM closure;"
         )?;
 
-        let renamed: Vec<String> = sql_query(
-            "SELECT DISTINCT sticker_file_id AS name FROM sticker_file_tag_vote WHERE tag IN (SELECT alias FROM tag_alias)",
-        )
-        .load::<Name>(conn)?
-        .into_iter()
-        .map(|row| row.name)
-        .collect();
+        let renamed: Vec<String> = sticker_file_tag_vote::table
+            .filter(sticker_file_tag_vote::tag.eq_any(tag_alias::table.select(tag_alias::alias)))
+            .select(sticker_file_tag_vote::sticker_file_id)
+            .distinct()
+            .load(conn)?;
         conn.batch_execute(
             "DELETE FROM tag_name_fts;
              INSERT INTO tag_name_fts (name, tag) SELECT id, id FROM tag UNION ALL SELECT alias, tag FROM tag_alias;
@@ -228,8 +177,7 @@ impl Database {
         let min_votes = self.public_tag_min_votes;
         self.exec(move |conn| {
             conn.immediate_transaction(|conn| {
-                let built: Count = sql_query("SELECT EXISTS (SELECT 1 FROM tag_closure) AS count").get_result(conn)?;
-                if built.count == 1 {
+                if diesel::select(diesel::dsl::exists(tag_closure::table.select(tag_closure::tag))).get_result(conn)? {
                     return Ok(false);
                 }
                 Self::rebuild_tag_tables(conn, min_votes)?;
@@ -242,18 +190,18 @@ impl Database {
     #[tracing::instrument(skip(self), err(Debug))]
     pub async fn load_tag_snapshot(&self) -> Result<TagSnapshot, DatabaseError> {
         self.exec(|conn| {
-            let categories: Vec<CategoryRow> = sql_query("SELECT id, category FROM tag").load(conn)?;
-            let closure: Vec<Pair> =
-                sql_query("SELECT tag AS a, implied AS b FROM tag_closure WHERE tag != implied ORDER BY tag, implied")
-                    .load(conn)?;
+            let categories: Vec<(String, i64)> = tag::table.select((tag::id, tag::category)).load(conn)?;
+            let closure: Vec<(String, String)> = tag_closure::table
+                .filter(tag_closure::tag.ne(tag_closure::implied))
+                .order_by((tag_closure::tag, tag_closure::implied))
+                .load(conn)?;
             let mut snapshot = TagSnapshot::default();
-            for row in categories {
-                let category = Category::from_i64(row.category).unwrap_or_default();
-                snapshot.categories.insert(row.id, category);
+            for (id, category) in categories {
+                snapshot.categories.insert(id, Category::from_i64(category).unwrap_or_default());
             }
-            for row in closure {
-                snapshot.implied_by.entry(row.b.clone()).or_default().push(row.a.clone());
-                snapshot.implications.entry(row.a).or_default().push(row.b);
+            for (tag, implied) in closure {
+                snapshot.implied_by.entry(implied.clone()).or_default().push(tag.clone());
+                snapshot.implications.entry(tag).or_default().push(implied);
             }
             Ok(snapshot)
         })

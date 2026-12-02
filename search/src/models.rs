@@ -55,6 +55,7 @@ pub const COLOR_HISTOGRAM: EmbeddingModel = EmbeddingModel {
 };
 
 pub const SIMILARITY_SEARCH: EmbeddingModel = CLIP_L;
+pub const SIMILARITY_PREVIEW: EmbeddingModel = SIGLIP2_SO400M;
 pub const FREE_TEXT_SEARCH: EmbeddingModel = CLIP_L;
 pub const BANS: EmbeddingModel = CLIP_L;
 pub const DUPLICATES: EmbeddingModel = CLIP_L;

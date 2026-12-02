@@ -6,14 +6,13 @@ use actix_web_lab::{
 };
 
 use crate::{
-    Config, background_tasks::{ TagManagerService, LiftService}, bot::Bot, database::Database, qdrant::VectorDatabase, services::Services, web::server::page
+    Config, background_tasks::{ TagManagerService, LiftService}, database::Database, qdrant::VectorDatabase, services::Services, web::server::page
 };
 
 pub struct AppState {
     pub config: Arc<Config>,
     pub database: Database,
     pub tag_manager: TagManagerService,
-    pub bot: Bot,
     pub lift_service: LiftService,
     // pub tag_worker: TagWorker,
     pub vector_db: VectorDatabase,

@@ -18,8 +18,8 @@ fn client(responses: &[&'static str]) -> (TestEnv, Client<TestEnv>) {
 async fn retries_after_429() {
     let (env, client) = client(&[TOO_MANY, TOO_MANY, SENT]);
     let start = env.clock().now();
-    let message = client.send_sticker(1, "file").await.unwrap();
-    assert_eq!(message.message_id, 7);
+    let message = client.send_sticker(ChatId(1), TelegramFileId("file".into())).await.unwrap();
+    assert_eq!(message.message_id, MessageId(7));
     assert_eq!(env.clock().now() - start, TimeDelta::seconds(10));
     assert_eq!(env.take_requests()[0].url, "https://api.test/bottoken/sendSticker");
 }
@@ -27,7 +27,7 @@ async fn retries_after_429() {
 #[tokio::test]
 async fn gives_up_after_three_retries() {
     let (_, client) = client(&[TOO_MANY; 4]);
-    let error = client.send_sticker(1, "file").await.unwrap_err();
+    let error = client.send_sticker(ChatId(1), TelegramFileId("file".into())).await.unwrap_err();
     assert_eq!(error.to_string(), "sendSticker failed: Too Many Requests: retry after 5");
 }
 
@@ -36,12 +36,12 @@ fn limiter_spaces_messages() {
     let mut limiter = Limiter::default();
     let now = DateTime::<Utc>::default() + TimeDelta::days(1);
     let ms = TimeDelta::milliseconds;
-    assert_eq!(limiter.reserve(1, now), now);
-    assert_eq!(limiter.reserve(1, now), now + ms(1000));
-    assert_eq!(limiter.reserve(2, now), now + ms(66));
-    assert_eq!(limiter.reserve(-5, now), now + ms(99));
-    assert_eq!(limiter.reserve(-5, now), now + ms(3099));
-    assert_eq!(limiter.reserve(1, now + ms(5000)), now + ms(5000));
+    assert_eq!(limiter.reserve(ChatId(1), now), now);
+    assert_eq!(limiter.reserve(ChatId(1), now), now + ms(1000));
+    assert_eq!(limiter.reserve(ChatId(2), now), now + ms(66));
+    assert_eq!(limiter.reserve(ChatId(-5), now), now + ms(99));
+    assert_eq!(limiter.reserve(ChatId(-5), now), now + ms(3099));
+    assert_eq!(limiter.reserve(ChatId(1), now + ms(5000)), now + ms(5000));
 }
 
 #[tokio::test]
@@ -54,8 +54,8 @@ async fn reads_sticker_sets_and_downloads_files() {
     env.respond(200, "abc");
     let set = client.get_sticker_set("Foxes").await.unwrap();
     assert!(set.is_regular() && !set.stickers[0].is_raster());
-    assert_eq!(set.stickers[0].thumbnail.as_ref().unwrap().file_id, "t1");
-    let file = client.get_file("f1").await.unwrap();
+    assert_eq!(set.stickers[0].thumbnail.as_ref().unwrap().file_id.0, "t1");
+    let file = client.get_file(TelegramFileId("f1".into())).await.unwrap();
     assert_eq!(&client.download(file.file_path.as_deref().unwrap()).await.unwrap()[..], b"abc");
     let urls: Vec<String> = env.take_requests().into_iter().map(|r| r.url).collect();
     assert_eq!(urls[2], "https://api.test/file/bottoken/stickers/file_0.webm");
@@ -68,15 +68,15 @@ async fn tells_invalid_sets_and_files() {
         r#"{"ok":false,"error_code":400,"description":"Bad Request: wrong file_id or the file is temporarily unavailable"}"#,
     ]);
     assert!(client.get_sticker_set("Gone").await.unwrap_err().is_sticker_set_invalid());
-    assert!(client.get_file("broken").await.unwrap_err().is_wrong_file_id());
+    assert!(client.get_file(TelegramFileId("broken".into())).await.unwrap_err().is_wrong_file_id());
 }
 
 #[tokio::test]
 async fn cuts_sticker_keywords_at_64_characters() {
     let (env, client) = client(&[r#"{"ok":true,"result":true}"#]);
     let keywords = vec!["a".repeat(30), "b".repeat(30), "c".repeat(30)];
-    let sticker = InputSticker::new("f1", StickerFormat::Video, "🦊", &keywords);
-    client.create_new_sticker_set(5, "foxes_by_bot", "Foxes", sticker).await.unwrap();
+    let sticker = InputSticker::new(TelegramFileId("f1".into()), StickerFormat::Video, "🦊", &keywords);
+    client.create_new_sticker_set(UserId::try_from(5).unwrap(), "foxes_by_bot", "Foxes", sticker).await.unwrap();
     let body: serde_json::Value = serde_json::from_slice(&env.take_requests()[0].body.as_ref().unwrap().bytes).unwrap();
     assert_eq!(
         body,
