@@ -5,6 +5,7 @@ members = [
     "env",
     "e621",
     "telegram",
+    "search",
 ]
 resolver = "3"
 

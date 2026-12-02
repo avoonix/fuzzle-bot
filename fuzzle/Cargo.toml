@@ -126,6 +126,7 @@ env = { path = "../env" }
 bytes = "1"
 e621 = { path = "../e621" }
 telegram = { path = "../telegram" }
+search = { path = "../search" }
 config = { version = "0.15.19", default-features = false, features = ["json"] }
 enum-primitive-derive = "0.3.0"
 num-traits = "0.2.19"

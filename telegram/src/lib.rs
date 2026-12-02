@@ -195,6 +195,33 @@ impl<E: Env> Client<E> {
         })
     }
 
+    pub fn set_my_description(&self, description: impl Into<String>) -> Call<'_, E, SetMyDescription> {
+        self.prepare(SetMyDescription { description: description.into() })
+    }
+
+    pub fn set_my_short_description(&self, short_description: impl Into<String>) -> Call<'_, E, SetMyShortDescription> {
+        self.prepare(SetMyShortDescription {
+            short_description: short_description.into(),
+        })
+    }
+
+    pub fn create_new_sticker_set(&self, user_id: u64, name: impl Into<String>, title: impl Into<String>, sticker: InputSticker) -> Call<'_, E, CreateNewStickerSet> {
+        self.prepare(CreateNewStickerSet {
+            user_id,
+            name: name.into(),
+            title: title.into(),
+            stickers: vec![sticker],
+        })
+    }
+
+    pub fn add_sticker_to_set(&self, user_id: u64, name: impl Into<String>, sticker: InputSticker) -> Call<'_, E, AddStickerToSet> {
+        self.prepare(AddStickerToSet {
+            user_id,
+            name: name.into(),
+            sticker,
+        })
+    }
+
     const fn prepare<M: Method>(&self, method: M) -> Call<'_, E, M> {
         Call { client: self, method }
     }
@@ -425,6 +452,87 @@ pub struct GetFile {
 impl Method for GetFile {
     const NAME: &'static str = "getFile";
     type Response = File;
+}
+
+#[derive(Debug, Serialize)]
+pub struct SetMyDescription {
+    pub description: String,
+}
+
+impl Method for SetMyDescription {
+    const NAME: &'static str = "setMyDescription";
+    type Response = IgnoredAny;
+}
+
+#[derive(Debug, Serialize)]
+pub struct SetMyShortDescription {
+    pub short_description: String,
+}
+
+impl Method for SetMyShortDescription {
+    const NAME: &'static str = "setMyShortDescription";
+    type Response = IgnoredAny;
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StickerFormat {
+    Static,
+    Animated,
+    Video,
+}
+
+#[derive(Debug, Serialize)]
+pub struct InputSticker {
+    sticker: String,
+    format: StickerFormat,
+    emoji_list: Vec<String>,
+    keywords: Vec<String>,
+}
+
+impl InputSticker {
+    pub fn new(sticker: impl Into<String>, format: StickerFormat, emoji: impl Into<String>, keywords: &[String]) -> Self {
+        let mut len = 0;
+        let keywords = keywords
+            .iter()
+            .take_while(|keyword| {
+                len += keyword.len();
+                len < 64 // maximum combined keyword length
+            })
+            .cloned()
+            .collect();
+        Self {
+            sticker: sticker.into(),
+            format,
+            emoji_list: vec![emoji.into()],
+            keywords,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct CreateNewStickerSet {
+    pub user_id: u64,
+    pub name: String,
+    pub title: String,
+    pub stickers: Vec<InputSticker>,
+}
+
+impl Method for CreateNewStickerSet {
+    const NAME: &'static str = "createNewStickerSet";
+    type Response = IgnoredAny;
+}
+
+#[derive(Debug, Serialize)]
+pub struct AddStickerToSet {
+    pub user_id: u64,
+    pub name: String,
+    pub sticker: InputSticker,
+}
+
+impl Method for AddStickerToSet {
+    const NAME: &'static str = "addStickerToSet";
+    type Response = IgnoredAny;
 }
 
 #[cfg(test)]

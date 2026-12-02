@@ -1,18 +1,19 @@
 use base64::{engine::general_purpose, Engine};
 use diesel::{
-    delete, dsl::{count_star, now, sql}, insert_into, prelude::*, sql_query, sql_types::{BigInt, Nullable, Text}, update, upsert::excluded
+    delete, dsl::{count_star, now}, insert_into, prelude::*, sql_types::{BigInt, Nullable, Text}, update, upsert::excluded
 };
 use itertools::Itertools;
 use tracing::warn;
 
 use crate::{
     database::{
-        BanReason, BannedSticker, MergeStatus, Order, Sticker, StickerFile, StickerIdStickerFileId, StickerSet, StickerType, StickerUser, min_max, query_builder::StickerTagQuery
+        BanReason, BannedSticker, MergeStatus, Order, Sticker, StickerFile, StickerIdStickerFileId, StickerSet, StickerType, StickerUser, min_max, sql_query
     },
     util::{Emoji, StickerFileId, StickerId, StickerSetId},
 };
 
 use super::DatabaseError;
+use super::sticker_tagging::{expanded_tags, tag_counts, tag_counts_query, tag_names};
 
 use super::Database;
 
@@ -211,35 +212,28 @@ impl Database {
     #[tracing::instrument(skip(self), err(Debug))]
     pub async fn get_sticker_tags_by_file_id(&self, sticker_file_id: &StickerFileId) -> Result<Vec<String>, DatabaseError> {
         let sticker_file_id = sticker_file_id.to_string();
-        self
-            .exec(move |conn| {
-        Ok(sticker_file_tag::table
-            .filter(sticker_file_tag::sticker_file_id.eq(sticker_file_id))
-            .select((sticker_file_tag::tag))
-            .load(conn)?)
-            })
-            .await
+        self.exec(move |conn| {
+            tag_names(conn, concat!("SELECT tag FROM (", expanded_tags!("WHERE s.sticker_file_id = ?1"), ")"), sticker_file_id)
+        })
+        .await
     }
 
     #[tracing::instrument(skip(self), err(Debug))]
     #[deprecated(note = "use get_sticker_tags_by_file_id instead")]
     pub async fn get_sticker_tags(&self, sticker_id: &StickerId) -> Result<Vec<String>, DatabaseError> {
         let sticker_id = sticker_id.to_string();
-        self
-            .exec(move |conn| {
-        // TODO: pass file_id instead
-        Ok(sticker_file_tag::table
-            .filter(
-                sticker_file_tag::sticker_file_id.eq_any(
-                    sticker::table
-                        .filter(sticker::id.eq(sticker_id))
-                        .select((sticker::sticker_file_id)), // .single_value()
+        self.exec(move |conn| {
+            tag_names(
+                conn,
+                concat!(
+                    "SELECT tag FROM (",
+                    expanded_tags!("WHERE s.sticker_file_id IN (SELECT sticker_file_id FROM sticker WHERE id = ?1)"),
+                    ")"
                 ),
+                sticker_id,
             )
-            .select((sticker_file_tag::tag))
-            .load(conn)?)
-            })
-            .await
+        })
+        .await
     }
 
     #[tracing::instrument(skip(self), err(Debug))]
@@ -247,70 +241,15 @@ impl Database {
         &self,
         sticker_ids: Vec<StickerId>,
     ) -> Result<Vec<(String, i64)>, DatabaseError> {
-        self
-            .exec(move |conn| {
-        Ok(sticker_file_tag::table
-            .group_by((sticker_file_tag::tag))
-            .filter(
-                sticker_file_tag::sticker_file_id.eq_any(
-                    sticker::table
-                        .filter(sticker::id.eq_any(sticker_ids))
-                        .select((sticker::sticker_file_id)), // .single_value()
-                ),
+        let sticker_ids = serde_json::to_string(&sticker_ids.iter().map(ToString::to_string).collect_vec())?;
+        self.exec(move |conn| {
+            tag_counts(
+                conn,
+                tag_counts_query!("SELECT sticker_file_id FROM sticker WHERE id IN (SELECT value FROM json_each(?1))"),
+                sticker_ids,
             )
-            .select((sticker_file_tag::tag, count_star()))
-            .load(conn)?)
-            })
-            .await
-    }
-
-    #[tracing::instrument(skip(self), err(Debug))]
-    pub async fn get_stickers_for_tag_query(
-        &self,
-        tags: Vec<String>, // tags are anded (solo AND mammal)
-        blacklist: Vec<String>,
-        emoji: Vec<String>, // emojis are ored (<smile emoji> OR <paw emoji>)
-        limit: i64,
-        offset: i64,
-        order: Order,
-    ) -> Result<Vec<Sticker>, DatabaseError> {
-        self
-            .exec(move |conn| {
-        let query = StickerTagQuery::new(tags, blacklist)
-            .emoji(emoji)
-            .limit(limit)
-            .offset(offset)
-            .order(order);
-
-        let stickers: Vec<Sticker> = query.generate().load(conn)?;
-        Ok(stickers)
-            })
-            .await
-    }
-
-    #[tracing::instrument(skip(self), err(Debug))]
-    pub async fn get_sticker_sets_for_tag_query(
-        &self,
-        tags: Vec<String>, // tags are anded (solo AND mammal)
-        blacklist: Vec<String>,
-        // emoji: Vec<String>, // emojis are ored (<smile emoji> OR <paw emoji>)
-        limit: i64,
-        offset: i64,
-        // order: Order,
-    ) -> Result<Vec<StickerSet>, DatabaseError> {
-        self
-            .exec(move |conn| {
-        let query = StickerTagQuery::new(tags, blacklist)
-            // .emoji(emoji)
-            .limit(limit)
-            .offset(offset)
-            .sets();
-            // .order(order);
-
-        let sets: Vec<StickerSet> = query.generate().load(conn)?;
-        Ok(sets)
-            })
-            .await
+        })
+        .await
     }
 
     #[tracing::instrument(skip(self), err(Debug))]
@@ -687,26 +626,6 @@ impl Database {
         self
             .exec(move |conn| {
         Ok(sql_query("SELECT * FROM sticker GROUP BY sticker.sticker_file_id ORDER BY count(*) DESC LIMIT ?1 OFFSET ?2")
-                                .bind::<BigInt, _>(limit)
-                                .bind::<BigInt, _>(offset)
-            .load(conn)?)
-            })
-            .await
-    }
-
-    #[tracing::instrument(skip(self), err(Debug))]
-    pub async fn get_stickers_by_emoji(
-        &self,
-        emoji: &str,
-        limit: i64,
-        offset: i64,
-    ) -> Result<Vec<Sticker>, DatabaseError> {
-        let emoji = emoji.to_string();
-        self
-            .exec(move |conn| {
-        // TODO: does not support random sort
-        Ok(sql_query("SELECT * FROM sticker WHERE emoji = ?1 GROUP BY sticker.sticker_file_id LIMIT ?2 OFFSET ?3")
-                                .bind::<Text, _>(emoji)
                                 .bind::<BigInt, _>(limit)
                                 .bind::<BigInt, _>(offset)
             .load(conn)?)

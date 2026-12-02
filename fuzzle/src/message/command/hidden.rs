@@ -1,3 +1,4 @@
+use crate::services::EdgeService;
 use env::Env;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -14,7 +15,6 @@ use crate::inline::{SetOperation, SimilarityAspect, TagKind};
 use crate::message::message_handler::handle_readonly;
 use crate::message::Keyboard;
 use crate::qdrant::{StickerMatch, VectorDatabase};
-use crate::simple_bot_api;
 use crate::sticker::resolve_file_hashes_to_sticker_ids_and_clean_up_unreferenced_files;
 use crate::tags::suggest_tags;
 use crate::text::{Markdown, Text};
@@ -28,6 +28,7 @@ use nom::character::complete::{i64, multispace1};
 use nom::combinator::{eof, map, map_res};
 use nom::sequence::tuple;
 use nom::{Finish, Parser};
+use telegram::{InputSticker, StickerFormat};
 use num_traits::FromPrimitive;
 use rand::RngExt;
 use teloxide::dispatching::dialogue::GetChatId;
@@ -318,18 +319,21 @@ impl HiddenCommand {
                     .into_iter()
                     .take(20)
                     .collect_vec();
-                let set_id = set_id.into();
+                let set_id: StickerSetId = set_id.into();
 
-                simple_bot_api::add_sticker_to_set(
-                    &request_context.config.telegram_bot_token,
-                    request_context.user_id(),
-                    &set_id,
-                    &sticker.telegram_file_identifier,
-                    "static", // TODO: store format?
-                    &[sticker.emoji.unwrap_or("😊".to_string())],
-                    &tags,
-                )
-                .await?;
+                request_context
+                    .telegram
+                    .add_sticker_to_set(
+                        request_context.user_id().0,
+                        set_id.to_string(),
+                        InputSticker::new(
+                            &sticker.telegram_file_identifier,
+                            StickerFormat::Static, // TODO: store format?
+                            sticker.emoji.unwrap_or("😊".to_string()),
+                            &tags,
+                        ),
+                    )
+                    .await?;
 
                 request_context.services.import.queue_fetch(&set_id, Priority::Person, Some(request_context.user_id()), None).await?;
 
@@ -380,21 +384,24 @@ impl HiddenCommand {
                     .await?
                     .required()?;
 
-                simple_bot_api::create_new_sticker_set(
-                    &request_context.config.telegram_bot_token,
-                    request_context.user_id(),
-                    &set_id,
-                    &set_title,
-                    &sticker.telegram_file_identifier,
-                    match sticker_file.sticker_type {
-                        crate::database::StickerType::Animated => "animated",
-                        crate::database::StickerType::Video => "video",
-                        crate::database::StickerType::Static => "static",
-                    },
-                    &[sticker.emoji.unwrap_or("😊".to_string())],
-                    &tags,
-                )
-                .await?;
+                request_context
+                    .telegram
+                    .create_new_sticker_set(
+                        request_context.user_id().0,
+                        set_id.to_string(),
+                        &set_title,
+                        InputSticker::new(
+                            &sticker.telegram_file_identifier,
+                            match sticker_file.sticker_type {
+                                crate::database::StickerType::Animated => StickerFormat::Animated,
+                                crate::database::StickerType::Video => StickerFormat::Video,
+                                crate::database::StickerType::Static => StickerFormat::Static,
+                            },
+                            sticker.emoji.unwrap_or("😊".to_string()),
+                            &tags,
+                        ),
+                    )
+                    .await?;
 
                 request_context
                     .database
@@ -569,26 +576,20 @@ impl HiddenCommand {
     }
 }
 
-async fn suggest_sticker(
+async fn suggest_sticker<E: Env>(
     user_id: i64,
     tag_state: &ContinuousTag,
     database: Database,
     vector_db: VectorDatabase,
+    edge: &EdgeService<E>,
 ) -> Result<Sticker, BotError> {
     // TODO: also use selected_tags + excluded_tags in a vector_db query directly
     let seed = { rand::rng().random() };
 
     // TODO: limit stickers to only ones tagged by the current user?
     // TODO: also use excluded tags to find stickers and exclude those
-    let stickers_already_tagged = database
-        .get_stickers_for_tag_query(
-            tag_state.add_tags.clone(),
-            tag_state.remove_tags.clone(),
-            vec![],
-            50,
-            0,
-            Order::Random { seed },
-        )
+    let stickers_already_tagged = edge
+        .find_stickers(tag_state.add_tags.clone(), tag_state.remove_tags.clone(), vec![], 50, 0, Order::Random { seed })
         .await?;
     if stickers_already_tagged.is_empty() {
         return Err(UserError::NoSuitableStickerFound.into());
@@ -938,6 +939,7 @@ async fn suggest_sticker_continuous_tag<E: Env>(
         &continuous_tag,
         request_context.database.clone(),
         request_context.vector_db.clone(),
+        &request_context.services.edge,
     )
     .await?;
 

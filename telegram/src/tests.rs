@@ -70,3 +70,17 @@ async fn tells_invalid_sets_and_files() {
     assert!(client.get_sticker_set("Gone").await.unwrap_err().is_sticker_set_invalid());
     assert!(client.get_file("broken").await.unwrap_err().is_wrong_file_id());
 }
+
+#[tokio::test]
+async fn cuts_sticker_keywords_at_64_characters() {
+    let (env, client) = client(&[r#"{"ok":true,"result":true}"#]);
+    let keywords = vec!["a".repeat(30), "b".repeat(30), "c".repeat(30)];
+    let sticker = InputSticker::new("f1", StickerFormat::Video, "🦊", &keywords);
+    client.create_new_sticker_set(5, "foxes_by_bot", "Foxes", sticker).await.unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&env.take_requests()[0].body.as_ref().unwrap().bytes).unwrap();
+    assert_eq!(
+        body,
+        serde_json::json!({"user_id": 5, "name": "foxes_by_bot", "title": "Foxes", "stickers": [
+            {"sticker": "f1", "format": "video", "emoji_list": ["🦊"], "keywords": [keywords[0], keywords[1]]}]})
+    );
+}

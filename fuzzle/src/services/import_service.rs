@@ -1,11 +1,15 @@
 use env::{Clock, Env};
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 
 use chrono::{NaiveDateTime, TimeDelta};
 use itertools::Itertools;
 use regex::Regex;
 use teloxide::types::UserId;
 use tokio::task;
+use search::{
+    Collection,
+    models::{EmbeddingModel, Store},
+};
 use tracing::Instrument;
 
 use crate::{
@@ -16,10 +20,13 @@ use crate::{
     fmetrics::sample,
     inference::Inference,
     qdrant::VectorDatabase,
-    services::ExternalTelegramService,
+    services::{EdgeService, ExternalTelegramService},
     sticker::{Histogram, automerge, calculate_color_histogram, calculate_sticker_file_hash, fetch_sticker_file},
     util::{Emoji, FloatIteratorExt, StickerFileId, StickerId, StickerSetId, decode_sticker_set_id},
 };
+
+const BACKFILL_QUEUED: i64 = 1_000;
+const TAG_BATCH: i64 = 32;
 
 #[derive(Clone)]
 pub struct ImportService<E: Env> {
@@ -30,6 +37,7 @@ pub struct ImportService<E: Env> {
     vector_db: VectorDatabase,
     tg_service: ExternalTelegramService<E>,
     inference: Inference<E>,
+    edge: EdgeService<E>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,6 +56,7 @@ impl<E: Env> ImportService<E> {
         vector_db: VectorDatabase,
         tg_service: ExternalTelegramService<E>,
         inference: Inference<E>,
+        edge: EdgeService<E>,
     ) -> Self {
         Self {
             env,
@@ -57,6 +66,7 @@ impl<E: Env> ImportService<E> {
             vector_db,
             tg_service,
             inference,
+            edge,
         }
     }
 
@@ -78,10 +88,41 @@ impl<E: Env> ImportService<E> {
             .await
     }
 
-    async fn queue_embed(&self, file_id: &StickerFileId, priority: Priority, user_id: Option<i64>) -> Result<(), DatabaseError> {
-        self.database
-            .queue_job(JobKind::Embed, file_id.to_string(), embedding_models::QDRANT_SERVER.id, priority, user_id, None, self.now())
-            .await
+    async fn queue_embed(&self, file_id: &StickerFileId, model: &'static EmbeddingModel, priority: Priority, user_id: Option<i64>) -> Result<(), DatabaseError> {
+        self.database.queue_job(JobKind::Embed, file_id.to_string(), model.id, priority, user_id, None, self.now()).await
+    }
+
+    async fn queue_embeds(&self, file_id: &StickerFileId, priority: Priority, user_id: Option<i64>) -> Result<(), DatabaseError> {
+        for model in embedding_models::ACTIVE {
+            self.queue_embed(file_id, model, priority, user_id).await?;
+        }
+        Ok(())
+    }
+
+    fn store_configured(&self, store: Store) -> bool {
+        match store {
+            Store::Server => !self.config.vector_db_url.is_empty(),
+            Store::Edge => self.edge.index().is_configured(),
+        }
+    }
+
+    async fn missing_vectors(&self, model: &'static EmbeddingModel, files: Vec<StickerFileId>) -> Result<Vec<StickerFileId>, InternalError> {
+        match model.store {
+            Store::Server => Ok(self.vector_db.find_missing_stickers(files).await?),
+            Store::Edge => Ok(self
+                .edge
+                .index()
+                .run(vec![], move |edge| {
+                    let mut missing = vec![];
+                    for file in files {
+                        if !edge.has_vector(Collection::Stickers, &file, model)? {
+                            missing.push(file);
+                        }
+                    }
+                    Ok(missing)
+                })
+                .await?),
+        }
     }
 
     #[tracing::instrument(skip(self), err(Debug))]
@@ -94,10 +135,18 @@ impl<E: Env> ImportService<E> {
     }
 
     #[tracing::instrument(skip(self), err(Debug))]
-    pub async fn schedule_step(&self) -> Result<usize, DatabaseError> {
+    pub async fn schedule_step(&self) -> Result<usize, InternalError> {
         let queued = self.database.queue_due_refetches(self.now()).await?;
+        self.database.delete_backfills_except(embedding_models::edge_models().map(|model| model.id).collect()).await?;
+        if self.edge.index().is_configured() {
+            for model in embedding_models::edge_models() {
+                self.database.backfill_step(model.id, BACKFILL_QUEUED, self.now()).await?;
+                self.queue_tag_embeds(model).await?;
+            }
+        }
         let counts = self.database.count_waiting_jobs().await?;
-        for (kind, name) in [(JobKind::Fetch, "fetch"), (JobKind::Embed, "embed")] {
+        for kind in JobKind::ALL {
+            let name = kind.label();
             for priority in 1..=4 {
                 let count = counts.iter().find(|c| c.0 == kind as i32 && c.1 == priority).map_or(0, |c| c.2);
                 metrics::gauge!("fuzzle_jobs_waiting", "kind" => name, "priority" => priority.to_string()).set(count as f64);
@@ -111,7 +160,7 @@ impl<E: Env> ImportService<E> {
             return Ok(false);
         }
         let now = self.now();
-        let Some(job) = self.database.next_job(JobKind::Fetch, now).await? else {
+        let Some(job) = self.database.next_job(&[JobKind::Fetch], &[""], now).await? else {
             return Ok(false);
         };
         let span = tracing::info_span!("fetch_job", set_id = job.target, priority = ?job.priority, custom.keep_trace = sample(0.01));
@@ -124,11 +173,23 @@ impl<E: Env> ImportService<E> {
 
     pub async fn embed_step(&self) -> Result<EmbedStep, DatabaseError> {
         let now = self.now();
-        let Some(job) = self.database.next_job(JobKind::Embed, now).await? else {
+        let models = embedding_models::ACTIVE.iter().filter(|model| self.store_configured(model.store)).map(|model| model.id).collect_vec();
+        let Some(job) = self.database.next_job(&[JobKind::Embed, JobKind::EmbedBanned, JobKind::EmbedTag], &models, now).await? else {
             return Ok(EmbedStep::Idle);
         };
-        let span = tracing::info_span!("embed_job", file_id = job.target, priority = ?job.priority, custom.keep_trace = sample(0.01));
-        match self.embed_file(&job).instrument(span).await {
+        let Some(model) = embedding_models::by_id(&job.model) else {
+            self.database.delete_job(job.id).await?;
+            return Ok(EmbedStep::Ran);
+        };
+        let span = tracing::info_span!("embed_job", target = job.target, model = model.id, priority = ?job.priority, custom.keep_trace = sample(0.01));
+        let work = async {
+            match job.kind {
+                JobKind::EmbedBanned => self.embed_banned(&job, model).await,
+                JobKind::EmbedTag => self.embed_tags(&job, model, now).await,
+                _ => self.embed_file(&job, model).await,
+            }
+        };
+        match work.instrument(span).await {
             Ok(()) => self.database.delete_job(job.id).await?,
             Err(InternalError::Inference(error)) if error.is_waiting() => {
                 tracing::info!(%error, "embed jobs wait for the inference service");
@@ -251,13 +312,15 @@ impl<E: Env> ImportService<E> {
                 files.push(sticker.sticker_file_id.clone());
             }
         }
-        match self.vector_db.find_missing_stickers(files).await {
-            Ok(missing) => {
-                for file_id in missing {
-                    self.queue_embed(&file_id, job.priority, job.user_id).await?;
+        for model in embedding_models::ACTIVE {
+            match self.missing_vectors(model, files.clone()).await {
+                Ok(missing) => {
+                    for file_id in missing {
+                        self.queue_embed(&file_id, model, job.priority, job.user_id).await?;
+                    }
                 }
+                Err(error) => tracing::warn!(%error, model = model.id, "skipping the check for files without a vector"),
             }
-            Err(error) => tracing::warn!(%error, "skipping the check for files without a vector"),
         }
 
         self.possibly_auto_ban_set(&set_id, set.stickers.len()).await?;
@@ -266,7 +329,7 @@ impl<E: Env> ImportService<E> {
 
     async fn import_new_sticker(&self, sticker: &telegram::Sticker, set_id: &StickerSetId, job: &Job) -> Result<(), InternalError> {
         match self.save_sticker(sticker, set_id).await {
-            Ok(file_id) => self.queue_embed(&file_id, job.priority, job.user_id).await?,
+            Ok(file_id) => self.queue_embeds(&file_id, job.priority, job.user_id).await?,
             Err(InternalError::Telegram(e)) if e.is_wrong_file_id() => tracing::warn!("invalid file_id for a sticker, continuing"),
             Err(InternalError::Database(DatabaseError::TryingToInsertRemovedSticker)) => tracing::info!("trying to insert removed sticker"),
             Err(other) => return Err(other),
@@ -320,7 +383,7 @@ impl<E: Env> ImportService<E> {
         }
 
         let file_id = self.save_sticker(&own_sticker(&sticker), &set_id).await?;
-        self.queue_embed(&file_id, Priority::Person, Some(added_by_user_id.0 as i64)).await?;
+        self.queue_embeds(&file_id, Priority::Person, Some(added_by_user_id.0 as i64)).await?;
         self.queue_fetch(&set_id, Priority::Person, Some(added_by_user_id), None).await?;
         Ok(())
     }
@@ -357,7 +420,7 @@ impl<E: Env> ImportService<E> {
         Ok(canonical_file_hash)
     }
 
-    async fn embed_file(&self, job: &Job) -> Result<(), InternalError> {
+    async fn embed_file(&self, job: &Job, model: &'static EmbeddingModel) -> Result<(), InternalError> {
         let file_id = StickerFileId::from(job.target.clone());
         let Some(file) = self.database.get_sticker_files_by_ids(&[file_id.clone()]).await?.pop() else {
             return Ok(());
@@ -365,7 +428,7 @@ impl<E: Env> ImportService<E> {
         let Some(sticker) = self.database.get_some_sticker_by_file_id(&file_id).await? else {
             return Ok(());
         };
-        if self.vector_db.find_missing_stickers(vec![file_id.clone()]).await?.is_empty() {
+        if self.missing_vectors(model, vec![file_id.clone()]).await?.is_empty() {
             return Ok(());
         }
         let source = if file.sticker_type == StickerType::Static {
@@ -373,19 +436,29 @@ impl<E: Env> ImportService<E> {
         } else {
             file.thumbnail_file_id.clone()
         };
-        let Some(source) = source else {
-            tracing::warn!(%file_id, "no thumbnail to embed");
+        let Some(buf) = self.download_for_embedding(source).await? else {
+            tracing::warn!(%file_id, "file unavailable, waiting for a new file id from the next refetch");
             return Ok(self.database.set_file_unavailable(file_id.to_string(), true).await?);
         };
-        let buf = match fetch_sticker_file(source, &self.telegram).await {
-            Err(InternalError::Telegram(e)) if e.is_wrong_file_id() => {
-                tracing::warn!(%file_id, "file unavailable, waiting for a new file id from the next refetch");
-                return Ok(self.database.set_file_unavailable(file_id.to_string(), true).await?);
-            }
-            result => result?.0,
-        };
-        let (histogram, vector) = self.embed_image(buf).await?;
 
+        if model.store == Store::Edge {
+            if !self.edge.index().run(true, {
+                let file_id = file_id.to_string();
+                move |edge| edge.exists_by_name(Collection::Stickers, &file_id)
+            }).await? {
+                self.edge.write_points(vec![file_id.to_string()]).await?;
+            }
+            let mut vectors = vec![(model.id, self.inference.image(model, buf.clone().into()).await?)];
+            if model.id == embedding_models::HISTOGRAM_WITH.id {
+                let histogram: Vec<u8> = task::spawn_blocking(move || calculate_color_histogram(buf)).await??.into();
+                vectors.push((embedding_models::COLOR_HISTOGRAM.id, histogram.into_iter().map(f32::from).collect()));
+            }
+            let name = file_id.to_string();
+            self.edge.index().run((), move |edge| edge.write_vectors(Collection::Stickers, &name, vectors)).await?;
+            return Ok(());
+        }
+
+        let (histogram, vector) = self.embed_image(buf).await?;
         if self.possibly_auto_ban_sticker(vector.clone(), &sticker.id, &sticker.sticker_set_id).await? {
             let count = self.database.get_all_stickers_in_set(&sticker.sticker_set_id).await?.len();
             self.possibly_auto_ban_set(&sticker.sticker_set_id, count).await?;
@@ -401,6 +474,68 @@ impl<E: Env> ImportService<E> {
             }
         }
         Ok(())
+    }
+
+    async fn embed_banned(&self, job: &Job, model: &'static EmbeddingModel) -> Result<(), InternalError> {
+        let Some(banned) = self.database.get_banned_sticker_by_sticker_id(&StickerId::from(&job.target)).await? else {
+            return Ok(());
+        };
+        let name = banned.sticker_file_id.to_string();
+        if self.edge.index().run(true, { let name = name.clone(); move |edge| edge.has_vector(Collection::Banned, &name, model) }).await? {
+            return Ok(());
+        }
+        let source = if banned.sticker_type == StickerType::Static { Some(banned.telegram_file_identifier) } else { banned.thumbnail_file_id };
+        let Some(buf) = self.download_for_embedding(source).await? else {
+            tracing::warn!(sticker_id = job.target, "banned sticker's file unavailable");
+            return Ok(self.database.set_banned_file_unavailable(job.target.clone()).await?);
+        };
+        let vector = self.inference.image(model, buf.into()).await?;
+        self.edge.index().run((), move |edge| edge.write_vectors(Collection::Banned, &name, vec![(model.id, vector)])).await?;
+        Ok(())
+    }
+
+    async fn queue_tag_embeds(&self, model: &'static EmbeddingModel) -> Result<(), InternalError> {
+        let names: HashSet<String> = self.database.tag_and_alias_names(None).await?.into_iter().collect();
+        let (with_vector, points) = self
+            .edge
+            .index()
+            .run(Default::default(), move |edge| Ok((edge.names(Collection::Tags, Some(model))?, edge.names(Collection::Tags, None)?)))
+            .await?;
+        let gone = points.into_iter().filter(|name| !names.contains(name)).collect_vec();
+        self.edge
+            .index()
+            .run((), move |edge| gone.iter().try_for_each(|name| edge.delete(Collection::Tags, name)))
+            .await?;
+        let waiting: HashSet<String> = self.database.waiting_targets(JobKind::EmbedTag, model.id).await?.into_iter().collect();
+        let missing = names.into_iter().filter(|name| !with_vector.contains(name) && !waiting.contains(name)).collect_vec();
+        Ok(self.database.queue_jobs(JobKind::EmbedTag, missing, model.id, Priority::Maintenance, self.now()).await?)
+    }
+
+    async fn embed_tags(&self, job: &Job, model: &'static EmbeddingModel, now: NaiveDateTime) -> Result<(), InternalError> {
+        let others = self.database.due_jobs_like(job, now, TAG_BATCH - 1).await?;
+        let batch = [job.target.clone()].into_iter().chain(others.iter().map(|(_, name)| name.clone())).collect_vec();
+        let names = self.database.tag_and_alias_names(Some(batch)).await?;
+        if !names.is_empty() {
+            let vectors = self.inference.texts(model, &names).await?;
+            self.edge
+                .index()
+                .run((), move |edge| {
+                    names.iter().zip(vectors).try_for_each(|(name, vector)| edge.write_vectors(Collection::Tags, name, vec![(model.id, vector)]))
+                })
+                .await?;
+        }
+        for (id, _) in others {
+            self.database.delete_job(id).await?;
+        }
+        Ok(())
+    }
+
+    async fn download_for_embedding(&self, source: Option<String>) -> Result<Option<Vec<u8>>, InternalError> {
+        let Some(source) = source else { return Ok(None) };
+        match fetch_sticker_file(source, &self.telegram).await {
+            Err(InternalError::Telegram(e)) if e.is_wrong_file_id() => Ok(None),
+            result => Ok(Some(result?.0)),
+        }
     }
 
     async fn embed_image(&self, buf: Vec<u8>) -> Result<(Histogram, Vec<f32>), InternalError> {
@@ -530,15 +665,17 @@ impl<E: Env> ImportService<E> {
             .await?
             .ok_or_else(|| anyhow::anyhow!("sticker {sticker_id} not found"))?;
 
-        let clip_vector = match self.vector_db.get_sticker_clip_vector(sticker.sticker_file_id.clone()).await? {
-            Some(v) => v,
-            None => {
-                self.download_and_embed(sticker_file.sticker_type, &sticker.telegram_file_identifier, &sticker_file.thumbnail_file_id)
-                    .await?
-            }
-        };
-        self.vector_db.insert_banned_sticker(clip_vector, sticker.sticker_file_id.clone()).await?;
-        self.vector_db.delete_stickers(vec![sticker.sticker_file_id.clone()]).await?;
+        if self.store_configured(Store::Server) {
+            let clip_vector = match self.vector_db.get_sticker_clip_vector(sticker.sticker_file_id.clone()).await? {
+                Some(v) => v,
+                None => {
+                    self.download_and_embed(sticker_file.sticker_type, &sticker.telegram_file_identifier, &sticker_file.thumbnail_file_id)
+                        .await?
+                }
+            };
+            self.vector_db.insert_banned_sticker(clip_vector, sticker.sticker_file_id.clone()).await?;
+            self.vector_db.delete_stickers(vec![sticker.sticker_file_id.clone()]).await?;
+        }
 
         self.database.delete_sticker(sticker_id).await?;
         self.database
@@ -553,12 +690,21 @@ impl<E: Env> ImportService<E> {
                 ban_reason,
             )
             .await?;
+        for model in embedding_models::edge_models() {
+            self.database.queue_job(JobKind::EmbedBanned, sticker_id.to_string(), model.id, Priority::Person, None, None, self.now()).await?;
+        }
         Ok(())
     }
 
     pub async fn unban_sticker(&self, sticker_id: &StickerId) -> Result<(), InternalError> {
         let (set_id, sticker_file_id) = self.database.unban_sticker(sticker_id).await?;
-        self.vector_db.delete_banned_stickers(vec![sticker_file_id.clone()]).await?;
+        if self.store_configured(Store::Server) {
+            self.vector_db.delete_banned_stickers(vec![sticker_file_id.clone()]).await?;
+        }
+        if self.database.get_banned_sticker_by_sticker_file_id(&sticker_file_id).await?.is_none() {
+            let name = sticker_file_id.to_string();
+            self.edge.index().run((), move |edge| edge.delete(Collection::Banned, &name)).await?;
+        }
         self.queue_fetch(&set_id, Priority::Person, None, None).await?;
         Ok(())
     }

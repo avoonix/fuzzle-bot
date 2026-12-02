@@ -1,3 +1,4 @@
+mod edge;
 mod export;
 mod job;
 mod moderation_task;
@@ -15,7 +16,7 @@ use std::{path::PathBuf, time::Duration};
 
 use deadpool_diesel::Runtime;
 use deadpool_diesel::sqlite::{Hook, HookError, Manager, Pool};
-use diesel::connection::SimpleConnection;
+use crate::database::{BatchExecute, sql_query};
 use futures::channel::mpsc::channel;
 use futures::future::join_all;
 use tokio::sync::mpsc::{Sender, UnboundedSender, unbounded_channel};
@@ -32,10 +33,6 @@ use super::User;
 use diesel::prelude::*;
 use diesel::result::Error;
 use diesel_migrations::{embed_migrations, EmbeddedMigrations, MigrationHarness};
-
-const KB: usize = 1024;
-const MB: usize = KB * 1024;
-const GB: usize = MB * 1024;
 
 const MIGRATIONS: EmbeddedMigrations = embed_migrations!("./migrations");
 
@@ -77,21 +74,11 @@ impl Database {
                 let res = obj
                     .interact(|conn| {
                        
-            conn.batch_execute(&format!(
-                "PRAGMA busy_timeout = {};",
-                Duration::from_secs(60).as_millis()
-            ))
-            .unwrap();
+            conn.batch_execute("PRAGMA busy_timeout = 60000;").unwrap();
             conn.batch_execute("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA wal_autocheckpoint = 1000; PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
             conn.batch_execute("PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY;")
                 .unwrap();
-            conn.batch_execute(&format!(
-                "PRAGMA cache_size = {};",
-                format_cache_size(2 * GB)
-            ))
-            .unwrap();
-            conn.batch_execute(&format!("PRAGMA mmap_size = {};", (4 * GB).to_string()))
-                .unwrap();
+            conn.batch_execute("PRAGMA cache_size = -2097152; PRAGMA mmap_size = 4294967296;").unwrap();
             conn.batch_execute("PRAGMA optimize=0x10002;").unwrap();
                     })
                     .await;
@@ -133,7 +120,7 @@ impl Database {
     async fn health_check(&self) -> Result<(), DatabaseError> {
         self.exec(|conn| {
                 // ensures that the math extensions are activated
-                let result = diesel::sql_query("SELECT sin(0)").execute(conn)?;
+                let result = sql_query("SELECT sin(0)").execute(conn)?;
                 Ok(())
             })
             .await
@@ -142,7 +129,7 @@ impl Database {
     #[tracing::instrument(skip(self), err(Debug))]
     pub async fn vacuum(&self) -> Result<(), DatabaseError> {
         self.exec(|conn| {
-                let result = diesel::sql_query("VACUUM").execute(conn)?;
+                let result = sql_query("VACUUM").execute(conn)?;
                 Ok(())
             })
             .await
@@ -164,20 +151,5 @@ impl Database {
                 Ok(())
             })
             .await
-    }
-}
-
-fn format_cache_size(bytes: usize) -> String {
-    format!("-{}", bytes / 1024)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_cache_size_default() {
-        // https://www.sqlite.org/pragma.html#pragma_cache_size
-        assert_eq!("-2000", format_cache_size(2000 * KB))
     }
 }

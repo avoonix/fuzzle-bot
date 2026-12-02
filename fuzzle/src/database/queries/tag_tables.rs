@@ -1,9 +1,9 @@
 use std::collections::{HashMap, HashSet};
 
 use chrono::NaiveDateTime;
-use diesel::connection::SimpleConnection;
+use crate::database::BatchExecute;
 use diesel::prelude::*;
-use diesel::sql_query;
+use crate::database::sql_query;
 use diesel::sql_types::{BigInt, Integer, Nullable, Text, Timestamp};
 use itertools::Itertools;
 use num_traits::FromPrimitive;
@@ -15,7 +15,6 @@ use super::{Database, DatabaseError};
 pub const OWN_TAG: i64 = 0;
 pub const E621_TAG: i64 = 1;
 
-const IMPLIED_TAGS_BATCH: i64 = 20_000;
 const MIN_RESOLVE_SCORE: f64 = 0.7;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -126,16 +125,25 @@ impl Database {
         let min_votes = self.public_tag_min_votes;
         self.exec(move |conn| {
             conn.immediate_transaction::<_, DatabaseError, _>(|conn| {
-                for (table, columns, rows) in [
-                    ("e621_tag", "name, category, post_count", &tag_rows),
-                    ("e621_alias", "alias, tag", &aliases),
-                    ("e621_implication", "tag, implied", &implications),
+                for (delete, insert, rows) in [
+                    (
+                        "DELETE FROM e621_tag",
+                        "INSERT OR IGNORE INTO e621_tag (name, category, post_count) SELECT value ->> 0, value ->> 1, value ->> 2 FROM json_each(?1)",
+                        &tag_rows,
+                    ),
+                    (
+                        "DELETE FROM e621_alias",
+                        "INSERT OR IGNORE INTO e621_alias (alias, tag) SELECT value ->> 0, value ->> 1 FROM json_each(?1)",
+                        &aliases,
+                    ),
+                    (
+                        "DELETE FROM e621_implication",
+                        "INSERT OR IGNORE INTO e621_implication (tag, implied) SELECT value ->> 0, value ->> 1 FROM json_each(?1)",
+                        &implications,
+                    ),
                 ] {
-                    let values = (0..columns.split(", ").count()).map(|i| format!("value ->> {i}")).join(", ");
-                    sql_query(format!("DELETE FROM {table}")).execute(conn)?;
-                    sql_query(format!("INSERT OR IGNORE INTO {table} ({columns}) SELECT {values} FROM json_each(?1)"))
-                        .bind::<Text, _>(rows)
-                        .execute(conn)?;
+                    sql_query(delete).execute(conn)?;
+                    sql_query(insert).bind::<Text, _>(rows).execute(conn)?;
                 }
                 sql_query(
                     "UPDATE bot_state SET e621_checked_at = ?1, e621_tags_checksum = ?2,
@@ -153,26 +161,26 @@ impl Database {
     }
 
     pub(super) fn rebuild_tag_tables(conn: &mut SqliteConnection, min_votes: i64) -> Result<(), DatabaseError> {
-        conn.batch_execute(&format!(
-            "DELETE FROM tag WHERE source = {E621_TAG};
+        conn.batch_execute(
+            "DELETE FROM tag WHERE source = 1;
              INSERT OR IGNORE INTO tag (id, category, post_count, source)
-             SELECT name, category, post_count, {E621_TAG} FROM e621_tag;
+             SELECT name, category, post_count, 1 FROM e621_tag;
 
              DELETE FROM tag_alias;
              INSERT OR IGNORE INTO tag_alias (alias, tag, source)
-             SELECT j.value, t.id, {OWN_TAG} FROM tag t JOIN json_each(t.aliases) j
-             WHERE t.source = {OWN_TAG} AND t.aliases IS NOT NULL ORDER BY t.id;
-             INSERT OR IGNORE INTO tag_alias (alias, tag, source) SELECT alias, tag, {E621_TAG} FROM e621_alias;
+             SELECT j.value, t.id, 0 FROM tag t JOIN json_each(t.aliases) j
+             WHERE t.source = 0 AND t.aliases IS NOT NULL ORDER BY t.id;
+             INSERT OR IGNORE INTO tag_alias (alias, tag, source) SELECT alias, tag, 1 FROM e621_alias;
              DELETE FROM tag_alias WHERE alias IN (SELECT id FROM tag);"
-        ))?;
+        )?;
 
-        conn.batch_execute(&format!(
+        conn.batch_execute(
             "DELETE FROM tag_closure;
              WITH RECURSIVE
                  edge(tag, implied) AS (
                      SELECT t.id, coalesce(a.tag, j.value)
                      FROM tag t JOIN json_each(t.implications) j LEFT JOIN tag_alias a ON a.alias = j.value
-                     WHERE t.source = {OWN_TAG} AND t.implications IS NOT NULL
+                     WHERE t.source = 0 AND t.implications IS NOT NULL
                      UNION SELECT tag, implied FROM e621_implication
                  ),
                  closure(tag, implied) AS (
@@ -181,7 +189,7 @@ impl Database {
                      UNION SELECT c.tag, e.implied FROM closure c JOIN edge e ON e.tag = c.implied
                  )
              INSERT INTO tag_closure (tag, implied) SELECT tag, implied FROM closure;"
-        ))?;
+        )?;
 
         let renamed: Vec<String> = sql_query(
             "SELECT DISTINCT sticker_file_id AS name FROM sticker_file_tag_vote WHERE tag IN (SELECT alias FROM tag_alias)",
@@ -229,36 +237,6 @@ impl Database {
             })
         })
         .await
-    }
-
-    #[tracing::instrument(skip(self), err(Debug))]
-    pub async fn add_missing_implied_tags(&self) -> Result<usize, DatabaseError> {
-        let max_rowid = self
-            .exec(|conn| {
-                let row: Count =
-                    sql_query("SELECT coalesce(max(rowid), 0) AS count FROM sticker_file_tag").get_result(conn)?;
-                Ok::<_, DatabaseError>(row.count)
-            })
-            .await?;
-        let mut added = 0;
-        for start in (0..=max_rowid).step_by(IMPLIED_TAGS_BATCH as usize) {
-            added += self
-                .exec(move |conn| {
-                    Ok::<_, DatabaseError>(
-                        sql_query(
-                            "INSERT OR IGNORE INTO sticker_file_tag (sticker_file_id, tag)
-                             SELECT s.sticker_file_id, c.implied FROM sticker_file_tag s
-                             JOIN tag_closure c ON c.tag = s.tag AND c.implied != c.tag
-                             WHERE s.rowid > ?1 AND s.rowid <= ?2",
-                        )
-                        .bind::<BigInt, _>(start)
-                        .bind::<BigInt, _>(start + IMPLIED_TAGS_BATCH)
-                        .execute(conn)?,
-                    )
-                })
-                .await?;
-        }
-        Ok(added)
     }
 
     #[tracing::instrument(skip(self), err(Debug))]

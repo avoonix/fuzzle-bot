@@ -1,7 +1,7 @@
 use diesel::dsl::count;
 use diesel::dsl::count_star;
 use diesel::prelude::*;
-use diesel::sql_query;
+use crate::database::sql_query;
 use diesel::sql_types::BigInt;
 use std::collections::HashMap;
 

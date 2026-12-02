@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub type Votes = BTreeMap<(String, Option<i64>), i64>;
 pub type Closure = BTreeMap<String, BTreeSet<String>>;
 
-fn public_direct(votes: &Votes, min_votes: i64) -> BTreeSet<String> {
+pub fn public_direct(votes: &Votes, min_votes: i64) -> BTreeSet<String> {
     let mut sums: BTreeMap<&String, i64> = BTreeMap::new();
     for ((tag, _), vote) in votes {
         *sums.entry(tag).or_default() += vote;

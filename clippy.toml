@@ -13,7 +13,17 @@ disallowed-methods = [
     { path = "teloxide::prelude::Requester::send_poll", reason = "if this method is required, create a method that only accepts markdown instead" },
     { path = "teloxide::prelude::Requester::edit_message_text_inline", reason = "if this method is required, create a method that only accepts markdown instead" },
     { path = "teloxide::prelude::Requester::edit_message_caption", reason = "if this method is required, create a method that only accepts markdown instead" },
-    { path = "teloxide::prelude::Requester::edit_message_caption_inline", reason = "if this method is required, create a method that only accepts markdown instead" }
+    { path = "teloxide::prelude::Requester::edit_message_caption_inline", reason = "if this method is required, create a method that only accepts markdown instead" },
+
+    { path = "diesel::sql_query", reason = "use the &'static str wrappers in fuzzle_bot::database (sql_query, sql, BatchExecute, PushSql); bind values instead of formatting them in" },
+    { path = "diesel::dsl::sql", reason = "use the &'static str wrappers in fuzzle_bot::database (sql_query, sql, BatchExecute, PushSql); bind values instead of formatting them in" },
+    { path = "diesel::connection::SimpleConnection::batch_execute", reason = "use the &'static str wrappers in fuzzle_bot::database (sql_query, sql, BatchExecute, PushSql); bind values instead of formatting them in" },
+    { path = "diesel::query_builder::SqlQuery::sql", reason = "use the &'static str wrappers in fuzzle_bot::database (sql_query, sql, BatchExecute, PushSql); bind values instead of formatting them in" },
+    { path = "diesel::query_builder::BoxedSqlQuery::sql", reason = "use the &'static str wrappers in fuzzle_bot::database (sql_query, sql, BatchExecute, PushSql); bind values instead of formatting them in" },
+    { path = "diesel::query_builder::BoxedCloneSqlQuery::sql", reason = "use the &'static str wrappers in fuzzle_bot::database (sql_query, sql, BatchExecute, PushSql); bind values instead of formatting them in" },
+    { path = "diesel::query_builder::sql_query::UncheckedBind::sql", reason = "use the &'static str wrappers in fuzzle_bot::database (sql_query, sql, BatchExecute, PushSql); bind values instead of formatting them in" },
+    { path = "diesel::expression::SqlLiteral::sql", reason = "use the &'static str wrappers in fuzzle_bot::database (sql_query, sql, BatchExecute, PushSql); bind values instead of formatting them in" },
+    { path = "diesel::expression::UncheckedBind::sql", reason = "use the &'static str wrappers in fuzzle_bot::database (sql_query, sql, BatchExecute, PushSql); bind values instead of formatting them in" }
 ]
 
 cognitive-complexity-threshold = 8

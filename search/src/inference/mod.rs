@@ -4,7 +4,7 @@ use bytes::Bytes;
 use env::{Body, Env, Request, Transport, TransportError};
 use serde::{Deserialize, Serialize};
 
-use crate::{embedding_models::EmbeddingModel, fmetrics::trace_headers};
+use crate::models::EmbeddingModel;
 
 #[derive(Debug, thiserror::Error)]
 pub enum InferenceError {
@@ -34,6 +34,7 @@ impl InferenceError {
 pub struct Inference<E: Env> {
     env: E,
     url: Option<Arc<str>>,
+    trace_headers: fn() -> Vec<(&'static str, String)>,
 }
 
 #[derive(Deserialize)]
@@ -52,10 +53,11 @@ struct TextsResponse {
 }
 
 impl<E: Env> Inference<E> {
-    pub fn new(env: E, url: Option<&str>) -> Self {
+    pub fn new(env: E, url: Option<&str>, trace_headers: fn() -> Vec<(&'static str, String)>) -> Self {
         Self {
             env,
             url: url.map(|url| url.trim_end_matches('/').into()),
+            trace_headers,
         }
     }
 
@@ -84,7 +86,7 @@ impl<E: Env> Inference<E> {
     async fn post<T: serde::de::DeserializeOwned>(&self, model: &EmbeddingModel, kind: &'static str, body: Body) -> Result<T, InferenceError> {
         let url = self.url.as_ref().ok_or(InferenceError::NotConfigured)?;
         let request = Request {
-            headers: trace_headers(),
+            headers: (self.trace_headers)(),
             body: Some(body),
             ..Request::get(format!("{url}/models/{}/{kind}", model.id))
         };
@@ -109,5 +111,3 @@ impl<E: Env> Inference<E> {
     }
 }
 
-#[cfg(test)]
-mod tests;

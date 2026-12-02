@@ -58,7 +58,6 @@ impl<E: Env> TagSync<E> {
         if self.sync_if_due().await? || built {
             self.tag_manager.reload().await?;
         }
-        self.database.add_missing_implied_tags().await?;
         Ok(())
     }
 

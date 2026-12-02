@@ -10,7 +10,7 @@ use crate::database::{Database, Sticker, StickerSet};
 use crate::fmetrics::TracedMessage;
 use crate::inline::{InlineQueryData, SetOperation};
 use crate::message::{Keyboard, StartParameter};
-use crate::services::Services;
+use crate::services::{EdgeService, Services};
 use crate::sticker::{
     find_with_text_embedding,
     resolve_file_hashes_to_sticker_ids_and_clean_up_unreferenced_files, Match,
@@ -264,10 +264,11 @@ async fn search_tags_for_sticker<E: Env>(
     Ok(())
 }
 
-#[tracing::instrument(skip(database, user, tag_manager))]
-pub async fn query_stickers(
+#[tracing::instrument(skip(database, edge, user, tag_manager))]
+pub async fn query_stickers<E: Env>(
     tags: Vec<String>,
     database: Database,
+    edge: &EdgeService<E>,
     emoji: Vec<Emoji>,
     user: Arc<User>,
     tag_manager: TagManagerService,
@@ -277,8 +278,6 @@ pub async fn query_stickers(
 ) -> Result<Vec<Sticker>, BotError> {
     // TODO: fall back to default blacklist if blacklist is not set
     let query_empty = tags.is_empty() && emoji.is_empty();
-
-    // TODO: give warning: querying by emoji is very limited (no blacklist, only single emoji)
 
     let order = user.settings.clone().unwrap_or_default().order();
     let order = match order {
@@ -296,28 +295,13 @@ pub async fn query_stickers(
             .get_recently_used_stickers(user.id, limit as i64, offset as i64)
             .await?;
         if stickers.is_empty() {
-            database
-                .get_stickers_for_tag_query(
-                    vec![],
-                    user.blacklist.clone().into_inner(),
-                    vec![],
-                    limit as i64,
-                    offset as i64,
-                    order,
-                )
-                .await?
+            edge.find_stickers(vec![], user.blacklist.clone().into_inner(), vec![], limit, offset, order).await?
         } else {
             stickers
         }
     } else {
         let (tags, query_blacklist): (Vec<String>, Vec<String>) =
             tags.into_iter().partition(|tag| !tag.starts_with('-'));
-        if query_blacklist.is_empty() && tags.is_empty() && emoji.len() == 1 {
-            // TODO: warn the user that this is not blacklisted
-            return Ok(database
-                .get_stickers_by_emoji(&emoji[0].to_string(), limit as i64, offset as i64)
-                .await?);
-        }
         let query_blacklist: Vec<String> = query_blacklist
             .into_iter()
             .map(|tag| tag.strip_prefix('-').unwrap_or(&tag).to_string())
@@ -347,16 +331,7 @@ pub async fn query_stickers(
         // };
 
         // TODO: if tags are empty -> show the user's recently used or favorited (if implemented alread) stickers
-        database
-            .get_stickers_for_tag_query(
-                tags.clone(),
-                blacklist,
-                emoji,
-                limit as i64,
-                offset as i64,
-                order,
-            )
-            .await?
+        edge.find_stickers(tags.clone(), blacklist, emoji, limit, offset, order).await?
     };
 
     Ok(stickers)
@@ -417,6 +392,7 @@ async fn search_stickers<E: Env>(
     let stickers = query_stickers(
         tags,
         request_context.database.clone(),
+        &request_context.services.edge,
         emoji,
         request_context.user.clone(),
         request_context.tag_manager.clone(),

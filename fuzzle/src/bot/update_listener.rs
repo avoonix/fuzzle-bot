@@ -9,8 +9,10 @@ use crate::background_tasks::{start_periodic_tasks, TagManagerService, LiftServi
 use crate::services::{ExternalTelegramService, Services};
 use crate::tags::TagSync;
 use e621::Cutoff;
+use search::EdgeIndex;
 use env::{Env, RealEnv};
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use teloxide::adaptors::throttle::Limits;
@@ -50,11 +52,15 @@ impl<E: Env> BotDeps<E> {
             .throttle(Limits::default());
         let telegram = Telegram::new(env.clone(), &config.telegram_api_url, &config.telegram_bot_token);
         let database = Database::new(config.db(), config.public_tag_min_votes).await?;
+        let edge = EdgeIndex::open(config.edge_dir_path.as_ref().map(PathBuf::from))?;
+        if edge.created() {
+            database.restart_edge_backfills().await?;
+        }
         let config = Arc::new(config);
-        let services = Services::new(config.clone(), env, database.clone(), vector_db.clone(), telegram.clone());
-        tracing::info!("set up services");
         let tag_manager = TagManagerService::new(database.clone()).await?;
         tracing::info!("set up tag manager");
+        let services = Services::new(config.clone(), env, database.clone(), vector_db.clone(), telegram.clone(), edge, tag_manager.clone());
+        tracing::info!("set up services");
         let lift = LiftService::new(database.clone(), tag_manager.clone()).await;
         tracing::info!("set up lift");
         Ok(Self {
@@ -100,6 +106,9 @@ impl UpdateListener {
         }
         if config.external_telegram_service_base_url.is_none() {
             warn!("not configured: sticker-fetcher (no discovery)");
+        }
+        if config.edge_dir_path.is_none() {
+            warn!("not configured: Qdrant Edge (tag, emoji and vector searches on Edge answer empty)");
         }
         let vector_db = VectorDatabase::new(&config.vector_db_url).await?;
         let deps = BotDeps::new(config, env.clone(), vector_db).await?;

@@ -29,6 +29,9 @@ pub enum InternalError {
     #[error("inference error: {0}")]
     Inference(#[from] crate::inference::InferenceError),
 
+    #[error(transparent)]
+    Edge(#[from] search::EdgeError),
+
     #[error("image error")]
     Image(#[from] image::ImageError),
 
@@ -205,6 +208,7 @@ macro_rules! impl_error {
 impl_error!(DatabaseError, Database);
 impl_error!(VectorDatabaseError, VectorDatabase);
 impl_error!(crate::inference::InferenceError, Inference);
+impl_error!(search::EdgeError, Edge);
 impl_error!(image::ImageError, Image);
 impl_error!(teloxide::RequestError, Teloxide);
 impl_error!(reqwest::Error, Reqwest);

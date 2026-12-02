@@ -5,7 +5,7 @@ use teloxide::types::UserId;
 use tokio::time::sleep;
 use tracing::Instrument;
 
-use crate::bot::Bot;
+use crate::bot::{Bot, Telegram};
 use crate::bot::report_periodic_task_error;
 
 use crate::Config;
@@ -15,7 +15,6 @@ use crate::message::send_database_export_to_chat;
 use crate::qdrant::VectorDatabase;
 use crate::database::Priority;
 use crate::services::{EmbedStep, Services};
-use crate::simple_bot_api;
 
 use crate::tags::TagSync;
 use env::{Env, RealEnv};
@@ -68,6 +67,29 @@ pub fn start_periodic_tasks(
         });
     }
 
+    if services_clone.edge.index().is_configured() {
+        let edge = services_clone.edge.clone();
+        tokio::spawn(async move {
+            loop {
+                match edge.step().await {
+                    Ok(true) => {}
+                    Ok(false) => sleep(Duration::from_secs(1)).await,
+                    Err(err) => {
+                        tracing::error!("Edge step error: {err:?}");
+                        sleep(Duration::from_secs(5)).await;
+                    }
+                }
+            }
+        });
+        let edge = services_clone.edge.clone();
+        tokio::spawn(async move {
+            loop {
+                sleep(Duration::from_mins(5)).await;
+                report_periodic_task_error(edge.maintain().await);
+            }
+        });
+    }
+
     let import = services_clone.import.clone();
     tokio::spawn(async move {
         loop {
@@ -80,10 +102,11 @@ pub fn start_periodic_tasks(
 
     let database = database_clone.clone();
     let config = config_clone;
+    let telegram = services_clone.bot_api.clone();
     tokio::spawn(async move {
         loop {
             sleep(Duration::from_mins(15)).await;
-            let result = update_bot_description(database.clone(), config.clone())
+            let result = update_bot_description(database.clone(), config.clone(), &telegram)
                 .instrument(tracing::info_span!("periodic_update_bot_description"))
                 .await;
             report_periodic_task_error(result);
@@ -206,17 +229,15 @@ async fn clean_up_sticker_files(
     Ok(())
 }
 
-#[tracing::instrument(skip(database, config))]
-async fn update_bot_description(database: Database, config: Arc<Config>) -> Result<(), InternalError> {
+#[tracing::instrument(skip(database, config, telegram))]
+async fn update_bot_description(database: Database, config: Arc<Config>, telegram: &Telegram<RealEnv>) -> Result<(), InternalError> {
     if config.is_readonly {
         return Ok(());
     }
     let stats = database.get_stats().await?;
     let percentage_tagged = stats.tagged_stickers as f32 / stats.stickers as f32 * 100.0;
-    simple_bot_api::set_my_short_description(
-        &config.telegram_bot_token, &format!("I organize {} furry sticker sets 💚 {} taggings 💚 {} stickers ({:.1}% tagged) 💚  uwu", stats.sets, stats.taggings, stats.stickers, percentage_tagged)).await?;
-    simple_bot_api::set_my_description(
-        &config.telegram_bot_token, &format!("Hi, I am {} and I organize furry sticker sets!
+    telegram.set_my_short_description(format!("I organize {} furry sticker sets 💚 {} taggings 💚 {} stickers ({:.1}% tagged) 💚  uwu", stats.sets, stats.taggings, stats.stickers, percentage_tagged)).await?;
+    telegram.set_my_description(format!("Hi, I am {} and I organize furry sticker sets!
 
 To use me, type @{} followed some tags in any chat to find one of the {} already tagged stickers. 
 

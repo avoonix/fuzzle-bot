@@ -2,10 +2,10 @@ use diesel::delete;
 use diesel::dsl::count_star;
 use diesel::dsl::exists;
 use diesel::dsl::not;
-use diesel::dsl::sql;
+use crate::database::sql;
 use diesel::insert_into;
 use diesel::prelude::*;
-use diesel::sql_query;
+use crate::database::sql_query;
 use diesel::sql_types::BigInt;
 use diesel::sql_types::Text;
 use itertools::Itertools;
@@ -17,7 +17,7 @@ use crate::util::Emoji;
 use crate::util::StickerFileId;
 use crate::util::StickerSetId;
 use crate::tags::votes::{self, Closure, Votes};
-use diesel::connection::SimpleConnection;
+use crate::database::BatchExecute;
 use diesel::sql_types::Nullable;
 
 use super::sticker::max;
@@ -126,22 +126,10 @@ impl Database {
         set_id: &StickerSetId,
     ) -> Result<Vec<(String, i64)>, DatabaseError> {
         let set_id = set_id.to_string();
-        self
-            .exec(move |conn| {
-                Ok(sticker_file_tag::table
-                    .group_by(sticker_file_tag::tag)
-                    .select((sticker_file_tag::tag, count_star()))
-                    .filter(
-                        sticker_file_tag::sticker_file_id.eq_any(
-                            sticker::table
-                                .filter(sticker::sticker_set_id.eq(set_id))
-                                .select((sticker::sticker_file_id)),
-                        ),
-                    )
-                    .order_by(count_star().desc())
-                    .load(conn)?)
-            })
-            .await
+        self.exec(move |conn| {
+            tag_counts(conn, tag_counts_query!("SELECT sticker_file_id FROM sticker WHERE sticker_set_id = ?1"), set_id)
+        })
+        .await
     }
 
     #[tracing::instrument(skip(self), err(Debug))]
@@ -150,34 +138,16 @@ impl Database {
         sticker_file_id: &StickerFileId,
     ) -> Result<Vec<(String, i64)>, DatabaseError> {
         let sticker_file_id = sticker_file_id.to_string();
-        self
-            .exec(move |conn| {
-                let (sticker1, sticker2) = diesel::alias!(sticker as sticker1, sticker as sticker2);
-
-                Ok(sticker_file_tag::table
-                    .group_by(sticker_file_tag::tag)
-                    .select((sticker_file_tag::tag, count_star()))
-                    .filter(
-                        sticker_file_tag::sticker_file_id.eq_any(
-                            sticker1
-                                .filter(
-                                    sticker1.field(sticker::sticker_set_id).eq_any(
-                                        sticker2
-                                            .filter(
-                                                sticker2
-                                                    .field(sticker::sticker_file_id)
-                                                    .eq(&sticker_file_id),
-                                            )
-                                            .select(sticker2.field(sticker::sticker_set_id)),
-                                    ),
-                                )
-                                .select((sticker1.field(sticker::sticker_file_id))),
-                        ),
-                    )
-                    .order_by(count_star().desc())
-                    .load(conn)?)
-            })
-            .await
+        self.exec(move |conn| {
+            tag_counts(
+                conn,
+                tag_counts_query!(
+                    "SELECT s1.sticker_file_id FROM sticker s1 WHERE s1.sticker_set_id IN (SELECT s2.sticker_set_id FROM sticker s2 WHERE s2.sticker_file_id = ?1)"
+                ),
+                sticker_file_id,
+            )
+        })
+        .await
     }
 
     #[tracing::instrument(skip(self), err(Debug))]
@@ -185,28 +155,16 @@ impl Database {
         &self,
         owner_id: i64,
     ) -> Result<Vec<(String, i64)>, DatabaseError> {
-        self
-            .exec(move |conn| {
-                Ok(sticker_file_tag::table
-                    .group_by(sticker_file_tag::tag)
-                    .select((sticker_file_tag::tag, count_star()))
-                    .filter(
-                        sticker_file_tag::sticker_file_id.eq_any(
-                            sticker::table
-                                .filter(
-                                    sticker::sticker_set_id.eq_any(
-                                        sticker_set::table
-                                            .filter(sticker_set::created_by_user_id.eq(owner_id))
-                                            .select(sticker_set::id),
-                                    ),
-                                )
-                                .select((sticker::sticker_file_id)),
-                        ),
-                    )
-                    .order_by(count_star().desc())
-                    .load(conn)?)
-            })
-            .await
+        self.exec(move |conn| {
+            tag_counts(
+                conn,
+                tag_counts_query!(
+                    "SELECT sticker_file_id FROM sticker WHERE sticker_set_id IN (SELECT id FROM sticker_set WHERE created_by_user_id = ?1)"
+                ),
+                owner_id.to_string(),
+            )
+        })
+        .await
     }
 
     #[tracing::instrument(skip(self), err(Debug))]
@@ -233,32 +191,79 @@ impl Database {
     pub async fn get_all_tag_emoji_pairs(
         &self,
     ) -> Result<Vec<(Emoji, String, i64)>, DatabaseError> {
-        self
-            .exec(move |conn| {
-                let result: Vec<(String, String, i64)> = sticker_file_tag::table
-                    .inner_join(
-                        sticker::table
-                            .on(sticker::sticker_file_id.eq(sticker_file_tag::sticker_file_id)),
-                    )
-                    .group_by((
-                        // TODO: possible to use regular field selectors?
-                        sql::<diesel::sql_types::Text>("sticker.emoji"),
-                        sql::<diesel::sql_types::Text>("sticker_file_tag.tag"),
-                    ))
-                    .select((
-                        sql::<diesel::sql_types::Text>("sticker.emoji"),
-                        sql::<diesel::sql_types::Text>("sticker_file_tag.tag"),
-                        count_star(),
-                    ))
-                    .load(conn)?;
-
-                Ok(result
-                    .into_iter()
-                    .map(|(emoji, tag, count)| (Emoji::new_from_string_single(&emoji), tag, count))
-                    .collect_vec())
-            })
-            .await
+        self.exec(move |conn| {
+            let rows: Vec<EmojiTagCount> = sql_query(concat!(
+                "SELECT st.emoji AS emoji, t.tag AS tag, count(*) AS count FROM (",
+                expanded_tags!(""),
+                ") t JOIN sticker st ON st.sticker_file_id = t.sticker_file_id GROUP BY st.emoji, t.tag"
+            ))
+            .load(conn)?;
+            Ok(rows
+                .into_iter()
+                .map(|row| (Emoji::new_from_string_single(&row.emoji), row.tag, row.count))
+                .collect_vec())
+        })
+        .await
     }
+}
+
+macro_rules! expanded_tags {
+    ($filter:expr) => {
+        concat!(
+            "SELECT DISTINCT s.sticker_file_id AS sticker_file_id, coalesce(c.implied, s.tag) AS tag
+             FROM sticker_file_tag s LEFT JOIN tag_closure c ON c.tag = s.tag ",
+            $filter
+        )
+    };
+}
+pub(super) use expanded_tags;
+
+macro_rules! tag_counts_query {
+    ($files:expr) => {
+        concat!(
+            "SELECT tag, count(*) AS count FROM (",
+            expanded_tags!(concat!("WHERE s.sticker_file_id IN (", $files, ")")),
+            ") GROUP BY tag ORDER BY count DESC"
+        )
+    };
+}
+pub(super) use tag_counts_query;
+
+#[derive(QueryableByName)]
+struct TagCount {
+    #[diesel(sql_type = Text)]
+    tag: String,
+    #[diesel(sql_type = BigInt)]
+    count: i64,
+}
+
+#[derive(QueryableByName)]
+struct EmojiTagCount {
+    #[diesel(sql_type = Text)]
+    emoji: String,
+    #[diesel(sql_type = Text)]
+    tag: String,
+    #[diesel(sql_type = BigInt)]
+    count: i64,
+}
+
+#[derive(QueryableByName)]
+struct TagName {
+    #[diesel(sql_type = Text)]
+    tag: String,
+}
+
+pub(super) fn tag_names(conn: &mut SqliteConnection, query: &'static str, bind: String) -> Result<Vec<String>, DatabaseError> {
+    Ok(sql_query(query).bind::<Text, _>(bind).load::<TagName>(conn)?.into_iter().map(|row| row.tag).collect())
+}
+
+pub(super) fn tag_counts(conn: &mut SqliteConnection, query: &'static str, bind: String) -> Result<Vec<(String, i64)>, DatabaseError> {
+    Ok(sql_query(query)
+        .bind::<Text, _>(bind)
+        .load::<TagCount>(conn)?
+        .into_iter()
+        .map(|row| (row.tag, row.count))
+        .collect())
 }
 
 fn load_votes(conn: &mut SqliteConnection, file: &StickerFileId) -> QueryResult<Votes> {
@@ -296,19 +301,21 @@ pub(super) fn refresh_public_tags(conn: &mut SqliteConnection, files: &[String],
     for file in files {
         sql_query("INSERT OR IGNORE INTO public_refresh (id) VALUES (?1)").bind::<Text, _>(file).execute(conn)?;
     }
-    let desired = format!(
+    conn.batch_execute("CREATE TEMP TABLE IF NOT EXISTS public_desired (sticker_file_id TEXT NOT NULL, tag TEXT NOT NULL, PRIMARY KEY (sticker_file_id, tag))")?;
+    sql_query(
         "WITH voted AS (
              SELECT sticker_file_id, tag FROM sticker_file_tag_vote WHERE sticker_file_id IN (SELECT id FROM public_refresh)
-             GROUP BY sticker_file_id, tag HAVING sum(vote) >= {min_votes}
-         ),
-         desired AS (SELECT sticker_file_id, tag FROM voted UNION SELECT v.sticker_file_id, c.implied FROM voted v JOIN tag_closure c ON c.tag = v.tag)"
-    );
-    conn.batch_execute(&format!(
-        "{desired}
-         DELETE FROM sticker_file_tag WHERE sticker_file_id IN (SELECT id FROM public_refresh)
-             AND (sticker_file_id, tag) NOT IN (SELECT sticker_file_id, tag FROM desired);
-         {desired}
-         INSERT OR IGNORE INTO sticker_file_tag (sticker_file_id, tag) SELECT sticker_file_id, tag FROM desired;
-         DELETE FROM public_refresh;"
-    ))
+             GROUP BY sticker_file_id, tag HAVING sum(vote) >= ?1
+         )
+         INSERT OR IGNORE INTO public_desired (sticker_file_id, tag) SELECT sticker_file_id, tag FROM voted",
+    )
+    .bind::<BigInt, _>(min_votes)
+    .execute(conn)?;
+    conn.batch_execute(
+        "DELETE FROM sticker_file_tag WHERE sticker_file_id IN (SELECT id FROM public_refresh)
+             AND (sticker_file_id, tag) NOT IN (SELECT sticker_file_id, tag FROM public_desired);
+         INSERT OR IGNORE INTO sticker_file_tag (sticker_file_id, tag) SELECT sticker_file_id, tag FROM public_desired;
+         DELETE FROM public_refresh;
+         DELETE FROM public_desired;",
+    )
 }

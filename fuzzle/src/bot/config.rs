@@ -21,6 +21,7 @@ pub struct Config {
 
     pub vector_db_url: String,
     pub inference_url: Option<String>,
+    pub edge_dir_path: Option<String>,
     pub external_telegram_service_base_url: Option<String>,
 
     pub domain_name: String,

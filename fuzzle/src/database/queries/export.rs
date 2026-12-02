@@ -14,13 +14,18 @@ impl Database {
     pub async fn export_file_tagged_tag_relationships(
         &self,
     ) -> Result<Vec<(StickerFileId, String)>, DatabaseError> {
-        self
-            .exec(move |conn| {
-                Ok(sticker_file_tag::table
-                    .select((sticker_file_tag::sticker_file_id, sticker_file_tag::tag))
-                    .load(conn)?)
-            })
-            .await
+        #[derive(diesel::QueryableByName)]
+        struct Row {
+            #[diesel(sql_type = diesel::sql_types::Text)]
+            sticker_file_id: String,
+            #[diesel(sql_type = diesel::sql_types::Text)]
+            tag: String,
+        }
+        self.exec(move |conn| {
+            let rows: Vec<Row> = crate::database::sql_query(super::sticker_tagging::expanded_tags!("")).load(conn)?;
+            Ok(rows.into_iter().map(|row| (StickerFileId::from(row.sticker_file_id), row.tag)).collect())
+        })
+        .await
     }
 
     /// returns (sticker_id, sticker_file_id)

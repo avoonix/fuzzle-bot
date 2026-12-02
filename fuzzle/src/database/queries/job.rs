@@ -1,17 +1,34 @@
 use chrono::{NaiveDateTime, TimeDelta};
 use diesel::{
     prelude::*,
-    sql_query,
     sql_types::{BigInt, Integer, Nullable, Text, Timestamp},
 };
 
-use super::{super::DatabaseError, Database};
+use super::{super::{DatabaseError, sql_query}, Database};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(i32)]
 pub enum JobKind {
     Fetch = 0,
     Embed = 1,
+    EdgePoint = 2,
+    EmbedTag = 3,
+    EmbedBanned = 4,
+}
+
+impl JobKind {
+    pub const ALL: [Self; 5] = [Self::Fetch, Self::Embed, Self::EdgePoint, Self::EmbedTag, Self::EmbedBanned];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Fetch => "fetch",
+            Self::Embed => "embed",
+            Self::EdgePoint => "edge_point",
+            Self::EmbedTag => "embed_tag",
+            Self::EmbedBanned => "embed_banned",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -37,18 +54,22 @@ impl Priority {
 #[derive(Debug, Clone)]
 pub struct Job {
     pub id: i64,
+    pub kind: JobKind,
     pub target: String,
     pub model: String,
     pub priority: Priority,
     pub user_id: Option<i64>,
     pub telegram_pack_id: Option<i64>,
     pub attempts: i32,
+    pub version: i32,
 }
 
 #[derive(QueryableByName)]
 struct JobRow {
     #[diesel(sql_type = BigInt)]
     id: i64,
+    #[diesel(sql_type = Integer)]
+    kind: i32,
     #[diesel(sql_type = Text)]
     target: String,
     #[diesel(sql_type = Text)]
@@ -61,6 +82,8 @@ struct JobRow {
     telegram_pack_id: Option<i64>,
     #[diesel(sql_type = Integer)]
     attempts: i32,
+    #[diesel(sql_type = Integer)]
+    version: i32,
 }
 
 #[derive(QueryableByName)]
@@ -68,6 +91,34 @@ struct Count {
     #[diesel(sql_type = BigInt)]
     count: i64,
 }
+
+#[derive(QueryableByName)]
+struct Backfill {
+    #[diesel(sql_type = Integer)]
+    pass: i32,
+    #[diesel(sql_type = Text)]
+    cursor: String,
+    #[diesel(sql_type = Nullable<Timestamp>)]
+    done_at: Option<NaiveDateTime>,
+}
+
+#[derive(QueryableByName)]
+struct Id {
+    #[diesel(sql_type = Text)]
+    id: String,
+}
+
+const BACKFILL_PASSES: [&str; 3] = [
+    "SELECT id FROM banned_sticker WHERE id > ?1 AND NOT file_unavailable ORDER BY id LIMIT ?2",
+    "SELECT id FROM sticker_file f WHERE id > ?1 AND NOT file_unavailable AND EXISTS (SELECT 1 FROM sticker WHERE sticker_file_id = f.id) AND (
+         EXISTS (SELECT 1 FROM sticker_file_tag WHERE sticker_file_id = f.id)
+         OR EXISTS (SELECT 1 FROM sticker s JOIN sticker_user u ON u.sticker_id = s.id WHERE s.sticker_file_id = f.id AND u.is_favorite)
+         OR EXISTS (SELECT 1 FROM sticker s JOIN sticker_set ss ON ss.id = s.sticker_set_id
+                    WHERE s.sticker_file_id = f.id AND NOT ss.is_pending AND ss.created_at >= '2026-02-06')
+     ) ORDER BY id LIMIT ?2",
+    "SELECT id FROM sticker_file f WHERE id > ?1 AND NOT file_unavailable AND EXISTS (SELECT 1 FROM sticker WHERE sticker_file_id = f.id)
+     ORDER BY id LIMIT ?2",
+];
 
 pub const MAX_ATTEMPTS: i32 = 10;
 
@@ -112,38 +163,133 @@ impl Database {
     }
 
     #[tracing::instrument(skip(self), err(Debug))]
-    pub async fn next_job(&self, kind: JobKind, now: NaiveDateTime) -> Result<Option<Job>, DatabaseError> {
+    pub async fn next_job(&self, kinds: &[JobKind], models: &[&str], now: NaiveDateTime) -> Result<Option<Job>, DatabaseError> {
+        let kinds = serde_json::to_string(&kinds.iter().map(|kind| *kind as i32).collect::<Vec<_>>())?;
+        let models = serde_json::to_string(models)?;
         self.exec(move |conn| {
             let person = sql_query(
-                "SELECT id, target, model, priority, user_id, telegram_pack_id, attempts FROM job j
-                 WHERE kind = ?1 AND priority = 1 AND not_before <= ?2
+                "SELECT id, kind, target, model, priority, user_id, telegram_pack_id, attempts, version FROM job j
+                 WHERE kind IN (SELECT value FROM json_each(?1)) AND model IN (SELECT value FROM json_each(?3)) AND priority = 1 AND not_before <= ?2
                  ORDER BY (SELECT count(*) FROM job e WHERE e.kind = j.kind AND e.priority = 1 AND e.user_id IS j.user_id AND e.id < j.id), id
                  LIMIT 1",
             )
-            .bind::<Integer, _>(kind as i32)
+            .bind::<Text, _>(&kinds)
             .bind::<Timestamp, _>(now)
+            .bind::<Text, _>(&models)
             .get_result::<JobRow>(conn)
             .optional()?;
             let row = match person {
                 Some(row) => Some(row),
                 None => sql_query(
-                    "SELECT id, target, model, priority, user_id, telegram_pack_id, attempts FROM job
-                     WHERE kind = ?1 AND not_before <= ?2 ORDER BY priority, id LIMIT 1",
+                    "SELECT id, kind, target, model, priority, user_id, telegram_pack_id, attempts, version FROM job
+                     WHERE kind IN (SELECT value FROM json_each(?1)) AND model IN (SELECT value FROM json_each(?3)) AND not_before <= ?2
+                     ORDER BY priority, id LIMIT 1",
                 )
-                .bind::<Integer, _>(kind as i32)
+                .bind::<Text, _>(&kinds)
                 .bind::<Timestamp, _>(now)
+                .bind::<Text, _>(&models)
                 .get_result::<JobRow>(conn)
                 .optional()?,
             };
             Ok(row.map(|row| Job {
                 id: row.id,
+                kind: JobKind::ALL.into_iter().find(|kind| *kind as i32 == row.kind).unwrap_or(JobKind::Fetch),
                 target: row.target,
                 model: row.model,
                 priority: Priority::from_i32(row.priority),
                 user_id: row.user_id,
                 telegram_pack_id: row.telegram_pack_id,
                 attempts: row.attempts,
+                version: row.version,
             }))
+        })
+        .await
+    }
+
+    #[tracing::instrument(skip(self), err(Debug))]
+    pub async fn finish_job(&self, job: &Job) -> Result<(), DatabaseError> {
+        let (id, version) = (job.id, job.version);
+        self.exec(move |conn| {
+            sql_query("DELETE FROM job WHERE id = ?1 AND version = ?2").bind::<BigInt, _>(id).bind::<Integer, _>(version).execute(conn)?;
+            Ok(())
+        })
+        .await
+    }
+
+    #[tracing::instrument(skip(self, targets), err(Debug))]
+    pub async fn queue_jobs(
+        &self,
+        kind: JobKind,
+        targets: Vec<String>,
+        model: &'static str,
+        priority: Priority,
+        now: NaiveDateTime,
+    ) -> Result<(), DatabaseError> {
+        let targets = serde_json::to_string(&targets)?;
+        self.exec(move |conn| {
+            sql_query(
+                "INSERT OR IGNORE INTO job (kind, target, model, priority, not_before, created_at)
+                 SELECT ?1, value, ?2, ?3, ?4, ?4 FROM json_each(?5)",
+            )
+            .bind::<Integer, _>(kind as i32)
+            .bind::<Text, _>(model)
+            .bind::<Integer, _>(priority as i32)
+            .bind::<Timestamp, _>(now)
+            .bind::<Text, _>(targets)
+            .execute(conn)?;
+            Ok(())
+        })
+        .await
+    }
+
+    #[tracing::instrument(skip(self, job), err(Debug))]
+    pub async fn due_jobs_like(&self, job: &Job, now: NaiveDateTime, limit: i64) -> Result<Vec<(i64, String)>, DatabaseError> {
+        #[derive(QueryableByName)]
+        struct Row {
+            #[diesel(sql_type = BigInt)]
+            id: i64,
+            #[diesel(sql_type = Text)]
+            target: String,
+        }
+        let (kind, model, id) = (job.kind as i32, job.model.clone(), job.id);
+        self.exec(move |conn| {
+            let rows: Vec<Row> = sql_query(
+                "SELECT id, target FROM job WHERE kind = ?1 AND model = ?2 AND id != ?3 AND not_before <= ?4 ORDER BY priority, id LIMIT ?5",
+            )
+            .bind::<Integer, _>(kind)
+            .bind::<Text, _>(model)
+            .bind::<BigInt, _>(id)
+            .bind::<Timestamp, _>(now)
+            .bind::<BigInt, _>(limit)
+            .load(conn)?;
+            Ok(rows.into_iter().map(|row| (row.id, row.target)).collect())
+        })
+        .await
+    }
+
+    #[tracing::instrument(skip(self), err(Debug))]
+    pub async fn waiting_targets(&self, kind: JobKind, model: &'static str) -> Result<Vec<String>, DatabaseError> {
+        self.exec(move |conn| {
+            let ids: Vec<Id> = sql_query("SELECT target AS id FROM job WHERE kind = ?1 AND model = ?2")
+                .bind::<Integer, _>(kind as i32)
+                .bind::<Text, _>(model)
+                .load(conn)?;
+            Ok(ids.into_iter().map(|row| row.id).collect())
+        })
+        .await
+    }
+
+    #[tracing::instrument(skip(self, names), err(Debug))]
+    pub async fn tag_and_alias_names(&self, names: Option<Vec<String>>) -> Result<Vec<String>, DatabaseError> {
+        let names = names.map(|names| serde_json::to_string(&names)).transpose()?;
+        self.exec(move |conn| {
+            let ids: Vec<Id> = sql_query(
+                "SELECT id FROM (SELECT id FROM tag UNION SELECT alias AS id FROM tag_alias)
+                 WHERE ?1 IS NULL OR id IN (SELECT value FROM json_each(?1))",
+            )
+            .bind::<Nullable<Text>, _>(names)
+            .load(conn)?;
+            Ok(ids.into_iter().map(|row| row.id).collect())
         })
         .await
     }
@@ -237,6 +383,73 @@ impl Database {
                 .bind::<Text, _>(file_id)
                 .get_result::<Count>(conn)?;
             Ok(count.count > 0)
+        })
+        .await
+    }
+
+    #[tracing::instrument(skip(self), err(Debug))]
+    pub async fn backfill_step(&self, model: &'static str, queued: i64, now: NaiveDateTime) -> Result<bool, DatabaseError> {
+        self.exec(move |conn| {
+            conn.immediate_transaction(|conn| {
+                sql_query("INSERT OR IGNORE INTO backfill (model) VALUES (?1)").bind::<Text, _>(model).execute(conn)?;
+                let waiting: Count = sql_query("SELECT count(*) AS count FROM job WHERE kind IN (1, 4) AND model = ?1 AND priority = 4")
+                    .bind::<Text, _>(model)
+                    .get_result(conn)?;
+                let mut room = queued - waiting.count;
+                loop {
+                    let state: Backfill =
+                        sql_query("SELECT pass, cursor, done_at FROM backfill WHERE model = ?1").bind::<Text, _>(model).get_result(conn)?;
+                    if state.done_at.is_some() {
+                        return Ok(false);
+                    }
+                    if room <= 0 {
+                        return Ok(true);
+                    }
+                    let ids: Vec<Id> =
+                        sql_query(BACKFILL_PASSES[state.pass as usize]).bind::<Text, _>(state.cursor).bind::<BigInt, _>(room).load(conn)?;
+                    let kind = if state.pass == 0 { JobKind::EmbedBanned } else { JobKind::Embed };
+                    sql_query(
+                        "INSERT OR IGNORE INTO job (kind, target, model, priority, not_before, created_at)
+                         SELECT ?1, value, ?2, 4, ?3, ?3 FROM json_each(?4)",
+                    )
+                    .bind::<Integer, _>(kind as i32)
+                    .bind::<Text, _>(model)
+                    .bind::<Timestamp, _>(now)
+                    .bind::<Text, _>(serde_json::to_string(&ids.iter().map(|row| &row.id).collect::<Vec<_>>())?)
+                    .execute(conn)?;
+                    let (pass, cursor, done_at) = match ids.last() {
+                        Some(last) if ids.len() as i64 == room => (state.pass, last.id.clone(), None),
+                        _ if state.pass < 2 => (state.pass + 1, String::new(), None),
+                        _ => (state.pass, String::new(), Some(now)),
+                    };
+                    room -= ids.len() as i64;
+                    sql_query("UPDATE backfill SET pass = ?2, cursor = ?3, done_at = ?4 WHERE model = ?1")
+                        .bind::<Text, _>(model)
+                        .bind::<Integer, _>(pass)
+                        .bind::<Text, _>(cursor)
+                        .bind::<Nullable<Timestamp>, _>(done_at)
+                        .execute(conn)?;
+                }
+            })
+        })
+        .await
+    }
+
+    #[tracing::instrument(skip(self), err(Debug))]
+    pub async fn delete_backfills_except(&self, models: Vec<&'static str>) -> Result<(), DatabaseError> {
+        let models = serde_json::to_string(&models)?;
+        self.exec(move |conn| {
+            sql_query("DELETE FROM backfill WHERE model NOT IN (SELECT value FROM json_each(?1))").bind::<Text, _>(models).execute(conn)?;
+            Ok(())
+        })
+        .await
+    }
+
+    #[tracing::instrument(skip(self), err(Debug))]
+    pub async fn set_banned_file_unavailable(&self, sticker_id: String) -> Result<(), DatabaseError> {
+        self.exec(move |conn| {
+            sql_query("UPDATE banned_sticker SET file_unavailable = 1 WHERE id = ?1").bind::<Text, _>(sticker_id).execute(conn)?;
+            Ok(())
         })
         .await
     }

@@ -684,21 +684,11 @@ async fn tag_page(
     req: HttpRequest,
 ) -> actix_web::Result<impl Responder> {
     // TODO: show the tag type
-    let sets = data
-        .database
-        .get_sticker_sets_for_tag_query(vec![tag_id.clone()], vec![], 100, 0)
-        .await?; // TODO: use default blacklist
     let stickers = data
-        .database
-        .get_stickers_for_tag_query(
-            vec![tag_id.clone()],
-            vec![],
-            vec![],
-            100,
-            0,
-            Order::LatestFirst,
-        )
-        .await?;
+        .services
+        .edge
+        .find_stickers(vec![tag_id.clone()], vec![], vec![], 100, 0, Order::LatestFirst)
+        .await?; // TODO: use default blacklist
     let emojis = data
         .lift_service
         .suggest_emojis_for_tag(tag_id.clone())
@@ -727,15 +717,6 @@ async fn tag_page(
         }
 
                             h2 {
-                                "Sets containing this tag"
-                            }
-                            div class="set-grid" {
-                                @for set in &sets {
-                                    (sticker_set_list_item(&set.id))
-                                }
-                            }
-
-                            h2 {
                                 "Stickers tagged with this tag"
                             }
 
@@ -757,13 +738,10 @@ async fn emoji_page(
     req: HttpRequest,
 ) -> actix_web::Result<impl Responder> {
     let emoji = parse_first_emoji(&emoji).0.required()?;
-    // let sets = data
-    //     .database
-    //     .get_sticker_sets_for_tag_query(vec![tag_id.clone()], vec![], 100, 0)
-    //     .await?; // TODO: use default blacklist
     let stickers = data
-        .database
-        .get_stickers_by_emoji(&emoji.to_string_without_variant(), 100, 0)
+        .services
+        .edge
+        .find_stickers(vec![], vec![], vec![emoji.to_string_without_variant()], 100, 0, Order::LatestFirst)
         .await?;
     let tags = data
         .lift_service
