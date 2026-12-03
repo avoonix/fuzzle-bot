@@ -13,6 +13,7 @@ pub struct Config {
     pub e621_min_post_count: i64,
     pub e621_min_post_count_character: i64,
     pub public_tag_min_votes: i64,
+    pub db_pool_size: usize,
 
     pub bot_display_name: String, // TODO: use this instead of hardcoding
     pub greeting_sticker_id: Option<StickerId>,

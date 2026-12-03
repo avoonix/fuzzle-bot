@@ -156,7 +156,15 @@ impl Edge {
             R_FIELD: random_order(id),
         });
         let _writes = self.writes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.exists(Collection::Stickers, id)? {
+        let stored = self.stickers.retrieve(RetrieveRequest {
+            point_ids: vec![id],
+            with_payload: Some(WithPayloadInterface::Bool(true)),
+            with_vector: Some(WithVector::Bool(false)),
+        })?;
+        if let Some(record) = stored.into_iter().next() {
+            if record.payload.is_some_and(|stored| Value::Object(stored.0) == payload) {
+                return Ok(());
+            }
             self.stickers.update(UpdateOperation::PayloadOperation(PayloadOps::OverwritePayload(SetPayloadOp {
                 payload: to_payload(payload),
                 points: Some(vec![id]),

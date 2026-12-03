@@ -323,6 +323,9 @@ impl<E: Env> ImportService<E> {
             }
         }
         for model in embedding_models::ACTIVE {
+            if model.store == Store::Edge && !self.database.backfill_done(model.id).await? {
+                continue;
+            }
             match self.missing_vectors(model, files.clone()).await {
                 Ok(missing) => {
                     for file_id in missing {

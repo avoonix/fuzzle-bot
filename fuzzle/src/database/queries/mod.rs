@@ -47,9 +47,14 @@ pub struct Database {
 impl Database {
     #[tracing::instrument(name = "Database::new", err(Debug))]
     pub async fn new(path: PathBuf, public_tag_min_votes: i64) -> Result::<Self, InternalError> {
+        Self::with_pool_size(path, public_tag_min_votes, 8).await
+    }
+
+    #[tracing::instrument(name = "Database::with_pool_size", err(Debug))]
+    pub async fn with_pool_size(path: PathBuf, public_tag_min_votes: i64, pool_size: usize) -> Result::<Self, InternalError> {
         let manager = Manager::new(path.to_str().unwrap(), Runtime::Tokio1);
          let pool = Pool::builder(manager)
-        .max_size(69)
+        .max_size(pool_size)
         .pre_recycle(Hook::async_fn(|obj, metrics| {
             Box::pin(async move {
                 if metrics.recycle_count % 1_000 == 0 {
@@ -78,7 +83,7 @@ impl Database {
             conn.batch_execute("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA wal_autocheckpoint = 1000; PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
             conn.batch_execute("PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY;")
                 .unwrap();
-            conn.batch_execute("PRAGMA cache_size = -2097152; PRAGMA mmap_size = 4294967296;").unwrap();
+            conn.batch_execute("PRAGMA cache_size = -65536; PRAGMA mmap_size = 4294967296;").unwrap();
             conn.batch_execute("PRAGMA optimize=0x10002;").unwrap();
                     })
                     .await;

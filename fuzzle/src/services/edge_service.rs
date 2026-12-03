@@ -13,6 +13,7 @@ use crate::{
 };
 
 const PAYLOAD_BATCH: i64 = 1_000;
+const POINT_BATCH: i64 = 100;
 
 #[derive(Clone)]
 pub struct EdgeService<E: Env> {
@@ -88,14 +89,21 @@ impl<E: Env> EdgeService<E> {
 
     pub async fn step(&self) -> Result<bool, InternalError> {
         let now = self.now();
-        let Some(job) = self.database.next_job(&[JobKind::EdgePoint], &[""], now).await? else {
+        let jobs = self.database.next_jobs(&[JobKind::EdgePoint], &[""], now, POINT_BATCH).await?;
+        if jobs.is_empty() {
             return self.backfill_payloads(now).await;
-        };
-        match self.write_points(vec![job.target.clone()]).await {
-            Ok(()) => self.database.finish_job(&job).await?,
+        }
+        match self.write_points(jobs.iter().map(|job| job.target.clone()).collect()).await {
+            Ok(()) => {
+                for job in &jobs {
+                    self.database.finish_job(job).await?;
+                }
+            }
             Err(error) => {
-                tracing::warn!(file_id = job.target, %error, "Edge point write failed, retrying later");
-                self.database.retry_job(job.id, job.attempts + 1, now + retry_delay(job.attempts + 1)).await?;
+                tracing::warn!(%error, "Edge point writes failed, retrying later");
+                for job in &jobs {
+                    self.database.retry_job(job.id, job.attempts + 1, now + retry_delay(job.attempts + 1)).await?;
+                }
             }
         }
         Ok(true)

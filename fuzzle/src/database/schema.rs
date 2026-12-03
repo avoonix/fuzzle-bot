@@ -86,6 +86,7 @@ diesel::table! {
         attempts -> Integer,
         created_at -> Timestamp,
         version -> Integer,
+        turn -> Integer,
     }
 }
 

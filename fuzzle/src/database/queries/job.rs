@@ -77,6 +77,7 @@ struct JobRow {
     telegram_pack_id: Option<i64>,
     attempts: i64,
     version: i64,
+    turn: i64,
 }
 
 #[derive(QueryableByName)]
@@ -118,10 +119,12 @@ impl Database {
     ) -> Result<(), DatabaseError> {
         self.exec(move |conn| {
             sql_query(
-                "INSERT INTO job (kind, target, model, priority, user_id, telegram_pack_id, not_before, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)
+                "INSERT INTO job (kind, target, model, priority, user_id, telegram_pack_id, not_before, created_at, turn)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7,
+                    CASE WHEN ?4 = 1 THEN (SELECT count(*) FROM job e WHERE e.kind = ?1 AND e.priority = 1 AND e.user_id IS ?5) ELSE 0 END)
                  ON CONFLICT (kind, target, model) DO UPDATE SET
                     user_id = CASE WHEN excluded.priority < job.priority THEN excluded.user_id ELSE job.user_id END,
+                    turn = CASE WHEN excluded.priority < job.priority THEN excluded.turn ELSE job.turn END,
                     priority = min(job.priority, excluded.priority),
                     not_before = min(job.not_before, excluded.not_before),
                     telegram_pack_id = coalesce(job.telegram_pack_id, excluded.telegram_pack_id)",
@@ -141,40 +144,48 @@ impl Database {
 
     #[tracing::instrument(skip(self), err(Debug))]
     pub async fn next_job(&self, kinds: &[JobKind], models: &[&str], now: NaiveDateTime) -> Result<Option<Job>, DatabaseError> {
-        let kinds = kinds.iter().map(|kind| *kind as i64).collect::<Vec<_>>();
-        let models = models.iter().map(|model| (*model).to_owned()).collect::<Vec<_>>();
+        Ok(self.next_jobs(kinds, models, now, 1).await?.pop())
+    }
+
+    #[tracing::instrument(skip(self), err(Debug))]
+    pub async fn next_jobs(&self, kinds: &[JobKind], models: &[&str], now: NaiveDateTime, limit: i64) -> Result<Vec<Job>, DatabaseError> {
+        let pairs = kinds.iter().flat_map(|kind| models.iter().map(move |model| (*kind as i64, (*model).to_owned()))).collect::<Vec<_>>();
         self.exec(move |conn| {
-            let person = sql_query(
-                "SELECT id, kind, target, model, priority, user_id, telegram_pack_id, attempts, version FROM job j
-                 WHERE kind IN (SELECT value FROM json_each(?1)) AND model IN (SELECT value FROM json_each(?3)) AND priority = 1 AND not_before <= ?2
-                 ORDER BY (SELECT count(*) FROM job e WHERE e.kind = j.kind AND e.priority = 1 AND e.user_id IS j.user_id AND e.id < j.id), id
-                 LIMIT 1",
-            )
-            .bind::<Text, _>(serde_json::to_string(&kinds)?)
-            .bind::<Timestamp, _>(now)
-            .bind::<Text, _>(serde_json::to_string(&models)?)
-            .get_result::<JobRow>(conn)
-            .optional()?;
-            let row = match person {
-                Some(row) => Some(row),
-                None => job::table
-                    .filter(job::kind.eq_any(kinds).and(job::model.eq_any(models)).and(job::not_before.le(now)))
-                    .order_by((job::priority, job::id))
-                    .select(JobRow::as_select())
-                    .first(conn)
-                    .optional()?,
-            };
-            Ok(row.map(|row| Job {
-                id: row.id,
-                kind: JobKind::ALL.into_iter().find(|kind| *kind as i64 == row.kind).unwrap_or(JobKind::Fetch),
-                target: row.target,
-                model: row.model,
-                priority: Priority::from_i64(row.priority),
-                user_id: row.user_id,
-                telegram_pack_id: row.telegram_pack_id,
-                attempts: row.attempts,
-                version: row.version,
-            }))
+            let mut rows: Vec<JobRow> = vec![];
+            for (kind, model) in pairs {
+                rows.extend(
+                    job::table
+                        .filter(job::kind.eq(kind).and(job::model.eq(model)).and(job::not_before.le(now)))
+                        .order_by((job::priority, job::turn, job::id))
+                        .limit(limit)
+                        .select(JobRow::as_select())
+                        .load::<JobRow>(conn)?,
+                );
+            }
+            rows.sort_by_key(|row| (row.priority, row.turn, row.id));
+            rows.truncate(limit as usize);
+            Ok(rows
+                .into_iter()
+                .map(|row| Job {
+                    id: row.id,
+                    kind: JobKind::ALL.into_iter().find(|kind| *kind as i64 == row.kind).unwrap_or(JobKind::Fetch),
+                    target: row.target,
+                    model: row.model,
+                    priority: Priority::from_i64(row.priority),
+                    user_id: row.user_id,
+                    telegram_pack_id: row.telegram_pack_id,
+                    attempts: row.attempts,
+                    version: row.version,
+                })
+                .collect())
+        })
+        .await
+    }
+
+    #[tracing::instrument(skip(self), err(Debug))]
+    pub async fn backfill_done(&self, model: &'static str) -> Result<bool, DatabaseError> {
+        self.exec(move |conn| {
+            Ok(diesel::select(diesel::dsl::exists(backfill::table.find(model).filter(backfill::done_at.is_not_null()))).get_result(conn)?)
         })
         .await
     }

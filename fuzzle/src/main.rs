@@ -31,6 +31,7 @@ pub async fn init() -> Result<()> {
         .set_default("e621_min_post_count", 300)?
         .set_default("e621_min_post_count_character", 1000)?
         .set_default("public_tag_min_votes", 1)?
+        .set_default("db_pool_size", 8)?
         .set_default("telegram_api_url", "https://api.telegram.org")?
         .set_default(
             "default_blacklist",
