@@ -17,6 +17,6 @@ opt-level = 2
 lto = 'thin'
 codegen-units = 16
 panic = 'abort'
-debug = 'line-tables-only'
+debug = 'limited'
 strip = 'none'
 overflow-checks = true  
