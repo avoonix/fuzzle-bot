@@ -17,5 +17,6 @@ opt-level = 2
 lto = 'thin'
 codegen-units = 16
 panic = 'abort'
-strip = 'symbols'
+debug = 'line-tables-only'
+strip = 'none'
 overflow-checks = true  
