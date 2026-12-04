@@ -1,22 +1,28 @@
-import { createRouter, createWebHistory } from 'vue-router'
-import HomeView from '../views/HomeView.vue'
+import { createRouter, createWebHistory, RouterView } from 'vue-router'
+import TriageView from '@/views/TriageView.vue'
+import PreviewView from '@/views/PreviewView.vue'
+import TagCheckView from '@/views/TagCheckView.vue'
 import BanSetView from '@/views/BanSetView.vue'
 import BanSimilarView from '@/views/BanSimilarView.vue'
 import BannedStickersView from '@/views/BannedStickersView.vue'
-import CreatorView from '@/views/CreatorView.vue'
 
 const router = createRouter({
   history: createWebHistory(import.meta.env.BASE_URL),
   routes: [
     {
       path: '/',
-      name: 'home',
-      component: HomeView,
+      name: 'triage',
+      component: TriageView,
     },
     {
-      path: '/unapproved-by-creator',
-      name: 'creator',
-      component: CreatorView,
+      path: '/model-preview',
+      name: 'modelPreview',
+      component: PreviewView,
+    },
+    {
+      path: '/tag-check',
+      name: 'tagCheck',
+      component: TagCheckView,
     },
     {
       path: '/banned-stickers',
@@ -26,7 +32,7 @@ const router = createRouter({
     {
       path: '/bans',
       name: 'bans',
-      component: HomeView,
+      component: RouterView,
       children: [
         {
           path: 'set/:setId',
@@ -34,21 +40,13 @@ const router = createRouter({
           name: 'banSetView',
           children: [
             {
-          path: 'sticker/:stickerId/similar',
-          component: BanSimilarView,
-          name: 'banSimilarView',
-            }
-          ]
+              path: 'sticker/:stickerId/similar',
+              component: BanSimilarView,
+              name: 'banSimilarView',
+            },
+          ],
         },
       ],
-    },
-    {
-      path: '/about',
-      name: 'about',
-      // route level code-splitting
-      // this generates a separate chunk (About.[hash].js) for this route
-      // which is lazy-loaded when the route is visited.
-      component: () => import('../views/AboutView.vue'),
     },
   ],
 })

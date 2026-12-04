@@ -1,7 +1,7 @@
 use env::Env;
 use crate::background_tasks::send_daily_report;
 use crate::bot::{BotError, TelegramExt, InternalError, RequestContext};
-use crate::database::{export_database, Database, StickerIdStickerFileId};
+use crate::database::{export_database, BanReason, Database, StickerIdStickerFileId};
 use crate::message::Keyboard;
 use crate::services::{ Services};
 use crate::text::Markdown;
@@ -67,7 +67,7 @@ impl AdminCommand {
                     request_context.telegram.send_markdown(msg.chat.id, Markdown::escaped("missing set name"))
                         .await?;
                 } else {
-                    request_context.services.import.ban_sticker_set(&set_name).await?;
+                    request_context.services.import.ban_sticker_set(&set_name, BanReason::Manual).await?;
                     request_context.telegram.send_markdown(msg.chat.id, Markdown::escaped("banned set"))
                         .await?;
                 }

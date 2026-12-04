@@ -23,6 +23,8 @@ use diesel::sql_types::Nullable;
 
 use super::sticker::max;
 use super::DatabaseError;
+use super::tag_model;
+use crate::database::PublicRule;
 
 use super::Database;
 
@@ -37,20 +39,21 @@ impl Database {
         remove: Vec<String>,
         user: UserId,
     ) -> Result<usize, DatabaseError> {
-        let min_votes = self.public_tag_min_votes;
+        let rule = self.rule.clone();
         self.exec(move |conn| {
             conn.immediate_transaction(|conn| {
                 let mut changed = vec![];
                 for file in &files {
                     let before = load_votes(conn, file)?;
-                    let closure = load_closure(conn, before.keys().map(|(tag, _)| tag).chain(&add).chain(&remove))?;
+                    let model = tag_model::load_model_votes(conn, file, &rule)?;
+                    let closure = load_closure(conn, before.keys().map(|(tag, _)| tag).chain(&add).chain(&remove).chain(model.keys()))?;
                     let mut after = before.clone();
                     let implied_by_others = |tag: &String| add.iter().any(|other| other != tag && closure.get(other).is_some_and(|implied| implied.contains(tag)));
                     for tag in add.iter().filter(|tag| !implied_by_others(tag)) {
-                        votes::vote(&mut after, &closure, user, min_votes, tag, true);
+                        votes::vote(&mut after, &model, &closure, user, rule.min_votes, tag, true);
                     }
                     for tag in &remove {
-                        votes::vote(&mut after, &closure, user, min_votes, tag, false);
+                        votes::vote(&mut after, &model, &closure, user, rule.min_votes, tag, false);
                     }
                     if after == before {
                         continue;
@@ -58,14 +61,14 @@ impl Database {
                     changed.push(file.to_string());
                     for (tag, voter) in before.keys().filter(|key| !after.contains_key(key)) {
                         diesel::delete(sticker_file_tag_vote::table.filter(
-                            sticker_file_tag_vote::sticker_file_id.eq(file).and(sticker_file_tag_vote::tag.eq(tag)).and(sticker_file_tag_vote::user_id.is(voter)),
+                            sticker_file_tag_vote::sticker_file_id.eq(file).and(sticker_file_tag_vote::tag.eq(tag)).and(sticker_file_tag_vote::user_id.is(voter)).and(sticker_file_tag_vote::is_model.eq(false)),
                         ))
                         .execute(conn)?;
                     }
                     for ((tag, voter), vote) in after.iter().filter(|(key, vote)| before.get(key) != Some(vote)) {
                         sql_query(
                             "INSERT INTO sticker_file_tag_vote (sticker_file_id, tag, user_id, vote) VALUES (?1, ?2, ?3, ?4)
-                             ON CONFLICT (sticker_file_id, tag, coalesce(user_id, 0)) DO UPDATE SET vote = excluded.vote, created_at = CURRENT_TIMESTAMP",
+                             ON CONFLICT (sticker_file_id, tag, coalesce(user_id, 0), is_model) DO UPDATE SET vote = excluded.vote, created_at = CURRENT_TIMESTAMP",
                         )
                         .bind::<Text, _>(file)
                         .bind::<Text, _>(tag)
@@ -74,7 +77,7 @@ impl Database {
                         .execute(conn)?;
                     }
                 }
-                refresh_public_tags(conn, &changed, min_votes)?;
+                refresh_public_tags(conn, &changed, &rule)?;
                 QueryResult::Ok(changed.len())
             })
             .map_err(DatabaseError::from)
@@ -111,11 +114,12 @@ impl Database {
     #[tracing::instrument(skip(self), err(Debug))]
     pub async fn get_user_tag_view(&self, file: &StickerFileId, user: UserId) -> Result<Vec<String>, DatabaseError> {
         let file = file.clone();
-        let min_votes = self.public_tag_min_votes;
+        let rule = self.rule.clone();
         self.exec(move |conn| {
             let votes = load_votes(conn, &file)?;
-            let closure = load_closure(conn, votes.keys().map(|(tag, _)| tag))?;
-            Ok(votes::user_view(&votes, &closure, user, min_votes).into_iter().collect())
+            let model = tag_model::load_model_votes(conn, &file, &rule)?;
+            let closure = load_closure(conn, votes.keys().map(|(tag, _)| tag).chain(model.keys()))?;
+            Ok(votes::user_view(&votes, &model, &closure, user, rule.min_votes).into_iter().collect())
         })
         .await
     }
@@ -266,9 +270,9 @@ pub(super) fn tag_counts(conn: &mut SqliteConnection, query: &'static str, bind:
         .collect())
 }
 
-fn load_votes(conn: &mut SqliteConnection, file: &StickerFileId) -> QueryResult<Votes> {
+pub(super) fn load_votes(conn: &mut SqliteConnection, file: &StickerFileId) -> QueryResult<Votes> {
     Ok(sticker_file_tag_vote::table
-        .filter(sticker_file_tag_vote::sticker_file_id.eq(file))
+        .filter(sticker_file_tag_vote::sticker_file_id.eq(file).and(sticker_file_tag_vote::is_model.eq(false)))
         .select((sticker_file_tag_vote::tag, sticker_file_tag_vote::user_id, sticker_file_tag_vote::vote))
         .load::<(String, Option<UserId>, i64)>(conn)?
         .into_iter()
@@ -276,7 +280,7 @@ fn load_votes(conn: &mut SqliteConnection, file: &StickerFileId) -> QueryResult<
         .collect())
 }
 
-fn load_closure<'a>(conn: &mut SqliteConnection, tags: impl Iterator<Item = &'a String>) -> QueryResult<Closure> {
+pub(super) fn load_closure<'a>(conn: &mut SqliteConnection, tags: impl Iterator<Item = &'a String>) -> QueryResult<Closure> {
     let mut closure = Closure::new();
     for (tag, implied) in tag_closure::table
         .filter(tag_closure::tag.ne(tag_closure::implied).and(tag_closure::tag.eq_any(tags)))
@@ -287,7 +291,8 @@ fn load_closure<'a>(conn: &mut SqliteConnection, tags: impl Iterator<Item = &'a 
     Ok(closure)
 }
 
-pub(super) fn refresh_public_tags(conn: &mut SqliteConnection, files: &[String], min_votes: i64) -> QueryResult<()> {
+pub(super) fn refresh_public_tags(conn: &mut SqliteConnection, files: &[String], rule: &PublicRule) -> QueryResult<()> {
+    tag_model::rescore(conn, files, rule)?;
     conn.batch_execute("CREATE TEMP TABLE IF NOT EXISTS public_refresh (id TEXT PRIMARY KEY)")?;
     for file in files {
         sql_query("INSERT OR IGNORE INTO public_refresh (id) VALUES (?1)").bind::<Text, _>(file).execute(conn)?;
@@ -296,11 +301,14 @@ pub(super) fn refresh_public_tags(conn: &mut SqliteConnection, files: &[String],
     sql_query(
         "WITH voted AS (
              SELECT sticker_file_id, tag FROM sticker_file_tag_vote WHERE sticker_file_id IN (SELECT id FROM public_refresh)
-             GROUP BY sticker_file_id, tag HAVING sum(vote) >= ?1
+             GROUP BY sticker_file_id, tag
+             HAVING sum(CASE WHEN NOT is_model THEN vote WHEN vote > 0 AND ?2 THEN vote WHEN vote < 0 AND ?3 THEN vote ELSE 0 END) >= ?1
          )
          INSERT OR IGNORE INTO public_desired (sticker_file_id, tag) SELECT sticker_file_id, tag FROM voted",
     )
-    .bind::<BigInt, _>(min_votes)
+    .bind::<BigInt, _>(rule.min_votes)
+    .bind::<diesel::sql_types::Bool, _>(rule.model_yes)
+    .bind::<diesel::sql_types::Bool, _>(rule.model_no)
     .execute(conn)?;
     conn.batch_execute(
         "DELETE FROM sticker_file_tag WHERE sticker_file_id IN (SELECT id FROM public_refresh)

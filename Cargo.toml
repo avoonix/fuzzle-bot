@@ -1,16 +1,20 @@
 [workspace]
 members = [
     "fuzzle",
-    "duplicate_detector",
+    "dedupe",
     "env",
     "e621",
     "telegram",
     "search",
+    "classifier",
 ]
 resolver = "3"
 
 [workspace.package]
 rust-version = "1.100"
+
+[profile.dev.package.classifier]
+opt-level = 3
 
 [profile.release]
 opt-level = 2

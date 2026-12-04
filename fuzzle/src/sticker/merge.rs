@@ -1,6 +1,6 @@
 use std::{collections::HashMap, io::Cursor};
 
-use duplicate_detector::image_differences_within_thresholds;
+use dedupe::same_image;
 use image::{GenericImageView, Rgba, RgbaImage};
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
@@ -166,11 +166,10 @@ fn within_threshold(buf_a: Vec<u8>, buf_b: Vec<u8>) -> anyhow::Result<bool> {
     let cloned = buf_a.clone();
     let dynamic_image_a = image::load_from_memory(&buf_a)?;
     let dynamic_image_b = image::load_from_memory(&buf_b)?;
-    Ok(image_differences_within_thresholds(
-        &dynamic_image_a,
-        &dynamic_image_b,
-        &Default::default(),
-    ))
+    Ok(same_image(&dynamic_image_a, &dynamic_image_b).unwrap_or_else(|e| {
+        tracing::warn!(%e, "treated as not the same");
+        false
+    }))
 }
 
 #[tracing::instrument(skip(database))]

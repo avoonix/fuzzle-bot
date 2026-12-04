@@ -11,8 +11,8 @@ use qdrant_edge::{
     HasIdCondition, HasVectorCondition, IntegerIndexParamsBuilder, IsEmptyCondition, JsonPath, KeywordIndexParamsBuilder, Match,
     Memory, NamedQuery, OperationError, OrderBy, Payload, PayloadFieldSchema, PayloadOps, PayloadSchemaParams, PayloadSelector,
     PayloadSelectorInclude, PointId, PointInsertOperations, PointOperations, PointStructPersisted, PointVectorsPersisted,
-    QuantizationConfig, QueryEnum, QueryRequest, Range, RetrieveRequest, ScoredPoint, ScoringQuery, ScrollRequest, SetPayloadOp, StartFrom, UpdateOperation, UpdateVectorsOp, VectorNameConfig, VectorNameOperations,
-    VectorOperations, VectorPersisted, VectorStorageDatatype, VectorStructInternal, VectorStructPersisted, WithPayloadInterface, WithVector,
+    QuantizationConfig, QueryEnum, QueryRequest, Range, RetrieveRequest, ScoredPoint, ScoringQuery, ScrollRequest, SetPayloadOp, StartFrom, UpdateOperation, UpdateVectorsOp, VectorInternal, VectorNameConfig, VectorNameOperations,
+    ValueVariants, VectorOperations, VectorPersisted, VectorStorageDatatype, VectorStructInternal, VectorStructPersisted, WithPayloadInterface, WithVector,
     external::ordered_float::OrderedFloat,
 };
 use serde_json::{Value, json};
@@ -75,6 +75,7 @@ pub struct StickerPayload {
     pub tags: Vec<String>,
     pub emojis: Vec<String>,
     pub created_at: i64,
+    pub hidden: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,12 +120,13 @@ impl Edge {
         let created = !dir.join(Collection::Stickers.name()).exists();
         let keyword = || PayloadSchemaParams::Keyword(KeywordIndexParamsBuilder::new().build());
         let ordered = || PayloadSchemaParams::Integer(IntegerIndexParamsBuilder::new().lookup(false).range(true).build());
+        let boolean = || serde_json::from_value::<PayloadSchemaParams>(json!({ "type": "bool" })).unwrap_or_else(|_| unreachable!("a valid bool index"));
         Ok(Self {
             stickers: open_shard(
                 &dir.join(Collection::Stickers.name()),
                 true,
                 true,
-                vec![("tags", keyword()), ("emojis", keyword()), (NEWEST_FIELD, ordered()), (R_FIELD, ordered())],
+                vec![("tags", keyword()), ("emojis", keyword()), (NEWEST_FIELD, ordered()), (R_FIELD, ordered()), ("hidden", boolean())],
             )?,
             tags: open_shard(&dir.join(Collection::Tags.name()), false, false, vec![])?,
             banned: open_shard(&dir.join(Collection::Banned.name()), false, true, vec![])?,
@@ -152,6 +154,7 @@ impl Edge {
             "file_id": sticker.file_id,
             "tags": sticker.tags,
             "emojis": sticker.emojis,
+            "hidden": sticker.hidden,
             NEWEST_FIELD: newest_order(id, sticker.created_at),
             R_FIELD: random_order(id),
         });
@@ -236,6 +239,37 @@ impl Edge {
         }
     }
 
+    pub fn vectors(&self, collection: Collection, model: &EmbeddingModel, names: &[String]) -> Result<Vec<(String, Vec<f32>)>, EdgeError> {
+        let field = collection.name_field();
+        let records = self.shard(collection).retrieve(RetrieveRequest {
+            point_ids: names.iter().map(|name| point_id(collection, name)).collect(),
+            with_payload: Some(include(field)),
+            with_vector: Some(WithVector::Selector(vec![model.id.to_owned()])),
+        })?;
+        Ok(records
+            .into_iter()
+            .filter_map(|record| {
+                let name = record.payload?.0.get(field)?.as_str()?.to_owned();
+                let VectorStructInternal::Named(mut vectors) = record.vector? else { return None };
+                match vectors.remove(model.id)? {
+                    VectorInternal::Dense(vector) => Some((name, vector)),
+                    _ => None,
+                }
+            })
+            .collect())
+    }
+
+    /// the names nearest to the vector with their similarity, best first
+    pub fn nearest_to(&self, collection: Collection, model: &EmbeddingModel, vector: Vec<f32>, limit: usize) -> Result<Vec<(String, f32)>, EdgeError> {
+        let field = collection.name_field();
+        let points = self.shard(collection).query(QueryRequest {
+            query: Some(ScoringQuery::Vector(QueryEnum::Nearest(NamedQuery { query: VectorInternal::Dense(vector), using: Some(model.id.to_owned()) }))),
+            with_payload: include(field),
+            ..QueryRequest::new(limit)
+        })?;
+        Ok(points.into_iter().filter_map(|point| Some((point.payload?.0.get(field)?.as_str()?.to_owned(), point.score))).collect())
+    }
+
     pub fn sticker_payloads(&self) -> Result<Vec<StickerPayload>, EdgeError> {
         let mut payloads = vec![];
         let mut offset = None;
@@ -258,6 +292,7 @@ impl Edge {
                     tags: strings("tags"),
                     emojis: strings("emojis"),
                     created_at: payload[NEWEST_FIELD].as_i64().unwrap_or_default() >> 32,
+                    hidden: payload["hidden"].as_bool().unwrap_or_default(),
                 });
             }
             match next {
@@ -274,7 +309,7 @@ impl Edge {
         if !query.emojis.is_empty() {
             must.push(any("emojis", &query.emojis));
         }
-        let mut must_not = vec![];
+        let mut must_not = vec![Condition::Field(FieldCondition::new_match(path("hidden"), Match::new_value(ValueVariants::Bool(true))))];
         if !query.blacklist.is_empty() {
             must_not.push(any("tags", &query.blacklist));
         }
@@ -284,7 +319,7 @@ impl Edge {
             must_not.push(Condition::IsEmpty(IsEmptyCondition::from(path("tags"))));
         }
         filter.must = (!must.is_empty()).then_some(must);
-        filter.must_not = (!must_not.is_empty()).then_some(must_not);
+        filter.must_not = Some(must_not);
 
         let ids = match (&query.similar_to, query.order) {
             (Some(file_id), _) => self.nearest(filter, file_id, query.offset, query.limit)?,
@@ -406,6 +441,13 @@ impl EdgeIndex {
         self.0.as_ref().is_some_and(|edge| edge.created())
     }
 
+    pub fn blocking<T>(&self, unconfigured: T, f: impl FnOnce(&Edge) -> Result<T, EdgeError>) -> Result<T, EdgeError> {
+        match &self.0 {
+            Some(edge) => f(edge),
+            None => Ok(unconfigured),
+        }
+    }
+
     pub async fn run<T: Send + 'static>(
         &self,
         unconfigured: T,
@@ -432,15 +474,15 @@ fn open_shard(dir: &Path, histogram: bool, on_disk: bool, indexes: Vec<(&str, Pa
                 .build();
             config = config.vector(COLOR_HISTOGRAM.id, params);
         }
-        let shard = EdgeShard::new(dir, config.build())?;
-        for (key, schema) in indexes {
-            shard.update(UpdateOperation::FieldIndexOperation(FieldIndexOperations::CreateIndex(CreateIndex {
-                field_name: path(key),
-                field_schema: Some(PayloadFieldSchema::FieldParams(schema)),
-            })))?;
-        }
-        shard
+        EdgeShard::new(dir, config.build())?
     };
+    let existing = shard.info()?.payload_schema;
+    for (key, schema) in indexes.into_iter().filter(|(key, _)| !existing.contains_key(&path(key))) {
+        shard.update(UpdateOperation::FieldIndexOperation(FieldIndexOperations::CreateIndex(CreateIndex {
+            field_name: path(key),
+            field_schema: Some(PayloadFieldSchema::FieldParams(schema)),
+        })))?;
+    }
     let existing: Vec<String> = shard.config().vectors.keys().cloned().collect();
     for model in models::edge_models().filter(|model| !existing.iter().any(|name| name == model.id)) {
         let config: VectorNameConfig = serde_json::from_value(json!({ "dense": { "size": model.dimensions, "distance": "Cosine" } }))

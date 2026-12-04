@@ -1,10 +1,13 @@
 [package]
-name = "duplicate_detector"
+name = "dedupe"
 version = "0.1.0"
 edition = "2024"
 rust-version.workspace = true
 
 [dependencies]
 image = { version = "0.25.9", features = ["webp", "png", "jpeg", "rayon"], default-features = false }
+thiserror = "2.0.18"
+
+[dev-dependencies]
 itertools = "0"
 rayon = "1.11.0"

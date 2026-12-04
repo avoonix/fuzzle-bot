@@ -474,6 +474,7 @@ impl Database {
             sticker_file::table
                 .filter(sticker_file::id.ne_all(sticker::table.select(sticker::sticker_file_id)))
                 .filter(sticker_file::id.ne_all(sticker_file_tag::table.select(sticker_file_tag::sticker_file_id)))
+                .filter(sticker_file::id.ne_all(banned_sticker::table.select(banned_sticker::sticker_file_id)))
                 .filter(sticker_file::created_at.lt(current_time - chrono::Duration::hours(24)))
         ).returning(sticker_file::id) 
         .load(conn)?)
@@ -577,7 +578,7 @@ impl Database {
     ) -> Result<(), DatabaseError> {
         let canonical_file_id = canonical_file_id.to_string();
         let duplicate_file_id = duplicate_file_id.to_string();
-        let min_votes = self.public_tag_min_votes;
+        let rule = self.rule.clone();
               self
             .exec(move |conn| { Ok( 
                     conn.immediate_transaction(|conn| {
@@ -589,11 +590,11 @@ impl Database {
                                 .execute(conn)?;
                             
             sql_query("INSERT OR IGNORE INTO sticker_file_tag_vote (sticker_file_id, tag, user_id, vote, created_at)
-                       SELECT ?1, tag, user_id, vote, created_at FROM sticker_file_tag_vote WHERE sticker_file_id = ?2")
+                       SELECT ?1, tag, user_id, vote, created_at FROM sticker_file_tag_vote WHERE sticker_file_id = ?2 AND NOT is_model")
                                 .bind::<Text, _>(&canonical_file_id)
                                 .bind::<Text, _>(&duplicate_file_id)
                                 .execute(conn)?;
-            super::sticker_tagging::refresh_public_tags(conn, &[canonical_file_id.clone()], min_votes)?;
+            super::sticker_tagging::refresh_public_tags(conn, &[canonical_file_id.clone()], &rule)?;
             
             let stickers_affected_update = update(sticker::table)
                 .filter(sticker::sticker_file_id.eq(&duplicate_file_id))
@@ -655,55 +656,71 @@ impl Database {
             .await
     }
 
-    /// returns the set id of the now unbanned sticker; error if it was not banned
     #[tracing::instrument(skip(self), err(Debug))]
-    pub async fn unban_sticker(&self, sticker_id: &StickerId) -> Result<(StickerSetId, StickerFileId), DatabaseError> {
-        let sticker_id = sticker_id.to_string();
-        self
-            .exec(move |conn| {
-                let res = delete(banned_sticker::table.filter(banned_sticker::id.eq(sticker_id))).returning((banned_sticker::sticker_set_id, banned_sticker::sticker_file_id)).get_result(conn)?;
-                Ok(res)
+    pub async fn allow_file(&self, file_id: &StickerFileId, by: Option<UserId>, at: chrono::NaiveDateTime) -> Result<Vec<StickerSetId>, DatabaseError> {
+        let file_id = file_id.to_string();
+        self.exec(move |conn| {
+            conn.immediate_transaction(|conn| {
+                let sets: Vec<StickerSetId> =
+                    delete(banned_sticker::table.filter(banned_sticker::sticker_file_id.eq(&file_id))).returning(banned_sticker::sticker_set_id).get_results(conn)?;
+                update(sticker_file::table.find(&file_id))
+                    .set((sticker_file::allowed_by_user_id.eq(by), sticker_file::allowed_at.eq(Some(at)), sticker_file::hidden.eq(false)))
+                    .execute(conn)?;
+                QueryResult::Ok(sets.into_iter().unique().collect())
             })
+            .map_err(DatabaseError::from)
+        })
+        .await
+    }
+
+    #[tracing::instrument(skip(self), err(Debug))]
+    pub async fn is_file_allowed(&self, file_id: &StickerFileId) -> Result<bool, DatabaseError> {
+        let file_id = file_id.to_string();
+        self.exec(move |conn| Ok(diesel::select(diesel::dsl::exists(sticker_file::table.find(file_id).filter(sticker_file::allowed_at.is_not_null()))).get_result(conn)?))
             .await
     }
 
     #[tracing::instrument(skip(self), err(Debug))]
-    pub async fn ban_sticker(
-        &self,
-        sticker_id: &StickerId,
-        telegram_file_identifier: &TelegramFileId,
-        sticker_set_id: &StickerSetId,
-        sticker_file_id: &StickerFileId,
-        thumbnail_file_id: &Option<TelegramFileId>,
-        sticker_type: StickerType,
-        clip_max_match_distance: f32,
-        ban_reason: BanReason,
-    ) -> Result<(), DatabaseError> {
-        let sticker_id = sticker_id.to_string();
-        let telegram_file_identifier = telegram_file_identifier.clone();
-        let sticker_set_id = sticker_set_id.to_string();
-        let sticker_file_id = sticker_file_id.to_string();
-        let thumbnail_file_id = thumbnail_file_id.clone();
-        self
-            .exec(move |conn| {
-                insert_into(banned_sticker::table)
-                    .values((
-                        banned_sticker::id.eq(sticker_id),
-                        banned_sticker::telegram_file_identifier.eq(telegram_file_identifier),
-                        banned_sticker::sticker_set_id.eq(sticker_set_id),
-                        banned_sticker::sticker_file_id.eq(sticker_file_id),
-                        banned_sticker::thumbnail_file_id.eq(thumbnail_file_id),
-                        banned_sticker::sticker_type.eq(sticker_type),
-                        banned_sticker::clip_max_match_distance.eq(clip_max_match_distance),
-                        banned_sticker::ban_reason.eq(ban_reason),
-                    ))
-                    .on_conflict_do_nothing()
-                    .execute(conn)?;
-                Ok(())
+    pub async fn ban_file(&self, file_id: &StickerFileId, clip_max_match_distance: f32, ban_reason: BanReason, at: chrono::NaiveDateTime) -> Result<Vec<(StickerId, StickerSetId)>, DatabaseError> {
+        let file_id = file_id.to_string();
+        self.exec(move |conn| {
+            conn.immediate_transaction(|conn| {
+                let stickers: Vec<(StickerId, StickerSetId, TelegramFileId, Option<TelegramFileId>, StickerType, bool)> = sticker::table
+                    .inner_join(sticker_file::table)
+                    .filter(sticker::sticker_file_id.eq(&file_id))
+                    .select((sticker::id, sticker::sticker_set_id, sticker::telegram_file_identifier, sticker_file::thumbnail_file_id, sticker_file::sticker_type, sticker_file::file_unavailable))
+                    .load(conn)?;
+                let rows = stickers
+                    .iter()
+                    .map(|(id, set, telegram_file, thumbnail, sticker_type, unavailable)| {
+                        (
+                            banned_sticker::id.eq(id),
+                            banned_sticker::telegram_file_identifier.eq(telegram_file),
+                            banned_sticker::sticker_set_id.eq(set),
+                            banned_sticker::sticker_file_id.eq(&file_id),
+                            banned_sticker::thumbnail_file_id.eq(thumbnail),
+                            banned_sticker::sticker_type.eq(sticker_type),
+                            banned_sticker::clip_max_match_distance.eq(clip_max_match_distance),
+                            banned_sticker::ban_reason.eq(ban_reason),
+                            banned_sticker::file_unavailable.eq(unavailable),
+                            banned_sticker::created_at.eq(at),
+                        )
+                    })
+                    .collect_vec();
+                diesel::insert_or_ignore_into(banned_sticker::table).values(rows).execute(conn)?;
+                delete(sticker::table.filter(sticker::sticker_file_id.eq(&file_id))).execute(conn)?;
+                if matches!(ban_reason, BanReason::Manual | BanReason::Confirmed) {
+                    update(sticker_file::table.find(&file_id))
+                        .set((sticker_file::allowed_by_user_id.eq(None::<UserId>), sticker_file::allowed_at.eq(None::<chrono::NaiveDateTime>)))
+                        .execute(conn)?;
+                }
+                QueryResult::Ok(stickers.into_iter().map(|(id, set, ..)| (id, set)).collect())
             })
-            .await
+            .map_err(DatabaseError::from)
+        })
+        .await
     }
-    
+
     #[tracing::instrument(skip(self), err(Debug))]
     pub async fn get_random_banned_sticker(&self) -> Result<Option<BannedSticker>, DatabaseError> {
         self

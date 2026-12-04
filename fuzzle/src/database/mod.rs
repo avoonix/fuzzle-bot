@@ -10,7 +10,7 @@ mod sql;
 
 pub use error::*;
 pub use model::*;
-pub use queries::{Database, E621Checksums, TagSnapshot, Job, JobKind, Priority, MAX_ATTEMPTS, retry_delay};
+pub use queries::{Database, E621Checksums, TagSnapshot, Job, JobKind, Priority, MAX_ATTEMPTS, retry_delay, PublicRule, TagInput, TagScorer, ModerationLabel, PreviewFile, TriageRow, TriageSource};
 pub use util::*;
 pub use export::*;
 pub use schema_model::*;

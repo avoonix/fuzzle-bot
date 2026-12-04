@@ -1,128 +1,91 @@
-use image::{DynamicImage, GenericImageView};
-use itertools::Itertools;
-use rayon::prelude::*;
+use image::DynamicImage;
 
-pub struct Config {
-    single_pixel_threshold: u8,
-    neighborhood_threshold: u8,
-    neighborhood_size: u32,
+const STICKER_SIZE: u32 = 512;
+const SIGMA: f32 = 3.0;
+const MAX_NOISE: f32 = 20.0;
+const NOISE_FLOOR: f32 = 8.0;
+const MAX_PEAK_RATIO: f32 = 0.82;
+
+#[derive(Debug, thiserror::Error)]
+#[error("sticker image is {width}x{height}, expected 512 px on its longer side")]
+pub struct UnexpectedSize {
+    pub width: u32,
+    pub height: u32,
 }
 
-impl Config {
-    pub fn new(
-        single_pixel_threshold: u8,
-        neighborhood_threshold: u8,
-        neighborhood_size: u32,
-    ) -> Self {
-        Self {
-            neighborhood_threshold,
-            single_pixel_threshold,
-            neighborhood_size,
+pub fn same_image(a: &DynamicImage, b: &DynamicImage) -> Result<bool, UnexpectedSize> {
+    for img in [a, b] {
+        if img.width().max(img.height()) != STICKER_SIZE {
+            return Err(UnexpectedSize { width: img.width(), height: img.height() });
         }
     }
+    if (a.width(), a.height()) != (b.width(), b.height()) {
+        return Ok(false);
+    }
+    let (w, h) = (a.width() as usize, a.height() as usize);
+    let (a, b) = (planes(a), planes(b));
+    let visible: Vec<bool> = a[3].iter().zip(&b[3]).map(|(x, y)| x.max(*y) > 0.0).collect();
+    Ok((0..4).all(|c| {
+        let d: Vec<f32> = a[c].iter().zip(&b[c]).map(|(x, y)| x - y).collect();
+        let mut v: Vec<f32> = blur(&d, w, h).into_iter().zip(&visible).filter(|(_, v)| **v).map(|(x, _)| x.abs()).collect();
+        if v.is_empty() {
+            return true;
+        }
+        let p99 = (v.len() - 1) * 99 / 100;
+        let (_, noise, above) = v.select_nth_unstable_by(p99, f32::total_cmp);
+        let noise = *noise;
+        let peak = above.iter().copied().fold(noise, f32::max);
+        noise < MAX_NOISE && peak / (noise + NOISE_FLOOR) < MAX_PEAK_RATIO
+    }))
 }
 
-impl Default for Config {
-    fn default() -> Self {
-        Self::new(35, 20, 4)
+fn planes(img: &DynamicImage) -> [Vec<f32>; 4] {
+    let img = img.to_rgba8();
+    let mut p: [Vec<f32>; 4] = Default::default();
+    for px in img.pixels() {
+        let a = px.0[3] as f32 / 255.0;
+        let (r, g, b) = (px.0[0] as f32 * a, px.0[1] as f32 * a, px.0[2] as f32 * a);
+        p[0].push(0.299 * r + 0.587 * g + 0.114 * b);
+        p[1].push(-0.1687 * r - 0.3313 * g + 0.5 * b);
+        p[2].push(0.5 * r - 0.4187 * g - 0.0813 * b);
+        p[3].push(px.0[3] as f32);
     }
+    p
 }
 
-pub fn image_differences_within_thresholds(
-    dynamic_image_a: &DynamicImage,
-    dynamic_image_b: &DynamicImage,
-    threshold: &Config,
-) -> bool {
-    if dynamic_image_a.dimensions() != dynamic_image_b.dimensions() {
-        return false;
-    }
-
-    let any_pixel_is_above_threshold = (0..dynamic_image_a.width())
-        .flat_map(|x| (0..dynamic_image_a.height()).map(move |y| (x, y)))
-        .collect_vec()
-        .par_iter()
-        .any(|(x, y)| {
-            let d = get_pixel_and_neighborhood_differences(
-                dynamic_image_a,
-                dynamic_image_b,
-                *x,
-                *y,
-                threshold.neighborhood_size,
-            );
-            d.max_diff_single_pixel as u8 > threshold.single_pixel_threshold
-                && d.max_diff_neighborhood as u8 > threshold.neighborhood_threshold
-        });
-
-    !any_pixel_is_above_threshold
-}
-
-fn get_pixel_and_neighborhood_differences(
-    image_a: &DynamicImage,
-    image_b: &DynamicImage,
-    x: u32,
-    y: u32,
-    neighborhood_size: u32,
-) -> Differences {
-    let a = image_a.get_pixel(x, y);
-    let b = image_b.get_pixel(x, y);
-
-    if a.0[3] < 20 && b.0[3] < 20 {
-        // difference does not matter if both are (almost) transparent
-        return Differences {
-            max_diff_neighborhood: 0.0,
-            max_diff_single_pixel: 0,
-        };
-    }
-
-    let max_diff_single_pixel = (0..4)
-        .map(|color_channel| (a[color_channel] as i16).abs_diff(b[color_channel] as i16))
-        .max()
-        .unwrap_or(0);
-
-    let min_x = (x as i32 - neighborhood_size as i32).max(0) as u32;
-    let min_y = (y as i32 - neighborhood_size as i32).max(0) as u32;
-    let max_x = (x + neighborhood_size).min(image_a.width());
-    let max_y = (y + neighborhood_size).min(image_a.height());
-
-    let max_diff_neighborhood = (0..4)
-        .map(|color_channel| {
-            let sum = (min_x..max_x)
-                .map(|x| {
-                    (min_y..max_y)
-                        .map(|y| {
-                            if image_a.get_pixel(x, y)[3] < 20 && image_b.get_pixel(x, y)[3] < 20 {
-                                // difference does not matter if both are (almost) transparent
-                                0
-                            } else {
-                                (image_a.get_pixel(x, y)[color_channel] as u32)
-                                    .abs_diff(image_b.get_pixel(x, y)[color_channel] as u32)
-                            }
-                        })
-                        .sum::<u32>() as f32
-                })
-                .sum::<f32>();
-            let count = ((max_x - min_x) * (max_y - min_y)) as f32;
-            let avg = sum / count;
-            avg
-        })
-        .reduce(f32::max)
-        .unwrap_or(0.0);
-
-    Differences {
-        max_diff_single_pixel,
-        max_diff_neighborhood,
-    }
-}
-
-#[derive(Debug, Default, Clone, Copy)]
-struct Differences {
-    max_diff_single_pixel: u16,
-    max_diff_neighborhood: f32,
+fn blur(v: &[f32], w: usize, h: usize) -> Vec<f32> {
+    let r = (3.0 * SIGMA).ceil() as isize;
+    let k: Vec<f32> = (-r..=r).map(|i| (-(i * i) as f32 / (2.0 * SIGMA * SIGMA)).exp()).collect();
+    let sum: f32 = k.iter().sum();
+    let k: Vec<f32> = k.iter().map(|x| x / sum).collect();
+    let pass = |v: &[f32], horizontal: bool| {
+        let mut out = vec![0.0; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                out[y * w + x] = k
+                    .iter()
+                    .enumerate()
+                    .map(|(j, kj)| {
+                        let o = j as isize - r;
+                        let (xx, yy) = if horizontal {
+                            ((x as isize + o).clamp(0, w as isize - 1) as usize, y)
+                        } else {
+                            (x, (y as isize + o).clamp(0, h as isize - 1) as usize)
+                        };
+                        kj * v[yy * w + xx]
+                    })
+                    .sum();
+            }
+        }
+        out
+    };
+    pass(&pass(v, true), false)
 }
 
 #[cfg(test)]
 mod tests {
     use itertools::Itertools;
+    use rayon::prelude::*;
     use std::ops::Add;
     use std::{
         fs,
@@ -198,8 +161,7 @@ mod tests {
             not_successful_pairs: vec![],
         };
         for (a, b) in images.iter().tuple_combinations() {
-            if image_differences_within_thresholds(&a.1, &b.1, &Default::default())
-                == expected_result
+            if same_image(&a.1, &b.1).expect(TEST_CODE_TO_WORK) == expected_result
             {
                 stats.successful += 1;
             } else {
@@ -240,10 +202,16 @@ mod tests {
             stats.not_successful
         );
         println!("incorrect pairs: {:?}", stats.not_successful_pairs);
-        assert!(stats.successful > 150);
+        assert!(stats.successful >= 394);
         // ideally, this would be 0, but we'll need to do something more sophisticated for that ._.
         // assert_eq!(stats.not_successful, 0);
     }
 
-    // TODO: unit tests
+    #[test]
+    fn requires_512_px_on_the_longer_side() {
+        let img = |w, h| DynamicImage::new_rgba8(w, h);
+        assert!(same_image(&img(320, 320), &img(320, 320)).is_err());
+        assert!(same_image(&img(512, 300), &img(512, 300)).unwrap());
+        assert!(!same_image(&img(512, 300), &img(300, 512)).unwrap());
+    }
 }

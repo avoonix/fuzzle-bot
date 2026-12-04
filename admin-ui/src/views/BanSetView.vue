@@ -19,20 +19,10 @@ const { data, error, execute: refetch } = useFetch<StickerPub[]>(url, { refetch:
 watch(error, () => console.log(error))
 
 const isBanned = ref(false)
-const isApproved = ref(false)
 
 watch(url, () => {
   isBanned.value = false;
-  isApproved.value = false;
 })
-
-const approve = async () => {
-    const { data, error } = await useFetch(`/api/sets/${route.params.setId}/approve`).post()
-    console.log(data, error)
-    if (error.value) {
-      alert(error.value)
-    }
-  }
 
 const toggleBan = async () => {
   if (isBanned.value) {
@@ -67,9 +57,6 @@ const toggleBan = async () => {
     </v-btn>
     <v-btn @click="toggleBan" v-else color="error">
       Ban
-    </v-btn>
-    <v-btn @click="approve" color="success">
-      Approve
     </v-btn>
     
     <ban-set-stickers-dialog :set-id="String(route.params.setId)" />

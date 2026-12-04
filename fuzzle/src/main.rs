@@ -31,6 +31,20 @@ pub async fn init() -> Result<()> {
         .set_default("e621_min_post_count", 300)?
         .set_default("e621_min_post_count_character", 1000)?
         .set_default("public_tag_min_votes", 1)?
+        .set_default("tag_model_votes", false)?
+        .set_default("tag_model_sure_no_votes", false)?
+        .set_default("tag_sure_yes_precision", 0.95)?
+        .set_default("tag_likely_yes_precision", 0.70)?
+        .set_default("tag_sure_no_precision", 0.99)?
+        .set_default("tag_negatives_min_yes_tags", 5)?
+        .set_default("held_out_set_share", 0.3)?
+        .set_default("training_hour_utc", 3)?
+        .set_default("classifier_hidden_size", 1024)?
+        .set_default("auto_ban", "similarity")?
+        .set_default("auto_ban_cap", 1000)?
+        .set_default("ban_precision", 0.99)?
+        .set_default("visible_ban_recall", 0.98)?
+        .set_default("set_ban_share", 0.5)?
         .set_default("db_pool_size", 8)?
         .set_default("telegram_api_url", "https://api.telegram.org")?
         .set_default(

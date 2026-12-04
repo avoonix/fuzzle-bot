@@ -38,7 +38,8 @@ pub struct BotDeps<E: Env> {
 impl<E: Env> BotDeps<E> {
     pub async fn new(config: Config, env: E, vector_db: VectorDatabase) -> Result<Self, anyhow::Error> {
         let telegram = Telegram::new(env.clone(), &config.telegram_api_url, &config.telegram_bot_token);
-        let database = Database::with_pool_size(config.db(), config.public_tag_min_votes, config.db_pool_size).await?;
+        let mut database = Database::with_pool_size(config.db(), config.public_tag_min_votes, config.db_pool_size).await?;
+        database.set_model_votes(config.tag_model_votes, config.tag_model_sure_no_votes);
         let edge = EdgeIndex::open(config.edge_dir_path.as_ref().map(PathBuf::from))?;
         if edge.created() {
             database.restart_edge_backfills().await?;

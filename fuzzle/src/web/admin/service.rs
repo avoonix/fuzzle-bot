@@ -18,7 +18,7 @@ use tracing::Instrument;
 use telegram::UserId;
 
 use crate::{
-    bot::{BotError, InternalError}, database::{BanReason, BannedSticker, Sticker, StickerSet}, services::Services, sticker::{
+    bot::{BotError, InternalError}, database::{BanReason, BannedSticker, Sticker, StickerSet, TriageSource}, services::{Decision, PreviewKind, PreviewSettings, Services}, sticker::{
         create_historgram_image, create_sticker_thumbnail, fetch_sticker_file, resolve_file_hashes_to_sticker_ids_and_clean_up_unreferenced_files,
     }, tags::Category, util::{Required, StickerId, StickerSetId}, web::shared::{AppState, thumbnail_cache_control_header}
 };
@@ -117,44 +117,13 @@ async fn get_tags(data: Data<AppState>,
     ))
 }
 
-#[derive(Deserialize)]
-pub struct CreatorQuery {
-    #[serde(rename = "userId")]
-    user_id: UserId
-}
-
-
-#[actix_web::get("/api/unapproved-by-creator")]
-#[tracing::instrument(skip(data, query))]
-async fn unapproved_by_creator(data: Data<AppState>,
-    Query(query): Query<CreatorQuery>,
-) -> actix_web::Result<impl Responder> {
-    let set = data.database.get_pending_sticker_sets_by_creator(100, 0, query.user_id).await?;
-    Ok(actix_web::web::Json(
-        set.into_iter()
-            .map(|s| StickerSetPub::from(s))
-            .collect_vec(),
-    ))
-}
-
-#[actix_web::get("/api/pending-sets")]
-#[tracing::instrument(skip(data))]
-async fn get_pending_sets(data: Data<AppState>) -> actix_web::Result<impl Responder> {
-    let set = data.database.get_pending_sticker_sets(100, 0).await?;
-    Ok(actix_web::web::Json(
-        set.into_iter()
-            .map(|s| StickerSetPub::from(s))
-            .collect_vec(),
-    ))
-}
-
 #[actix_web::post("/api/sets/{set_id}/ban")]
 #[tracing::instrument(skip(data))]
 async fn ban_set(
     Path(set_id): Path<StickerSetId>,
     data: Data<AppState>,
 ) -> actix_web::Result<impl Responder> {
-    data.services.import.ban_sticker_set(&set_id).await?;
+    data.services.import.ban_sticker_set(&set_id, BanReason::Manual).await?;
     Ok(HttpResponse::Ok().finish())
 }
 
@@ -251,113 +220,78 @@ async fn get_stickers_in_set(
     ))
 }
 
-#[actix_web::post("/api/sets/{set_id}/approve")]
+#[derive(Deserialize, Debug)]
+struct TriageQuery {
+    source: TriageSource,
+}
+
+#[actix_web::get("/api/triage")]
 #[tracing::instrument(skip(data))]
-async fn approve_set(
-    Path(set_id): Path<StickerSetId>,
-    data: Data<AppState>,
-) -> actix_web::Result<impl Responder> {
-    data.database
-        .set_sticker_set_pending(&set_id, false)
-        .await?;
+async fn triage_batch(data: Data<AppState>, Query(query): Query<TriageQuery>) -> actix_web::Result<impl Responder> {
+    Ok(Json(data.services.import.triage_batch(query.source).await?))
+}
+
+#[actix_web::get("/api/triage/{file}/neighbours")]
+#[tracing::instrument(skip(data))]
+async fn triage_neighbours(Path(file): Path<String>, data: Data<AppState>) -> actix_web::Result<impl Responder> {
+    Ok(Json(data.services.import.triage_neighbours(&file).await?))
+}
+
+#[derive(Deserialize)]
+struct NearestBody {
+    exclude: HashSet<String>,
+}
+
+#[actix_web::post("/api/triage/{file}/nearest")]
+#[tracing::instrument(skip(data, body))]
+async fn triage_nearest(Path(file): Path<String>, body: Json<NearestBody>, data: Data<AppState>) -> actix_web::Result<impl Responder> {
+    Ok(Json(data.services.import.nearest_undecided(&file, body.into_inner().exclude.into_iter().collect()).await?))
+}
+
+#[derive(Deserialize)]
+struct ConfirmBody {
+    decisions: Vec<(String, Decision)>,
+}
+
+#[actix_web::post("/api/triage/confirm")]
+#[tracing::instrument(skip(data, body))]
+async fn triage_confirm(body: Json<ConfirmBody>, data: Data<AppState>) -> actix_web::Result<impl Responder> {
+    data.services.import.confirm_triage(body.into_inner().decisions).await?;
     Ok(HttpResponse::Ok().finish())
 }
 
-#[derive(Serialize)]
-struct BanRecommendationPub {
-    matches: Vec<StickerWithSimilarityPub>,
-    banned_sticker: StickerPub,
+#[derive(Deserialize, Debug)]
+struct PreviewQuery {
+    kind: Option<PreviewKind>,
+    model_votes: bool,
+    sure_no: bool,
+    min_votes: i64,
+    classifier: bool,
+    tag: Option<String>,
 }
 
-#[actix_web::get("/api/recommend-stickers-for-ban")]
+#[actix_web::get("/api/model-preview")]
 #[tracing::instrument(skip(data))]
-async fn recommend_stickers_for_ban(data: Data<AppState>) -> actix_web::Result<impl Responder> {
-    let mut rec = vec![];
-    for _ in 0..100 {
-        let Some(banned_sticker) = data.database.get_random_banned_sticker().await? else {
-            return Ok(actix_web::web::Json(vec![]))
-        };
-        let Some(clip_vector) = data.vector_db.get_banned_sticker_clip_vector(banned_sticker.sticker_file_id.clone()).await? else {
-            tracing::info!(%banned_sticker.id, "no vector for sticker");
-            continue;
-        };
-        let best_regular_matches = data
-            .vector_db
-            .find_stickers_given_vector(clip_vector, 100, 0, Some(0.8))
-            .await?;
-
-        let matches = resolve_file_hashes_to_sticker_ids_and_clean_up_unreferenced_files(
-            data.database.clone(),
-            data.vector_db.clone(),
-            best_regular_matches,
-        )
-        .await?;
-
-        let matches = data.services.similarity.matches_to_stickers(matches).await?;
-
-        let matches = matches
-            .into_iter()
-            .map(|(s, similarity)| StickerWithSimilarityPub {
-                sticker: StickerPub::from(s),
-                similarity,
-            })
-            .collect_vec();
-        
-        if matches.is_empty() {
-            continue;
-        }
-        
-        rec.push(BanRecommendationPub {
-            banned_sticker: banned_sticker.into(),
-            matches,
-        });
-    }
-    Ok(actix_web::web::Json(rec))
+async fn model_preview(data: Data<AppState>, Query(query): Query<PreviewQuery>) -> actix_web::Result<impl Responder> {
+    let settings = PreviewSettings { model_votes: query.model_votes, sure_no: query.sure_no, min_votes: query.min_votes, classifier: query.classifier };
+    Ok(Json(data.services.import.model_preview(query.kind, settings, query.tag.filter(|tag| !tag.is_empty())).await?))
 }
 
-
-#[actix_web::post("/api/scan-all-stickers-for-bans")]
+#[actix_web::get("/api/tag-check")]
 #[tracing::instrument(skip(data))]
-async fn scan_all_stickers_for_bans(data: Data<AppState>) -> actix_web::Result<impl Responder> {
-    tokio::task::spawn(
-        async move {
-            let result: Result<(), InternalError> = async {
-                let mut next_offset = None;
-                let mut completed = 0;
-                loop {
-                    let (stickers, new_next_offset) =
-                        data.vector_db.scroll_stickers(100, next_offset).await?;
-                    for (clip_vec, histogram_vec, file_id) in stickers {
-                        let sticker = data.database.get_some_sticker_by_file_id(&file_id).await?;
-                        if let Some(sticker) = sticker {
-                            data.services
-                                .import
-                                .possibly_auto_ban_sticker(
-                                    clip_vec,
-                                    &sticker.id,
-                                    &sticker.sticker_set_id,
-                                )
-                                .await?;
-                        }
-                        completed += 1;
-                    }
-                    tracing::info!(%completed, "scan batch progress");
-                    if new_next_offset == None {
-                        break;
-                    } else {
-                        next_offset = new_next_offset;
-                    }
-                }
-                Ok(())
-            }
-            .await;
-            match result {
-                Ok(_) => tracing::info!("finished scan"),
-                Err(err) => tracing::error!(error = %err, "periodic task error: {err:?}"),
-            }
-        }
-        // .instrument(tracing::info_span!("scan_all_stickers_task")),
-    );
+async fn tag_check(data: Data<AppState>) -> actix_web::Result<impl Responder> {
+    Ok(Json(data.services.import.tag_check_batch(data.tag_manager.clone()).await?))
+}
+
+#[derive(Deserialize)]
+struct TagCheckBody {
+    decisions: Vec<(String, String, bool)>,
+}
+
+#[actix_web::post("/api/tag-check/confirm")]
+#[tracing::instrument(skip(data, body))]
+async fn tag_check_confirm(body: Json<TagCheckBody>, data: Data<AppState>) -> actix_web::Result<impl Responder> {
+    data.services.import.confirm_tag_check(body.into_inner().decisions).await?;
     Ok(HttpResponse::Ok().finish())
 }
 

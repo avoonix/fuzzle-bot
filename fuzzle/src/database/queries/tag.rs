@@ -62,12 +62,12 @@ impl Database {
     #[tracing::instrument(skip(self), err(Debug))]
     pub async fn delete_tag(&self, tag_id: &str) -> Result<(), DatabaseError> {
         let tag_id = tag_id.to_string();
-        let min_votes = self.public_tag_min_votes;
+        let rule = self.rule.clone();
         self
             .exec(move |conn| {
                 conn.immediate_transaction(|conn| {
                     delete(tag::table.filter(tag::id.eq(tag_id)).filter(tag::source.eq(OWN_TAG))).execute(conn)?;
-                    Self::rebuild_tag_tables(conn, min_votes)
+                    Self::rebuild_tag_tables(conn, &rule)
                 })
             })
             .await
@@ -85,7 +85,7 @@ impl Database {
         implications: Vec<String>,
     ) -> Result<(), DatabaseError> {
         let tag_id = tag_id.to_string();
-        let min_votes = self.public_tag_min_votes;
+        let rule = self.rule.clone();
         self
             .exec(move |conn| {
                 let aliases = (!aliases.is_empty()).then(|| StringVec::from(aliases));
@@ -116,7 +116,7 @@ impl Database {
                         tag::post_count.eq(None::<i64>),
                     ))
                     .execute(conn)?;
-                Self::rebuild_tag_tables(conn, min_votes)
+                Self::rebuild_tag_tables(conn, &rule)
                 })
             })
             .await

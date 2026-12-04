@@ -3,6 +3,8 @@ mod sticker_service;
 mod import_service;
 mod similarity_service;
 mod edge_service;
+mod model_service;
+mod triage;
 
 use std::sync::Arc;
 
@@ -11,6 +13,8 @@ pub use sticker_service::*;
 pub use import_service::*;
 pub use similarity_service::*;
 pub use edge_service::*;
+pub use model_service::*;
+pub use triage::*;
 
 use env::Env;
 
@@ -27,6 +31,7 @@ pub struct Services<E: Env> {
     pub similarity: SimilarityService<E>,
     pub inference: Inference<E>,
     pub edge: EdgeService<E>,
+    pub model: ModelService<E>,
 }
 
 impl<E: Env> Services<E> {
@@ -39,10 +44,11 @@ impl<E: Env> Services<E> {
         edge: EdgeIndex,
         tag_manager: TagManagerService,
     ) -> Self {
+        let model = ModelService::new(env.clone(), database.clone(), edge.clone(), config.clone());
         let edge = EdgeService::new(env.clone(), database.clone(), edge, tag_manager);
         let telegram = ExternalTelegramService::new(env.clone(), config.external_telegram_service_base_url.as_deref());
         let inference = Inference::new(env.clone(), config.inference_url.as_deref(), crate::fmetrics::trace_headers);
-        let import = ImportService::new(env, database.clone(), config.clone(), bot_api.clone(), vector_db.clone(), telegram.clone(), inference.clone(), edge.clone());
+        let import = ImportService::new(env, database.clone(), config.clone(), bot_api.clone(), vector_db.clone(), telegram.clone(), inference.clone(), edge.clone(), model.clone());
 
         Self {
             // ban: BanService::new(database.clone(), import.clone(), vector_db.clone()),
@@ -53,6 +59,7 @@ impl<E: Env> Services<E> {
             bot_api,
             inference,
             edge,
+            model,
         }
     }
 }

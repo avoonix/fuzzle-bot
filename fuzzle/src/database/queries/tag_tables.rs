@@ -5,6 +5,7 @@ use crate::database::BatchExecute;
 use diesel::prelude::*;
 use crate::database::sql_query;
 use diesel::sql_types::Text;
+use crate::database::PublicRule;
 use crate::database::schema::{bot_state, e621_alias, e621_implication, e621_tag, sticker_file_tag_vote, tag, tag_alias, tag_closure};
 use itertools::Itertools;
 use num_traits::FromPrimitive;
@@ -81,7 +82,7 @@ impl Database {
         let tag_rows = serde_json::to_string(&tag_rows)?;
         let aliases = serde_json::to_string(&tags.aliases)?;
         let implications = serde_json::to_string(&tags.implications)?;
-        let min_votes = self.public_tag_min_votes;
+        let rule = self.rule.clone();
         self.exec(move |conn| {
             conn.immediate_transaction::<_, DatabaseError, _>(|conn| {
                 diesel::delete(e621_tag::table).execute(conn)?;
@@ -105,13 +106,13 @@ impl Database {
                         bot_state::e621_implications_checksum.eq(&checksums.implications),
                     ))
                     .execute(conn)?;
-                Self::rebuild_tag_tables(conn, min_votes)
+                Self::rebuild_tag_tables(conn, &rule)
             })
         })
         .await
     }
 
-    pub(super) fn rebuild_tag_tables(conn: &mut SqliteConnection, min_votes: i64) -> Result<(), DatabaseError> {
+    pub(super) fn rebuild_tag_tables(conn: &mut SqliteConnection, rule: &PublicRule) -> Result<(), DatabaseError> {
         conn.batch_execute(
             "DELETE FROM tag WHERE source = 1;
              INSERT OR IGNORE INTO tag (id, category, post_count, source)
@@ -155,10 +156,10 @@ impl Database {
              SELECT s.sticker_file_id, a.tag, s.created_at
              FROM sticker_file_tag s JOIN tag_alias a ON a.alias = s.tag;
              DELETE FROM sticker_file_tag WHERE tag IN (SELECT alias FROM tag_alias);
-             INSERT INTO sticker_file_tag_vote (sticker_file_id, tag, user_id, vote, created_at)
-             SELECT v.sticker_file_id, a.tag, v.user_id, v.vote, v.created_at
+             INSERT INTO sticker_file_tag_vote (sticker_file_id, tag, user_id, is_model, vote, created_at)
+             SELECT v.sticker_file_id, a.tag, v.user_id, v.is_model, v.vote, v.created_at
              FROM sticker_file_tag_vote v JOIN tag_alias a ON a.alias = v.tag WHERE true
-             ON CONFLICT (sticker_file_id, tag, coalesce(user_id, 0)) DO UPDATE SET vote = excluded.vote, created_at = excluded.created_at
+             ON CONFLICT (sticker_file_id, tag, coalesce(user_id, 0), is_model) DO UPDATE SET vote = excluded.vote, created_at = excluded.created_at
              WHERE excluded.created_at > sticker_file_tag_vote.created_at;
              DELETE FROM sticker_file_tag_vote WHERE tag IN (SELECT alias FROM tag_alias);
              UPDATE user SET blacklist = (
@@ -167,20 +168,20 @@ impl Database {
              )
              WHERE EXISTS (SELECT 1 FROM json_each(user.blacklist) j JOIN tag_alias a ON a.alias = j.value);",
         )?;
-        super::sticker_tagging::refresh_public_tags(conn, &renamed, min_votes)?;
+        super::sticker_tagging::refresh_public_tags(conn, &renamed, rule)?;
         Ok(())
     }
 
     /// Builds the derived tag tables if they have never been built, e.g. on the first start after the migration.
     #[tracing::instrument(skip(self), err(Debug))]
     pub async fn build_tag_tables_if_missing(&self) -> Result<bool, DatabaseError> {
-        let min_votes = self.public_tag_min_votes;
+        let rule = self.rule.clone();
         self.exec(move |conn| {
             conn.immediate_transaction(|conn| {
                 if diesel::select(diesel::dsl::exists(tag_closure::table.select(tag_closure::tag))).get_result(conn)? {
                     return Ok(false);
                 }
-                Self::rebuild_tag_tables(conn, min_votes)?;
+                Self::rebuild_tag_tables(conn, &rule)?;
                 Ok(true)
             })
         })

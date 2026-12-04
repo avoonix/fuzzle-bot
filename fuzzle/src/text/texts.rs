@@ -283,7 +283,6 @@ DB: {}
 - {} stickers ({} tagged, {} sets) with {} taggings
 - {} sets fetched within 24 hours
 - least recently fetched set age: {}
-- {} pending sets
 
 user taggings (24 hours):",
             counts.stickers,
@@ -292,7 +291,6 @@ user taggings (24 hours):",
             counts.taggings,
             stats.number_of_sets_fetched_in_24_hours,
             age,
-            stats.pending_set_count,
         ));
 
         let user_taggings = taggings

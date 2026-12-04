@@ -13,14 +13,15 @@ use search::{
 use tracing::Instrument;
 
 use crate::{
-    Config,
+    AutoBan, Config,
     bot::{BotError, InternalError, Telegram, UserError},
+    classifiers::moderation::Band,
     database::{BanReason, Database, DatabaseError, Job, JobKind, MAX_ATTEMPTS, Priority, StickerType, retry_delay},
     embedding_models,
     fmetrics::sample,
     inference::Inference,
     qdrant::VectorDatabase,
-    services::{EdgeService, ExternalTelegramService},
+    services::{EdgeService, ExternalTelegramService, ModelService},
     sticker::{Histogram, automerge, calculate_color_histogram, calculate_sticker_file_hash, fetch_sticker_file},
     util::{Emoji, FloatIteratorExt, StickerFileId, StickerId, StickerSetId, decode_sticker_set_id},
 };
@@ -30,14 +31,15 @@ const TAG_BATCH: i64 = 32;
 
 #[derive(Clone)]
 pub struct ImportService<E: Env> {
-    env: E,
-    database: Database,
-    config: Arc<Config>,
+    pub(super) env: E,
+    pub(super) database: Database,
+    pub(super) config: Arc<Config>,
     telegram: Telegram<E>,
-    vector_db: VectorDatabase,
+    pub(super) vector_db: VectorDatabase,
     tg_service: ExternalTelegramService<E>,
     inference: Inference<E>,
-    edge: EdgeService<E>,
+    pub(super) edge: EdgeService<E>,
+    pub(super) model: ModelService<E>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,6 +59,7 @@ impl<E: Env> ImportService<E> {
         tg_service: ExternalTelegramService<E>,
         inference: Inference<E>,
         edge: EdgeService<E>,
+        model: ModelService<E>,
     ) -> Self {
         Self {
             env,
@@ -67,6 +70,7 @@ impl<E: Env> ImportService<E> {
             tg_service,
             inference,
             edge,
+            model,
         }
     }
 
@@ -108,7 +112,7 @@ impl<E: Env> ImportService<E> {
         Ok(())
     }
 
-    fn store_configured(&self, store: Store) -> bool {
+    pub(super) fn store_configured(&self, store: Store) -> bool {
         match store {
             Store::Server => !self.config.vector_db_url.is_empty(),
             Store::Edge => self.edge.index().is_configured(),
@@ -461,20 +465,26 @@ impl<E: Env> ImportService<E> {
             }).await? {
                 self.edge.write_points(vec![file_id.to_string()]).await?;
             }
-            let mut vectors = vec![(model.id, self.inference.image(model, buf.clone().into()).await?)];
+            let vector = self.inference.image(model, buf.clone().into()).await?;
+            let score = (model.id == embedding_models::SIGLIP2_SO400M.id).then(|| self.model.moderation_score(&vector)).flatten();
+            let mut vectors = vec![(model.id, vector)];
             if model.id == embedding_models::HISTOGRAM_WITH.id {
                 let histogram: Vec<u8> = task::spawn_blocking(move || calculate_color_histogram(buf)).await??.into();
                 vectors.push((embedding_models::COLOR_HISTOGRAM.id, histogram.into_iter().map(f32::from).collect()));
             }
             let name = file_id.to_string();
             self.edge.index().run((), move |edge| edge.write_vectors(Collection::Stickers, &name, vectors)).await?;
+            if model.id == embedding_models::SIGLIP2_SO400M.id {
+                self.database.refresh_files(vec![file_id.to_string()]).await?;
+            }
+            if let Some((score, band)) = score {
+                self.moderate_new(&file_id, score, band).await?;
+            }
             return Ok(());
         }
 
         let (histogram, vector) = self.embed_image(buf).await?;
-        if self.possibly_auto_ban_sticker(vector.clone(), &sticker.id, &sticker.sticker_set_id).await? {
-            let count = self.database.get_all_stickers_in_set(&sticker.sticker_set_id).await?.len();
-            self.possibly_auto_ban_set(&sticker.sticker_set_id, count).await?;
+        if self.possibly_auto_ban_sticker(vector.clone(), &sticker.id, &sticker.sticker_set_id, &file_id).await? {
             return Ok(());
         }
         self.vector_db.insert_sticker(vector, histogram.into(), file_id).await?;
@@ -578,9 +588,16 @@ impl<E: Env> ImportService<E> {
     #[tracing::instrument(skip(self), err(Debug))]
     async fn possibly_auto_ban_set(&self, sticker_set_id: &StickerSetId, set_sticker_count: usize) -> Result<bool, InternalError> {
         let banned_sticker_count = self.database.get_banned_sticker_count_for_set_id(sticker_set_id).await?;
-        if banned_sticker_count > 20 || banned_sticker_count as f32 > set_sticker_count as f32 * 0.3 {
+        let remove = match self.config.auto_ban {
+            AutoBan::Similarity => banned_sticker_count > 20 || banned_sticker_count as f32 > set_sticker_count as f32 * 0.3,
+            AutoBan::Classifier => {
+                let live = self.database.live_sticker_count_for_set_id(sticker_set_id.to_string()).await?;
+                banned_sticker_count as f64 > (banned_sticker_count + live) as f64 * self.config.set_ban_share
+            }
+        };
+        if remove {
             // more than 10 stickers banned or set consists of more than 30% of banned stickers
-            self.ban_sticker_set(sticker_set_id).await?;
+            self.ban_sticker_set(sticker_set_id, BanReason::Automatic).await?;
             return Ok(true);
         }
         Ok(false)
@@ -593,7 +610,21 @@ impl<E: Env> ImportService<E> {
         clip_vector: Vec<f32>,
         sticker_id: &StickerId,
         sticker_set_id: &StickerSetId,
+        sticker_file_id: &StickerFileId,
     ) -> Result<bool, InternalError> {
+        if self.config.auto_ban != AutoBan::Similarity || self.database.is_file_allowed(sticker_file_id).await? {
+            return Ok(false);
+        }
+        if self.similarity_rule_bans(clip_vector, sticker_id, sticker_set_id).await? {
+            tracing::info!(%sticker_id, "auto banning sticker");
+            self.ban_sticker(sticker_id, 0.95, BanReason::Automatic).await?; // TODO: get rid of magic number
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// today's similarity rule, without acting on it
+    pub async fn similarity_rule_bans(&self, clip_vector: Vec<f32>, sticker_id: &StickerId, sticker_set_id: &StickerSetId) -> Result<bool, InternalError> {
         // do not auto ban already tagged stickers
         let has_tags = !self.database.get_sticker_tags(sticker_id).await?.is_empty();
         if has_tags {
@@ -640,20 +671,15 @@ impl<E: Env> ImportService<E> {
                 should_ban = true;
             }
         }
-        if should_ban {
-            tracing::info!(%sticker_id, "auto banning sticker");
-            self.ban_sticker(sticker_id, 0.95, BanReason::Automatic).await?; // TODO: get rid of magic number
-            return Ok(true);
-        }
-        Ok(false)
+        Ok(should_ban)
     }
 
     /// ban set and record who is to blame for adding it
     #[tracing::instrument(skip(self), err(Debug))]
-    pub async fn ban_sticker_set(&self, set_id: &StickerSetId) -> Result<(), DatabaseError> {
+    pub async fn ban_sticker_set(&self, set_id: &StickerSetId, reason: BanReason) -> Result<(), DatabaseError> {
         let set = self.database.get_sticker_set_by_id(set_id).await?;
         self.database.delete_sticker_set(set_id).await?;
-        self.database.ban_set(set_id, set.and_then(|set| set.added_by_user_id)).await?;
+        self.database.ban_set(set_id, set.and_then(|set| set.added_by_user_id), reason, self.now()).await?;
         Ok(())
     }
 
@@ -664,61 +690,96 @@ impl<E: Env> ImportService<E> {
         self.queue_fetch(set_id, Priority::Person, original_adder, None).await
     }
 
-    /// ban a sticker that already exists in the database
     #[tracing::instrument(skip(self), err(Debug))]
     pub async fn ban_sticker(&self, sticker_id: &StickerId, clip_max_match_distance: f32, ban_reason: BanReason) -> Result<(), InternalError> {
-        let sticker_file = self
-            .database
-            .get_sticker_file_by_sticker_id(sticker_id)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("sticker file of sticker {sticker_id} not found"))?;
-        let sticker = self
-            .database
-            .get_sticker_by_id(sticker_id)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("sticker {sticker_id} not found"))?;
+        let sticker = self.database.get_sticker_by_id(sticker_id).await?.ok_or_else(|| anyhow::anyhow!("sticker {sticker_id} not found"))?;
+        self.ban_file(&sticker.sticker_file_id, clip_max_match_distance, ban_reason).await
+    }
 
+    #[tracing::instrument(skip(self), err(Debug))]
+    pub async fn ban_file(&self, file_id: &StickerFileId, clip_max_match_distance: f32, ban_reason: BanReason) -> Result<(), InternalError> {
+        let Some(sticker) = self.database.get_some_sticker_by_file_id(file_id).await? else {
+            return Ok(());
+        };
         if self.store_configured(Store::Server) {
-            let clip_vector = match self.vector_db.get_sticker_clip_vector(sticker.sticker_file_id.clone()).await? {
+            let sticker_file = self.database.get_sticker_file_by_sticker_id(&sticker.id).await?.ok_or_else(|| anyhow::anyhow!("sticker file {file_id} not found"))?;
+            let clip_vector = match self.vector_db.get_sticker_clip_vector(file_id.clone()).await? {
                 Some(v) => v,
-                None => {
-                    self.download_and_embed(sticker_file.sticker_type, &sticker.telegram_file_identifier, &sticker_file.thumbnail_file_id)
-                        .await?
-                }
+                None => self.download_and_embed(sticker_file.sticker_type, &sticker.telegram_file_identifier, &sticker_file.thumbnail_file_id).await?,
             };
-            self.vector_db.insert_banned_sticker(clip_vector, sticker.sticker_file_id.clone()).await?;
-            self.vector_db.delete_stickers(vec![sticker.sticker_file_id.clone()]).await?;
+            self.vector_db.insert_banned_sticker(clip_vector, file_id.clone()).await?;
+            self.vector_db.delete_stickers(vec![file_id.clone()]).await?;
         }
-
-        self.database.delete_sticker(sticker_id).await?;
-        self.database
-            .ban_sticker(
-                sticker_id,
-                &sticker.telegram_file_identifier,
-                &sticker.sticker_set_id,
-                &sticker.sticker_file_id,
-                &sticker_file.thumbnail_file_id,
-                sticker_file.sticker_type,
-                clip_max_match_distance,
-                ban_reason,
-            )
-            .await?;
-        for model in embedding_models::edge_models() {
-            self.database.queue_job(JobKind::EmbedBanned, sticker_id.to_string(), model.id, Priority::Person, None, None, self.now()).await?;
+        let banned = self.database.ban_file(file_id, clip_max_match_distance, ban_reason, self.now()).await?;
+        for (sticker_id, _) in &banned {
+            for model in embedding_models::edge_models() {
+                self.database.queue_job(JobKind::EmbedBanned, sticker_id.to_string(), model.id, Priority::Person, None, None, self.now()).await?;
+            }
+        }
+        let sets: Vec<StickerSetId> = banned.into_iter().map(|(_, set_id)| set_id).unique().collect();
+        for set_id in &sets {
+            let count = self.database.get_all_stickers_in_set(set_id).await?.len();
+            self.possibly_auto_ban_set(set_id, count).await?;
         }
         Ok(())
     }
 
+    async fn ban_room(&self) -> Result<i64, InternalError> {
+        let today = self.now().date().and_time(chrono::NaiveTime::MIN);
+        Ok(self.config.auto_ban_cap - self.database.classifier_bans_since(today).await?)
+    }
+
+    async fn moderate_new(&self, file_id: &StickerFileId, score: f32, band: Band) -> Result<(), InternalError> {
+        self.database.set_moderation_scores(vec![(file_id.to_string(), score)]).await?;
+        if self.config.auto_ban != AutoBan::Classifier || self.database.is_file_allowed(file_id).await? {
+            return Ok(());
+        }
+        if band == Band::Sure && self.ban_room().await? > 0 {
+            return self.ban_file(file_id, 0.0, BanReason::Classifier).await;
+        }
+        Ok(self.database.set_hidden(file_id.to_string(), band != Band::Visible).await?)
+    }
+
+    pub async fn apply_moderation(&self) -> Result<(), InternalError> {
+        let (ban, visible) = self.model.moderation_thresholds();
+        let (would_ban, would_hide) = self.database.moderation_band_counts(ban, visible).await?;
+        metrics::gauge!("fuzzle_moderation_would_ban").set(would_ban as f64);
+        metrics::gauge!("fuzzle_moderation_would_hide").set(would_hide as f64);
+        if self.config.auto_ban != AutoBan::Classifier {
+            return Ok(self.database.apply_hidden(None).await?);
+        }
+        if let Some(ban) = ban {
+            for file in self.database.ban_candidates(ban, self.ban_room().await?.max(0)).await? {
+                self.ban_file(&StickerFileId::from(file), 0.0, BanReason::Classifier).await?;
+            }
+        }
+        metrics::gauge!("fuzzle_moderation_bans_today").set((self.config.auto_ban_cap - self.ban_room().await?) as f64);
+        Ok(self.database.apply_hidden(visible).await?)
+    }
+
     pub async fn unban_sticker(&self, sticker_id: &StickerId) -> Result<(), InternalError> {
-        let (set_id, sticker_file_id) = self.database.unban_sticker(sticker_id).await?;
+        let banned = self.database.get_banned_sticker_by_sticker_id(sticker_id).await?.ok_or_else(|| anyhow::anyhow!("sticker {sticker_id} is not banned"))?;
+        self.allow_file(&banned.sticker_file_id).await
+    }
+
+    #[tracing::instrument(skip(self), err(Debug))]
+    pub async fn allow_file(&self, file_id: &StickerFileId) -> Result<(), InternalError> {
+        let sets = self.database.allow_file(file_id, Some(self.config.get_admin_user_id()), self.now()).await?;
+        if sets.is_empty() {
+            return Ok(());
+        }
         if self.store_configured(Store::Server) {
-            self.vector_db.delete_banned_stickers(vec![sticker_file_id.clone()]).await?;
+            self.vector_db.delete_banned_stickers(vec![file_id.clone()]).await?;
         }
-        if self.database.get_banned_sticker_by_sticker_file_id(&sticker_file_id).await?.is_none() {
-            let name = sticker_file_id.to_string();
-            self.edge.index().run((), move |edge| edge.delete(Collection::Banned, &name)).await?;
+        let name = file_id.to_string();
+        self.edge.index().run((), move |edge| edge.delete(Collection::Banned, &name)).await?;
+        for set_id in sets {
+            match self.database.removed_set_reason(&set_id).await? {
+                Some(BanReason::Automatic) => self.unban_sticker_set(&set_id).await?,
+                Some(_) => {}
+                None => self.queue_fetch(&set_id, Priority::Person, None, None).await?,
+            }
         }
-        self.queue_fetch(&set_id, Priority::Person, None, None).await?;
         Ok(())
     }
 }

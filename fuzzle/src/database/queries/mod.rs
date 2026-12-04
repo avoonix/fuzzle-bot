@@ -1,13 +1,16 @@
 mod edge;
 mod export;
 mod job;
+mod moderation;
 mod moderation_task;
 mod stats;
 mod sticker;
 mod sticker_set;
 mod sticker_tagging;
 mod tag;
+mod tag_model;
 mod tag_tables;
+mod triage;
 mod user;
 mod username;
 
@@ -25,6 +28,9 @@ use tracing::{error, log::LevelFilter};
 use crate::bot::InternalError;
 
 pub use tag_tables::{E621Checksums, TagSnapshot};
+pub use tag_model::{PublicRule, TagInput, TagScorer};
+pub use moderation::ModerationLabel;
+pub use triage::{PreviewFile, TriageRow, TriageSource};
 pub use job::{Job, JobKind, Priority, MAX_ATTEMPTS, retry_delay};
 
 use super::DatabaseError;
@@ -41,7 +47,7 @@ pub type SqlitePool = deadpool_diesel::Pool<deadpool_diesel::Manager<diesel::Sql
 #[derive(Clone)]
 pub struct Database {
     pool: SqlitePool,
-    public_tag_min_votes: i64,
+    rule: PublicRule,
 }
 
 impl Database {
@@ -102,7 +108,7 @@ impl Database {
         .build()
         .expect("pool to be valid");
 
-        let database = Self { pool, public_tag_min_votes };
+        let database = Self { pool, rule: PublicRule::new(public_tag_min_votes) };
 
         database.health_check().await?;
         database.run_migrations().await?;

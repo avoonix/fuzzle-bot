@@ -131,6 +131,8 @@ diesel::table! {
     removed_set (id) {
         id -> Text,
         added_by_user_id -> Nullable<BigInt>,
+        reason -> BigInt,
+        removed_at -> Timestamp,
     }
 }
 
@@ -157,6 +159,10 @@ diesel::table! {
         thumbnail_file_id -> Nullable<Text>,
         sticker_type -> Integer,
         file_unavailable -> Bool,
+        allowed_by_user_id -> Nullable<BigInt>,
+        allowed_at -> Nullable<Timestamp>,
+        moderation_score -> Nullable<Float>,
+        hidden -> Bool,
     }
 }
 
@@ -173,7 +179,7 @@ diesel::table! {
 diesel::table! {
     use crate::database::sqlite_mapping::*;
 
-    sticker_file_tag_history (id) {
+    legacy_sticker_file_tag_history (id) {
         id -> BigInt,
         sticker_file_id -> Text,
         tag -> Text,
@@ -190,6 +196,7 @@ diesel::table! {
         sticker_file_id -> Text,
         tag -> Text,
         user_id -> Nullable<BigInt>,
+        is_model -> Bool,
         vote -> BigInt,
         created_at -> Timestamp,
     }
@@ -205,7 +212,6 @@ diesel::table! {
         created_at -> Timestamp,
         added_by_user_id -> Nullable<BigInt>,
         created_by_user_id -> Nullable<Integer>,
-        is_pending -> Bool,
         next_fetch_at -> Nullable<Timestamp>,
         fetch_interval_days -> Integer,
         telegram_pack_id -> Nullable<BigInt>,
@@ -293,7 +299,7 @@ diesel::joinable!(sticker_file -> user (tags_locked_by_user_id));
 diesel::joinable!(sticker_file_tag -> sticker_file (sticker_file_id));
 diesel::joinable!(sticker_file_tag_vote -> sticker_file (sticker_file_id));
 diesel::joinable!(sticker_file_tag_vote -> user (user_id));
-diesel::joinable!(sticker_file_tag_history -> sticker_file (sticker_file_id));
+diesel::joinable!(legacy_sticker_file_tag_history -> sticker_file (sticker_file_id));
 diesel::joinable!(sticker_set -> user (added_by_user_id));
 diesel::joinable!(sticker_user -> sticker (sticker_id));
 diesel::joinable!(sticker_user -> user (user_id));
@@ -314,7 +320,7 @@ diesel::allow_tables_to_appear_in_same_query!(
     sticker,
     sticker_file,
     sticker_file_tag,
-    sticker_file_tag_history,
+    legacy_sticker_file_tag_history,
     sticker_file_tag_vote,
     sticker_set,
     sticker_user,

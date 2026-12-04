@@ -19,6 +19,8 @@ struct PayloadRow {
     tags: String,
     #[diesel(sql_type = Text)]
     emojis: String,
+    #[diesel(sql_type = diesel::sql_types::Bool)]
+    hidden: bool,
 }
 
 impl Database {
@@ -29,7 +31,8 @@ impl Database {
             let rows: Vec<PayloadRow> = sql_query(
                 "SELECT f.id, unixepoch(f.created_at) AS created_at,
                      (SELECT json_group_array(tag) FROM sticker_file_tag WHERE sticker_file_id = f.id) AS tags,
-                     (SELECT json_group_array(DISTINCT emoji) FROM sticker WHERE sticker_file_id = f.id AND emoji IS NOT NULL) AS emojis
+                     (SELECT json_group_array(DISTINCT emoji) FROM sticker WHERE sticker_file_id = f.id AND emoji IS NOT NULL) AS emojis,
+                     f.hidden
                  FROM sticker_file f
                  WHERE f.id IN (SELECT value FROM json_each(?1)) AND EXISTS (SELECT 1 FROM sticker WHERE sticker_file_id = f.id)",
             )
@@ -42,6 +45,7 @@ impl Database {
                         tags: serde_json::from_str(&row.tags)?,
                         emojis: serde_json::from_str(&row.emojis)?,
                         created_at: row.created_at,
+                        hidden: row.hidden,
                     })
                 })
                 .collect()

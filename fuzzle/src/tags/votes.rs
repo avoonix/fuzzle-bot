@@ -4,10 +4,11 @@ use telegram::UserId;
 
 pub type Votes = BTreeMap<(String, Option<UserId>), i64>;
 pub type Closure = BTreeMap<String, BTreeSet<String>>;
+pub type ModelVotes = BTreeMap<String, i64>;
 
-pub fn public_direct(votes: &Votes, min_votes: i64) -> BTreeSet<String> {
+pub fn public_direct(votes: &Votes, model: &ModelVotes, min_votes: i64) -> BTreeSet<String> {
     let mut sums: BTreeMap<&String, i64> = BTreeMap::new();
-    for ((tag, _), vote) in votes {
+    for (tag, vote) in votes.iter().map(|((tag, _), vote)| (tag, vote)).chain(model) {
         *sums.entry(tag).or_default() += vote;
     }
     sums.into_iter()
@@ -16,9 +17,9 @@ pub fn public_direct(votes: &Votes, min_votes: i64) -> BTreeSet<String> {
         .collect()
 }
 
-fn view_direct(votes: &Votes, user: UserId, min_votes: i64) -> BTreeSet<String> {
+fn view_direct(votes: &Votes, model: &ModelVotes, user: UserId, min_votes: i64) -> BTreeSet<String> {
     let own = |tag: &String| votes.get(&(tag.clone(), Some(user))).copied();
-    let mut view: BTreeSet<String> = public_direct(votes, min_votes)
+    let mut view: BTreeSet<String> = public_direct(votes, model, min_votes)
         .into_iter()
         .filter(|tag| own(tag) != Some(-1))
         .collect();
@@ -31,19 +32,19 @@ fn with_implied(tags: BTreeSet<String>, closure: &Closure) -> BTreeSet<String> {
     tags.into_iter().chain(implied).collect()
 }
 
-pub fn public_tags(votes: &Votes, closure: &Closure, min_votes: i64) -> BTreeSet<String> {
-    with_implied(public_direct(votes, min_votes), closure)
+pub fn public_tags(votes: &Votes, model: &ModelVotes, closure: &Closure, min_votes: i64) -> BTreeSet<String> {
+    with_implied(public_direct(votes, model, min_votes), closure)
 }
 
-pub fn user_view(votes: &Votes, closure: &Closure, user: UserId, min_votes: i64) -> BTreeSet<String> {
-    with_implied(view_direct(votes, user, min_votes), closure)
+pub fn user_view(votes: &Votes, model: &ModelVotes, closure: &Closure, user: UserId, min_votes: i64) -> BTreeSet<String> {
+    with_implied(view_direct(votes, model, user, min_votes), closure)
 }
 
-pub fn vote(votes: &mut Votes, closure: &Closure, user: UserId, min_votes: i64, tag: &str, add: bool) {
+pub fn vote(votes: &mut Votes, model: &ModelVotes, closure: &Closure, user: UserId, min_votes: i64, tag: &str, add: bool) {
     let key = |tag: &str| (tag.to_owned(), Some(user));
     let implies = |by: &String| by == tag || closure.get(by).is_some_and(|implied| implied.contains(tag));
     if add {
-        if user_view(votes, closure, user, min_votes).contains(tag) {
+        if user_view(votes, model, closure, user, min_votes).contains(tag) {
             return;
         }
         let implied = closure.get(tag).into_iter().flatten().map(String::as_str).chain([tag]);
@@ -52,11 +53,11 @@ pub fn vote(votes: &mut Votes, closure: &Closure, user: UserId, min_votes: i64, 
                 votes.remove(&key(implied));
             }
         }
-        if !user_view(votes, closure, user, min_votes).contains(tag) {
+        if !user_view(votes, model, closure, user, min_votes).contains(tag) {
             votes.insert(key(tag), 1);
         }
     } else {
-        let implying: BTreeSet<String> = view_direct(votes, user, min_votes)
+        let implying: BTreeSet<String> = view_direct(votes, model, user, min_votes)
             .into_iter()
             .filter(implies)
             .chain([tag.to_owned()])
@@ -66,7 +67,7 @@ pub fn vote(votes: &mut Votes, closure: &Closure, user: UserId, min_votes: i64, 
                 votes.remove(&key(implying));
             }
         }
-        let public = public_tags(votes, closure, min_votes);
+        let public = public_tags(votes, model, closure, min_votes);
         for implying in implying.into_iter().filter(|tag| public.contains(tag)) {
             votes.insert(key(&implying), -1);
         }
@@ -118,10 +119,11 @@ mod tests {
         ];
         for (name, before, user, tag, add, after, public) in cases {
             let mut v = votes(before);
-            vote(&mut v, &closure, user_id(*user), 1, tag, *add);
+            let model = ModelVotes::new();
+            vote(&mut v, &model, &closure, user_id(*user), 1, tag, *add);
             assert_eq!(v, votes(after), "{name}");
-            assert_eq!(public_tags(&v, &closure, 1), set(public), "{name}");
-            assert_eq!(user_view(&v, &closure, user_id(*user), 1).contains(*tag), *add, "{name}");
+            assert_eq!(public_tags(&v, &model, &closure, 1), set(public), "{name}");
+            assert_eq!(user_view(&v, &model, &closure, user_id(*user), 1).contains(*tag), *add, "{name}");
         }
     }
 
@@ -129,9 +131,10 @@ mod tests {
     fn view_differs_from_public_by_own_votes() {
         let closure = closure();
         let v = votes(&[("fox", 2, 1), ("fox", 1, -1), ("wolf", 1, 1), ("wolf", 3, -1)]);
-        assert_eq!(user_view(&v, &closure, user_id(1), 1), set(&["wolf", "canine", "mammal"]));
-        assert_eq!(user_view(&v, &closure, user_id(2), 1), set(&["fox", "canine", "mammal"]));
-        assert_eq!(public_tags(&v, &closure, 1), set(&[]));
-        assert_eq!(public_tags(&votes(&[("fox", 2, 1)]), &closure, 2), set(&[]));
+        let model = ModelVotes::new();
+        assert_eq!(user_view(&v, &model, &closure, user_id(1), 1), set(&["wolf", "canine", "mammal"]));
+        assert_eq!(user_view(&v, &model, &closure, user_id(2), 1), set(&["fox", "canine", "mammal"]));
+        assert_eq!(public_tags(&v, &model, &closure, 1), set(&[]));
+        assert_eq!(public_tags(&votes(&[("fox", 2, 1)]), &model, &closure, 2), set(&[]));
     }
 }

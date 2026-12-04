@@ -1,10 +1,10 @@
 <template>
   <v-app>
     <v-navigation-drawer v-model="drawer">
-      <RouterLink to="/">Home</RouterLink>
-      <RouterLink to="/about">About</RouterLink>
+      <RouterLink to="/">Triage</RouterLink>
+      <RouterLink to="/model-preview">Model preview</RouterLink>
+      <RouterLink to="/tag-check">Tag check</RouterLink>
       <RouterLink to="/banned-stickers">Banned Stickers</RouterLink>
-      <RouterLink to="/unapproved-by-creator">unapproved-by-creator</RouterLink>
     </v-navigation-drawer>
 
     <v-app-bar>

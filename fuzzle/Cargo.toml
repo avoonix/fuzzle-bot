@@ -85,6 +85,7 @@ panic = "deny"
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
+classifier = { path = "../classifier" }
 
 
 actix-files = { version = "0.7" }
@@ -116,7 +117,7 @@ once_cell = { version = "1.21.3" }
 serde_repr = "0.1.20"
 qdrant-client = { version = "1.20.0" }
 uuid = { version = "1.20.0", features = ["v5"] }
-duplicate_detector = { path = "../duplicate_detector" }
+dedupe = { path = "../dedupe" }
 env = { path = "../env" }
 bytes = "1"
 e621 = { path = "../e621" }

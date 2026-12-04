@@ -76,15 +76,10 @@ impl Database {
                         .first(conn)
                         .optional()?
                         .flatten();
-                let pending_set_count = sticker_set::table
-                    .select(count_star())
-                    .filter(sticker_set::is_pending.eq(true))
-                    .get_result(conn)?;
                 Ok(AdminStats {
                     least_recently_fetched_set_age: least_recently_fetched_set_time
                         .map(|time| now - time),
                     number_of_sets_fetched_in_24_hours,
-                    pending_set_count,
                 })
             })
             .await
@@ -100,13 +95,13 @@ impl Database {
                 let added_result: Vec<(Option<UserId>, i64)> = sticker_file_tag_vote::table
                     .group_by((sticker_file_tag_vote::user_id))
                     .select((sticker_file_tag_vote::user_id, count_star()))
-                    .filter(sticker_file_tag_vote::vote.eq(1))
+                    .filter(sticker_file_tag_vote::vote.eq(1).and(sticker_file_tag_vote::is_model.eq(false)))
                     .filter(sticker_file_tag_vote::created_at.ge(now - chrono::Duration::hours(24)))
                     .load(conn)?;
                 let removed_result: Vec<(Option<UserId>, i64)> = sticker_file_tag_vote::table
                     .group_by((sticker_file_tag_vote::user_id))
                     .select((sticker_file_tag_vote::user_id, count_star()))
-                    .filter(sticker_file_tag_vote::vote.eq(-1))
+                    .filter(sticker_file_tag_vote::vote.eq(-1).and(sticker_file_tag_vote::is_model.eq(false)))
                     .filter(sticker_file_tag_vote::created_at.ge(now - chrono::Duration::hours(24)))
                     .load(conn)?;
 

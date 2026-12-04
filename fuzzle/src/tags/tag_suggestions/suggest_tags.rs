@@ -4,11 +4,11 @@ use crate::database::Database;
 
 use crate::qdrant::VectorDatabase;
 use crate::tags::Category;
-use crate::util::{Emoji, Required, StickerId};
+use crate::util::{Emoji, Required, StickerFileId, StickerId};
 use itertools::Itertools;
 use tracing::Instrument;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use super::image_tag_similarity::suggest_closest_tags;
@@ -35,6 +35,23 @@ async fn empty_on_error(
 // - `TagSuggestions` should be a map
 // - each `Vec<ScoredTagSuggestion>` should also be a map
 
+pub async fn clip_suggestions(
+    file: &StickerFileId,
+    sticker_tags: &[String],
+    database: &Database,
+    vector_db: &VectorDatabase,
+    tag_manager: TagManagerService,
+) -> Result<Vec<String>, InternalError> {
+    let sources = tokio::try_join!(
+        empty_on_error(suggest_tags_from_similar_stickers(database, vector_db, file, 0.7, 200)),
+        empty_on_error(suggest_tags_from_similar_stickers(database, vector_db, file, 0.9, 30)),
+        empty_on_error(suggest_similar_tags(database, vector_db, tag_manager.clone(), sticker_tags)),
+        empty_on_error(suggest_closest_tags(database, vector_db, tag_manager, file)),
+    )?;
+    let merged = [sources.0, sources.1, sources.2, sources.3].into_iter().fold(vec![], ScoredTagSuggestion::merge);
+    Ok(merged.into_iter().map(|s| s.tag).filter(|tag| !sticker_tags.contains(tag)).collect())
+}
+
 #[tracing::instrument(skip(tag_manager, database, lift_service, vector_db))]
 pub async fn suggest_tags(
     sticker_id: &StickerId,
@@ -42,6 +59,7 @@ pub async fn suggest_tags(
     database: Database,
     lift_service: LiftService,
     vector_db: VectorDatabase,
+    model: Option<(Vec<(String, f32)>, BTreeSet<String>)>,
 ) -> Result<Vec<String>, BotError> {
     let sticker = database.get_sticker_by_id(sticker_id).await?.required()?;
     let set = database
@@ -51,59 +69,32 @@ pub async fn suggest_tags(
     let sticker_tags = database.get_sticker_tags(sticker_id).await?;
     let emojis = database.get_sticker_emojis(sticker_id).await?;
 
-    let suggestions = tokio::try_join!(
+    let metadata = tokio::try_join!(
         suggest_owners_tags(&database, set.created_by_user_id),
-        // db_based_sticker_tags_from_same_set:
         suggest_tags_from_same_set(&database, &set.id),
         suggest_tags_from_sets_with_same_sticker_file(&database, &sticker.sticker_file_id),
         suggest_tags_from_sets_with_same_owner(&database, set.created_by_user_id),
-        // worker_based_tf_idf:
-        lift_service.suggest_tags_for_emojis(emojis),
-        // clip_and_db_based_tags_from_similar_stickers:
-        empty_on_error(suggest_tags_from_similar_stickers(
-            &database,
-            &vector_db,
-            &sticker.sticker_file_id,
-            0.7,
-            200,
-        )),
-        empty_on_error(suggest_tags_from_similar_stickers(
-            &database,
-            &vector_db,
-            &sticker.sticker_file_id,
-            0.9,
-            30,
-        )),
-        // clip_text_embedding_based_on_existing_tags:
-        empty_on_error(suggest_similar_tags(
-            &database,
-            &vector_db,
-            tag_manager.clone(),
-            sticker_tags.as_slice(),
-        )),
-        // tag_manager_based_reverse_implications:
         suggest_tags_by_reverse_implication(&sticker_tags, tag_manager.clone()),
-        // image_to_tag_similarity_based:
-        empty_on_error(suggest_closest_tags(
-            &database,
-            &vector_db,
-            tag_manager.clone(),
-            &sticker.sticker_file_id,
-        )),
     )?;
-    let suggestions = vec![
-        suggestions.0,
-        suggestions.1,
-        suggestions.2,
-        suggestions.3,
-        suggestions.4,
-        suggestions.5,
-        suggestions.6,
-        suggestions.7,
-        suggestions.8,
-        suggestions.9,
-    ];
-    Ok(combine_suggestions_alt_1(suggestions, sticker_tags, tag_manager)?)
+    let mut suggestions = vec![metadata.0, metadata.1, metadata.2, metadata.3, metadata.4];
+    let sure_no = match model {
+        Some((tags, sure_no)) => {
+            suggestions.push(tags.into_iter().map(|(tag, score)| ScoredTagSuggestion::new(tag, f64::from(score))).collect());
+            sure_no
+        }
+        None => {
+            let vector_sources = tokio::try_join!(
+                lift_service.suggest_tags_for_emojis(emojis),
+                empty_on_error(suggest_tags_from_similar_stickers(&database, &vector_db, &sticker.sticker_file_id, 0.7, 200)),
+                empty_on_error(suggest_tags_from_similar_stickers(&database, &vector_db, &sticker.sticker_file_id, 0.9, 30)),
+                empty_on_error(suggest_similar_tags(&database, &vector_db, tag_manager.clone(), sticker_tags.as_slice())),
+                empty_on_error(suggest_closest_tags(&database, &vector_db, tag_manager.clone(), &sticker.sticker_file_id)),
+            )?;
+            suggestions.extend([vector_sources.0, vector_sources.1, vector_sources.2, vector_sources.3, vector_sources.4]);
+            BTreeSet::new()
+        }
+    };
+    Ok(combine_suggestions_alt_1(suggestions, sticker_tags, &sure_no, tag_manager)?)
 }
 
 // #[tracing::instrument(skip(tag_manager))]
@@ -214,6 +205,7 @@ pub async fn suggest_tags(
 fn combine_suggestions_alt_1(
     suggestions: Vec<Vec<ScoredTagSuggestion>>,
     sticker_tags: Vec<String>,
+    sure_no: &BTreeSet<String>,
     tag_manager: TagManagerService,
 ) -> Result<Vec<String>, InternalError> {
     let suggestion_vec = suggestions
@@ -252,7 +244,7 @@ fn combine_suggestions_alt_1(
         .into_iter()
         .sorted_unstable_by_key(|it| -it.1)
         .map(|it| it.0)
-        .filter(|suggestion| !sticker_tags.contains(&suggestion))
+        .filter(|suggestion| !sticker_tags.contains(&suggestion) && !sure_no.contains(suggestion))
         .filter(|suggestion| {
             let category = tag_manager.get_category(&suggestion);
             category

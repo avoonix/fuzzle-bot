@@ -9,7 +9,7 @@ use tracing::warn;
 
 use crate::{
     database::{
-        Order, Sticker, StickerChange, sql, sql_query, StickerIdStickerFileId, schema_model::{StickerFile, StickerSet}
+        BanReason, Order, Sticker, StickerChange, sql, sql_query, StickerIdStickerFileId, schema_model::{StickerFile, StickerSet}
     },
     util::{Emoji, StickerFileId, StickerId, StickerSetId},
 };
@@ -194,6 +194,8 @@ impl Database {
         &self,
         set_id: &StickerSetId,
         added_by_user_id: Option<UserId>,
+        reason: BanReason,
+        at: NaiveDateTime,
     ) -> Result<(), DatabaseError> {
         let set_id = set_id.to_string();
         self
@@ -202,6 +204,8 @@ impl Database {
                     .values((
                         removed_set::id.eq(set_id),
                         removed_set::added_by_user_id.eq(added_by_user_id),
+                        removed_set::reason.eq(reason),
+                        removed_set::removed_at.eq(at),
                     ))
                     .on_conflict_do_nothing()
                     .execute(conn)?;
@@ -348,54 +352,6 @@ impl Database {
     }
 
     #[tracing::instrument(skip(self), err(Debug))]
-    pub async fn get_pending_sticker_sets_by_creator(
-        &self,
-        limit: i64,
-        offset: i64,
-        created_by_user_id: UserId,
-    ) -> Result<Vec<StickerSet>, DatabaseError> {
-        self
-            .exec(move |conn| {
-                Ok(sticker_set::table
-                    .left_join(banned_sticker::table.on(
-                        banned_sticker::sticker_set_id.eq(sticker_set::id),
-                    ))
-                    .select(StickerSet::as_select())
-                    .filter((sticker_set::is_pending.eq(true)))
-                    .filter((sticker_set::created_by_user_id.eq(created_by_user_id)))
-                    .group_by(sticker_set::id)
-                    .order_by((diesel::dsl::count(banned_sticker::id).desc(), sticker_set::created_at.desc()))
-                    .limit(limit)
-                    .offset(offset)
-                    .load(conn)?)
-            })
-            .await
-    }
-
-    #[tracing::instrument(skip(self), err(Debug))]
-    pub async fn get_pending_sticker_sets(
-        &self,
-        limit: i64,
-        offset: i64,
-    ) -> Result<Vec<StickerSet>, DatabaseError> {
-        self
-            .exec(move |conn| {
-                Ok(sticker_set::table
-                    .left_join(banned_sticker::table.on(
-                        banned_sticker::sticker_set_id.eq(sticker_set::id),
-                    ))
-                    .select(StickerSet::as_select())
-                    .filter((sticker_set::is_pending.eq(true)))
-                    .group_by(sticker_set::id)
-                    .order_by((diesel::dsl::count(banned_sticker::id).desc(), sticker_set::created_at.desc()))
-                    .limit(limit)
-                    .offset(offset)
-                    .load(conn)?)
-            })
-            .await
-    }
-
-    #[tracing::instrument(skip(self), err(Debug))]
     pub async fn get_owned_sticker_set_count(&self, user_id: UserId) -> Result<i64, DatabaseError> {
         self
             .exec(move |conn| {
@@ -446,17 +402,9 @@ impl Database {
     }
 
     #[tracing::instrument(skip(self), err(Debug))]
-    pub async fn set_sticker_set_pending(&self, set_id: &StickerSetId, is_pending: bool) -> Result<(), DatabaseError> {
+    pub async fn removed_set_reason(&self, set_id: &StickerSetId) -> Result<Option<BanReason>, DatabaseError> {
         let set_id = set_id.to_string();
-        self
-            .exec(move |conn| {
-        let changed = update(sticker_set::table)
-            .filter(sticker_set::id.eq(set_id))
-            .set((sticker_set::is_pending.eq(is_pending)))
-            .execute(conn)?;
-        Ok(())
-            })
-            .await
+        self.exec(move |conn| Ok(removed_set::table.find(set_id).select(removed_set::reason).first(conn).optional()?)).await
     }
 
     #[tracing::instrument(skip(self), err(Debug))]

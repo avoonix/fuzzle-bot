@@ -13,7 +13,7 @@ use crate::database::Database;
 use crate::message::send_database_export_to_chat;
 use crate::qdrant::VectorDatabase;
 use crate::database::Priority;
-use crate::services::{EmbedStep, Services};
+use crate::services::{EmbedStep, Services, Training};
 
 use crate::tags::TagSync;
 use env::{Env, RealEnv};
@@ -60,6 +60,24 @@ pub fn start_periodic_tasks(
                         sleep(Duration::from_secs(5)).await;
                     }
                 }
+            }
+        });
+    }
+
+    if services_clone.edge.index().is_configured() {
+        let (model, import) = (services_clone.model.clone(), services_clone.import.clone());
+        tokio::spawn(async move {
+            loop {
+                match model.step().await {
+                    Ok(trained) if trained.moderation != Training::NotDue => {
+                        if let Err(err) = import.apply_moderation().await {
+                            tracing::error!("moderation error: {err:?}");
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(err) => tracing::error!("model step error: {err:?}"),
+                }
+                sleep(Duration::from_mins(1)).await;
             }
         });
     }

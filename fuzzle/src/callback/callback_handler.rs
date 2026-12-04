@@ -18,7 +18,7 @@ use crate::bot::{
 };
 use crate::callback::TagOperation;
 
-use crate::database::{ContinuousTag, Database};
+use crate::database::{BanReason, ContinuousTag, Database};
 use crate::database::{DialogState, TagCreator};
 use crate::fmetrics::TracedMessage;
 use crate::message::{send_readonly_message, set_tag_id, Keyboard};
@@ -165,6 +165,10 @@ pub async fn tagging_keyboard<E: Env>(
         request_context.database.clone(),
         request_context.lift.clone(),
         request_context.vector_db.clone(),
+        request_context.services.model.suggestions(&file.id).await.unwrap_or_else(|error| {
+            tracing::warn!(%error, "no tag model suggestions");
+            None
+        }),
     )
     .await?;
     Ok(Keyboard::tagging(
@@ -527,7 +531,7 @@ pub async fn callback_handler<E: Env>(
                 .await?
                 .required()?;
             if banned {
-                request_context.services.import.ban_sticker_set(&set_name).await?;
+                request_context.services.import.ban_sticker_set(&set_name, BanReason::Manual).await?;
             } else {
                 request_context.services.import.unban_sticker_set(&set_name).await?;
             }
