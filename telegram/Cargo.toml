@@ -19,3 +19,6 @@ diesel = ["dep:diesel"]
 [dev-dependencies]
 env = { path = "../env", features = ["testing"] }
 tokio = { version = "1.49.0", features = ["macros", "rt"] }
+
+[lints]
+workspace = true

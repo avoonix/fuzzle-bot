@@ -2,6 +2,7 @@ disallowed-methods = [
     { path = "telegram::Client::send_message", reason = "use send_markdown instead" },
     { path = "telegram::Client::edit_message_text", reason = "use edit_message_markdown instead" },
     { path = "telegram::Client::send_document", reason = "use send_document_markdown instead" },
+    { path = "telegram::Client::send_message_draft", reason = "use send_draft_markdown instead" },
 
     { path = "diesel::sql_query", reason = "use the &'static str wrappers in fuzzle_bot::database (sql_query, sql, BatchExecute, PushSql); bind values instead of formatting them in" },
     { path = "diesel::dsl::sql", reason = "use the &'static str wrappers in fuzzle_bot::database (sql_query, sql, BatchExecute, PushSql); bind values instead of formatting them in" },

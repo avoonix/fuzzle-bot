@@ -17,3 +17,6 @@ testing = []
 
 [dev-dependencies]
 tokio = { version = "1.49.0", features = ["macros", "rt"] }
+
+[lints]
+workspace = true

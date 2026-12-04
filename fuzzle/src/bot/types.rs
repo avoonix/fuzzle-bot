@@ -1,5 +1,5 @@
 use env::Env;
-use telegram::{Call, ChatId, EditMessageText, InputFile, MessageId, SendDocument, SendMessage};
+use telegram::{Call, ChatId, EditMessageText, InputFile, MessageId, SendDocument, SendMessage, SendMessageDraft};
 
 use crate::text::Markdown;
 
@@ -16,6 +16,8 @@ pub trait TelegramExt<E: Env> {
     ) -> Call<'_, E, EditMessageText>;
 
     fn send_document_markdown(&self, chat: ChatId, document: InputFile, caption: Option<Markdown>) -> Call<'_, E, SendDocument>;
+
+    fn send_draft_markdown(&self, chat: ChatId, draft_id: i64, text: impl Into<Markdown>) -> Call<'_, E, SendMessageDraft>;
 }
 
 impl<E: Env> TelegramExt<E> for Telegram<E> {
@@ -37,5 +39,10 @@ impl<E: Env> TelegramExt<E> for Telegram<E> {
     fn send_document_markdown(&self, chat: ChatId, document: InputFile, caption: Option<Markdown>) -> Call<'_, E, SendDocument> {
         #[allow(clippy::disallowed_methods)]
         self.send_document(chat, document, caption.map(Into::into))
+    }
+
+    fn send_draft_markdown(&self, chat: ChatId, draft_id: i64, text: impl Into<Markdown>) -> Call<'_, E, SendMessageDraft> {
+        #[allow(clippy::disallowed_methods)]
+        self.send_message_draft(chat, draft_id, text.into())
     }
 }

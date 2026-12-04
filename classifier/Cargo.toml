@@ -5,7 +5,10 @@ edition = "2024"
 rust-version.workspace = true
 
 [dependencies]
-matrixmultiply = "0.3.11"
+ndarray = "0.17.2"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.149"
 thiserror = "2.0.18"
+
+[lints]
+workspace = true

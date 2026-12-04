@@ -11,3 +11,6 @@ thiserror = "2.0.18"
 [dev-dependencies]
 itertools = "0"
 rayon = "1.11.0"
+
+[lints]
+workspace = true

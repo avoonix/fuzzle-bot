@@ -368,12 +368,25 @@ pub async fn send_database_export_to_chat<E: Env>(
     database: Database,
     telegram: &Telegram<E>,
 ) -> Result<(), BotError> {
-    let data = export_database(database).await?;
+    let mut step = 0;
+    let mut progress = |name: &'static str| {
+        step += 1;
+        let text = Markdown::escaped(format!("Exporting… step {step}/5: {name}"));
+        async move {
+            if chat_id.as_user().is_some()
+                && let Err(err) = telegram.send_draft_markdown(chat_id, 1, text).await
+            {
+                warn!("export progress draft failed: {err}");
+            }
+        }
+    };
+    let data = export_database(database, &mut progress).await?;
     let packs = data.sets.keys();
     let mut gz = GzEncoder::new(Vec::new(), Compression::best());
     serde_json::to_writer(&mut gz, &data)?;
     let data = gz.finish()?;
     tracing::info!("{} KiB exported", data.len() / 1024);
+    progress("uploading").await;
     let export = InputFile { name: "stickers.json.gz".to_owned(), bytes: data.into() };
     match telegram
         .send_document_markdown(chat_id, export, Some(Markdown::escaped("all sticker sets, stickers, and tags")))

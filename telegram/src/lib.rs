@@ -62,6 +62,7 @@ impl Error {
 
 pub trait Method: Serialize + Send + Sync {
     const NAME: &'static str;
+    const RETRY: bool = true;
     type Response: DeserializeOwned + Send;
 
     fn limited_chat(&self) -> Option<ChatId> {
@@ -138,7 +139,7 @@ impl<E: Env> Client<E> {
                 return Ok(result);
             }
             match response.parameters.and_then(|p| p.retry_after) {
-                Some(seconds) if attempt < RETRIES => {
+                Some(seconds) if M::RETRY && attempt < RETRIES => {
                     attempt += 1;
                     self.env.clock().sleep(Duration::from_secs(seconds)).await;
                 }
@@ -206,6 +207,15 @@ impl<E: Env> Client<E> {
             parse_mode: "MarkdownV2",
             link_preview_options: None,
             options: SendOptions::default(),
+        })
+    }
+
+    pub fn send_message_draft(&self, chat_id: ChatId, draft_id: i64, text: impl Into<String>) -> Call<'_, E, SendMessageDraft> {
+        self.prepare(SendMessageDraft {
+            chat_id,
+            draft_id,
+            text: text.into(),
+            parse_mode: "MarkdownV2",
         })
     }
 
@@ -431,6 +441,20 @@ impl<E: Env> Call<'_, E, SendMessage> {
         self.method.link_preview_options = Some(LinkPreviewOptions { is_disabled: true });
         self
     }
+}
+
+#[derive(Debug, Serialize)]
+pub struct SendMessageDraft {
+    pub chat_id: ChatId,
+    draft_id: i64,
+    pub text: String,
+    parse_mode: &'static str,
+}
+
+impl Method for SendMessageDraft {
+    const NAME: &'static str = "sendMessageDraft";
+    const RETRY: bool = false;
+    type Response = bool;
 }
 
 #[derive(Debug)]
