@@ -4,6 +4,7 @@ use chrono::NaiveDateTime;
 use diesel::dsl::exists;
 use diesel::prelude::*;
 
+use crate::classifiers::moderation::Label;
 use crate::database::BanReason;
 
 use super::super::schema::*;
@@ -12,7 +13,7 @@ use super::{Database, DatabaseError};
 #[derive(Debug, Clone)]
 pub struct ModerationLabel {
     pub file: String,
-    pub bad: bool,
+    pub label: Label,
     pub sets: BTreeSet<String>,
 }
 
@@ -25,14 +26,16 @@ impl Database {
                 .filter(banned_sticker::ban_reason.eq_any([BanReason::Manual, BanReason::Confirmed]))
                 .select((banned_sticker::sticker_file_id, banned_sticker::sticker_set_id))
                 .load(conn)?;
-            let allowed: Vec<(String, Option<String>)> = sticker_file::table
+            let marked: Vec<(String, Option<String>, bool)> = sticker_file::table
                 .left_join(sticker::table)
-                .filter(sticker_file::allowed_at.is_not_null())
-                .select((sticker_file::id, sticker::sticker_set_id.nullable()))
+                .filter(sticker_file::allowed_at.is_not_null().or(sticker_file::hide_marked_at.is_not_null()))
+                .select((sticker_file::id, sticker::sticker_set_id.nullable(), sticker_file::hide_marked_at.is_not_null()))
                 .load(conn)?;
-            for (file, set, bad) in banned.into_iter().map(|(file, set)| (file, Some(set), true)).chain(allowed.into_iter().map(|(file, set)| (file, set, false))) {
-                let label = labels.entry(file.clone()).or_insert_with(|| ModerationLabel { file, bad, sets: BTreeSet::new() });
-                label.sets.extend(set);
+            let banned = banned.into_iter().map(|(file, set)| (file, Some(set), Label::Bad));
+            let marked = marked.into_iter().map(|(file, set, hide)| (file, set, if hide { Label::Hide } else { Label::Good }));
+            for (file, set, label) in banned.chain(marked) {
+                let entry = labels.entry(file.clone()).or_insert_with(|| ModerationLabel { file, label, sets: BTreeSet::new() });
+                entry.sets.extend(set);
             }
             Ok(labels.into_values().collect())
         })
@@ -40,11 +43,11 @@ impl Database {
     }
 
     #[tracing::instrument(skip(self, scores), err(Debug))]
-    pub async fn set_moderation_scores(&self, scores: Vec<(String, f32)>) -> Result<(), DatabaseError> {
+    pub async fn set_moderation_scores(&self, scores: Vec<(String, f32, f32)>) -> Result<(), DatabaseError> {
         self.exec(move |conn| {
             conn.immediate_transaction(|conn| {
-                for (file, score) in &scores {
-                    diesel::update(sticker_file::table.find(file)).set(sticker_file::moderation_score.eq(score)).execute(conn)?;
+                for (file, score, hide) in &scores {
+                    diesel::update(sticker_file::table.find(file)).set((sticker_file::moderation_score.eq(score), sticker_file::hide_score.eq(hide))).execute(conn)?;
                 }
                 QueryResult::Ok(())
             })
@@ -54,10 +57,11 @@ impl Database {
     }
 
     #[tracing::instrument(skip(self), err(Debug))]
-    pub async fn apply_hidden(&self, visible: Option<f32>) -> Result<(), DatabaseError> {
+    pub async fn apply_hidden(&self, visible: Option<f32>, hide: Option<f32>) -> Result<(), DatabaseError> {
         self.exec(move |conn| {
             conn.immediate_transaction(|conn| {
-                let should = sticker_file::allowed_at.is_null().and(sticker_file::moderation_score.ge(visible.unwrap_or(f32::INFINITY)));
+                let scored = sticker_file::moderation_score.ge(visible.unwrap_or(f32::INFINITY)).or(sticker_file::hide_score.ge(hide.unwrap_or(f32::INFINITY)));
+                let should = sticker_file::hide_marked_at.is_not_null().nullable().or(sticker_file::allowed_at.is_null().nullable().and(scored));
                 diesel::update(sticker_file::table.filter(sticker_file::hidden.eq(false)).filter(should)).set(sticker_file::hidden.eq(true)).execute(conn)?;
                 diesel::update(sticker_file::table.filter(sticker_file::hidden.eq(true)).filter(diesel::dsl::not(should.assume_not_null())))
                     .set(sticker_file::hidden.eq(false))
@@ -90,7 +94,7 @@ impl Database {
     pub async fn ban_candidates(&self, ban: f32, limit: i64) -> Result<Vec<String>, DatabaseError> {
         self.exec(move |conn| {
             Ok(sticker_file::table
-                .filter(sticker_file::allowed_at.is_null().and(sticker_file::moderation_score.ge(ban)))
+                .filter(sticker_file::allowed_at.is_null().and(sticker_file::hide_marked_at.is_null()).and(sticker_file::moderation_score.ge(ban)))
                 .filter(exists(sticker::table.filter(sticker::sticker_file_id.eq(sticker_file::id))))
                 .order_by(sticker_file::moderation_score.desc())
                 .limit(limit)
@@ -101,16 +105,20 @@ impl Database {
     }
 
     #[tracing::instrument(skip(self), err(Debug))]
-    pub async fn moderation_band_counts(&self, ban: Option<f32>, visible: Option<f32>) -> Result<(i64, i64), DatabaseError> {
+    pub async fn moderation_band_counts(&self, ban: Option<f32>, visible: Option<f32>, hide: Option<f32>) -> Result<(i64, i64), DatabaseError> {
         self.exec(move |conn| {
             let live = || {
                 sticker_file::table
-                    .filter(sticker_file::allowed_at.is_null())
+                    .filter(sticker_file::allowed_at.is_null().and(sticker_file::hide_marked_at.is_null()))
                     .filter(exists(sticker::table.filter(sticker::sticker_file_id.eq(sticker_file::id))))
             };
-            let (ban, visible) = (ban.unwrap_or(f32::INFINITY), visible.unwrap_or(f32::INFINITY));
+            let (ban, visible, hide) = (ban.unwrap_or(f32::INFINITY), visible.unwrap_or(f32::INFINITY), hide.unwrap_or(f32::INFINITY));
             let sure = live().filter(sticker_file::moderation_score.ge(ban)).count().get_result(conn)?;
-            let uncertain = live().filter(sticker_file::moderation_score.ge(visible).and(sticker_file::moderation_score.lt(ban))).count().get_result(conn)?;
+            let uncertain = live()
+                .filter(sticker_file::moderation_score.ge(visible).or(sticker_file::hide_score.ge(hide)))
+                .filter(sticker_file::moderation_score.lt(ban).or(sticker_file::moderation_score.is_null()))
+                .count()
+                .get_result(conn)?;
             Ok((sure, uncertain))
         })
         .await

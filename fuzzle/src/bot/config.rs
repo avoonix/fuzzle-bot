@@ -33,6 +33,7 @@ pub struct Config {
     pub auto_ban_cap: i64,
     pub ban_precision: f64,
     pub visible_ban_recall: f64,
+    pub hide_precision: f64,
     pub set_ban_share: f64,
     pub db_pool_size: usize,
 

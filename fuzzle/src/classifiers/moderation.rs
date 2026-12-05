@@ -22,7 +22,17 @@ pub struct ModerationMeta {
     pub visible: Option<f32>,
     pub auc: Option<f64>,
     pub precision: Option<f64>,
+    pub hide: Option<f32>,
+    pub hide_auc: Option<f64>,
+    pub hide_precision: Option<f64>,
     pub trained_at: NaiveDateTime,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Label {
+    Bad,
+    Good,
+    Hide,
 }
 
 pub struct ModerationModel {
@@ -33,7 +43,7 @@ pub struct ModerationModel {
 pub struct ModerationFile<'a> {
     pub sets: &'a BTreeSet<String>,
     pub vector: &'a [f32],
-    pub bad: bool,
+    pub label: Label,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -42,6 +52,23 @@ pub struct ModerationEvaluation {
     pub precision: Option<f64>,
     pub ban: Option<f32>,
     pub visible: Option<f32>,
+    pub hide: Option<f32>,
+    pub hide_auc: Option<f64>,
+    pub hide_precision: Option<f64>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ModerationTargets {
+    pub ban_precision: f64,
+    pub visible_recall: f64,
+    pub hide_precision: f64,
+}
+
+fn precision_at(scores: &[f32], labels: &[bool], threshold: Option<f32>) -> Option<f64> {
+    threshold.map(|t| {
+        let picked: Vec<bool> = scores.iter().zip(labels).filter(|(s, _)| **s >= t).map(|(_, l)| *l).collect();
+        100.0 * picked.iter().filter(|&&l| l).count() as f64 / picked.len() as f64
+    })
 }
 
 fn held_out(sets: &BTreeSet<String>, share: f64, salt: &str) -> bool {
@@ -51,6 +78,9 @@ fn held_out(sets: &BTreeSet<String>, share: f64, salt: &str) -> bool {
 impl ModerationModel {
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, FileError> {
         let (mlp, meta) = read_model(bytes)?;
+        if mlp.outputs != 2 {
+            return Err(FileError::Outputs { found: mlp.outputs, expected: 2 });
+        }
         Ok(Self { mlp, meta })
     }
 
@@ -58,32 +88,39 @@ impl ModerationModel {
         write_model(&self.mlp, &self.meta)
     }
 
-    pub fn logit(&self, vector: &[f32]) -> f32 {
-        self.mlp.logits(&vector[..self.meta.dimensions])[0]
+    pub fn logits(&self, vector: &[f32]) -> (f32, f32) {
+        let logits = self.mlp.logits(&vector[..self.meta.dimensions]);
+        (logits[0], logits[1])
     }
 
-    pub fn band(&self, logit: f32) -> Band {
-        if self.meta.ban.is_some_and(|t| logit >= t) {
+    pub fn band(&self, (ban, hide): (f32, f32)) -> Band {
+        if self.meta.ban.is_some_and(|t| ban >= t) {
             Band::Sure
-        } else if self.meta.visible.is_some_and(|t| logit >= t) {
+        } else if self.meta.visible.is_some_and(|t| ban >= t) || self.meta.hide.is_some_and(|t| hide >= t) {
             Band::Uncertain
         } else {
             Band::Visible
         }
     }
 
-    pub fn evaluate(&self, held_out: &[&ModerationFile], ban_precision: f64, visible_recall: f64) -> ModerationEvaluation {
-        let scores: Vec<f32> = held_out.iter().map(|file| self.logit(file.vector)).collect();
-        let labels: Vec<bool> = held_out.iter().map(|file| file.bad).collect();
-        let ban = precision_threshold(&scores, &labels, ban_precision);
+    pub fn evaluate(&self, held_out: &[&ModerationFile], targets: ModerationTargets) -> ModerationEvaluation {
+        let logits: Vec<(Label, (f32, f32))> = held_out.iter().map(|file| (file.label, self.logits(file.vector))).collect();
+        let (scores, labels): (Vec<f32>, Vec<bool>) = logits.iter().filter(|(l, _)| *l != Label::Hide).map(|(l, (ban, _))| (*ban, *l == Label::Bad)).unzip();
+        let ban = precision_threshold(&scores, &labels, targets.ban_precision);
         let mut bans: Vec<f32> = scores.iter().zip(&labels).filter(|(_, bad)| **bad).map(|(s, _)| *s).collect();
         bans.sort_by(f32::total_cmp);
-        let visible = (!bans.is_empty()).then(|| bans[((1.0 - visible_recall) * bans.len() as f64) as usize]);
-        let precision = ban.map(|t| {
-            let banned: Vec<bool> = scores.iter().zip(&labels).filter(|(s, _)| **s >= t).map(|(_, bad)| *bad).collect();
-            100.0 * banned.iter().filter(|&&bad| bad).count() as f64 / banned.len() as f64
-        });
-        ModerationEvaluation { auc: roc_auc(&scores, &labels).map(|auc| 100.0 * auc), precision, ban, visible: visible.map(|v| ban.map_or(v, |b| v.min(b))) }
+        let visible = (!bans.is_empty()).then(|| bans[((1.0 - targets.visible_recall) * bans.len() as f64) as usize]);
+        let (hide_scores, hide_labels): (Vec<f32>, Vec<bool>) = logits.iter().filter(|(l, _)| *l != Label::Bad).map(|(l, (_, hide))| (*hide, *l == Label::Hide)).unzip();
+        let hide = precision_threshold(&hide_scores, &hide_labels, targets.hide_precision);
+        ModerationEvaluation {
+            auc: roc_auc(&scores, &labels).map(|auc| 100.0 * auc),
+            precision: precision_at(&scores, &labels, ban),
+            ban,
+            visible: visible.map(|v| ban.map_or(v, |b| v.min(b))),
+            hide,
+            hide_auc: roc_auc(&hide_scores, &hide_labels).map(|auc| 100.0 * auc),
+            hide_precision: precision_at(&hide_scores, &hide_labels, hide),
+        }
     }
 }
 
@@ -99,9 +136,10 @@ impl Samples for Training<'_> {
     fn fill(&self, rows: &[usize], _: &mut Rng, x: &mut [f32], y: &mut [f32], mask: &mut [f32]) {
         let dimensions = x.len() / rows.len().max(1);
         for (i, &row) in rows.iter().enumerate() {
+            let label = self.files[row].label;
             x[i * dimensions..(i + 1) * dimensions].copy_from_slice(&self.files[row].vector[..dimensions]);
-            y[i] = f32::from(self.files[row].bad);
-            mask[i] = 1.0;
+            (y[2 * i], mask[2 * i]) = (f32::from(label == Label::Bad), f32::from(label != Label::Hide));
+            (y[2 * i + 1], mask[2 * i + 1]) = (f32::from(label == Label::Hide), f32::from(label != Label::Bad));
         }
     }
 }
@@ -115,20 +153,20 @@ pub fn train_moderation_model(
     files: &[ModerationFile],
     held_out_share: f64,
     hidden: usize,
-    ban_precision: f64,
-    visible_recall: f64,
+    targets: ModerationTargets,
     trained_at: NaiveDateTime,
 ) -> Option<ModerationModel> {
     let dimensions = files.first()?.vector.len();
     let (held_out_files, training): (Vec<&ModerationFile>, Vec<&ModerationFile>) = files.iter().partition(|file| is_held_out(file.sets, held_out_share));
-    if !training.iter().any(|file| file.bad) || training.iter().all(|file| file.bad) {
+    if !training.iter().any(|file| file.label == Label::Bad) || !training.iter().any(|file| file.label == Label::Good) {
         return None;
     }
     let (validation, fit): (Vec<&ModerationFile>, Vec<&ModerationFile>) = training.into_iter().partition(|file| held_out(file.sets, VALIDATION_SHARE, "validation"));
     let (shift, scale) = standardization(&fit.iter().flat_map(|file| file.vector[..dimensions].iter().copied()).collect::<Vec<_>>(), dimensions);
-    let mlp = train(&Training { files: fit }, &Training { files: validation }, shift, scale, 1, &Options { hidden, ..Options::default() });
-    let mut model = ModerationModel { mlp, meta: ModerationMeta { dimensions, ban: None, visible: None, auc: None, precision: None, trained_at } };
-    let evaluation = model.evaluate(&held_out_files, ban_precision, visible_recall);
-    model.meta = ModerationMeta { ban: evaluation.ban, visible: evaluation.visible, auc: evaluation.auc, precision: evaluation.precision, ..model.meta };
+    let mlp = train(&Training { files: fit }, &Training { files: validation }, shift, scale, 2, &Options { hidden, ..Options::default() });
+    let meta = ModerationMeta { dimensions, ban: None, visible: None, auc: None, precision: None, hide: None, hide_auc: None, hide_precision: None, trained_at };
+    let mut model = ModerationModel { mlp, meta };
+    let e = model.evaluate(&held_out_files, targets);
+    model.meta = ModerationMeta { ban: e.ban, visible: e.visible, auc: e.auc, precision: e.precision, hide: e.hide, hide_auc: e.hide_auc, hide_precision: e.hide_precision, ..model.meta };
     Some(model)
 }

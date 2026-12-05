@@ -44,6 +44,7 @@ pub async fn init() -> Result<()> {
         .set_default("auto_ban_cap", 1000)?
         .set_default("ban_precision", 0.99)?
         .set_default("visible_ban_recall", 0.98)?
+        .set_default("hide_precision", 0.9)?
         .set_default("set_ban_share", 0.5)?
         .set_default("db_pool_size", 8)?
         .set_default("telegram_api_url", "https://api.telegram.org")?

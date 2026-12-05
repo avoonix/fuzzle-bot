@@ -10,7 +10,7 @@ use search::{Collection, EdgeIndex, models::SIGLIP2_SO400M};
 
 use crate::Config;
 use crate::bot::InternalError;
-use crate::classifiers::moderation::{self, Band, ModerationFile, ModerationModel, train_moderation_model};
+use crate::classifiers::moderation::{self, Band, Label, ModerationFile, ModerationModel, ModerationTargets, train_moderation_model};
 use crate::classifiers::tag_model::{TagFile, TagModel, Targets, is_held_out, train_tag_model};
 use crate::database::{Database, TagInput, TagScorer};
 use crate::util::StickerFileId;
@@ -138,7 +138,7 @@ impl<E: Env> ModelService<E> {
     }
 
     fn set_moderation(&self, model: ModerationModel) {
-        for (name, value) in [("auc", model.meta.auc), ("precision", model.meta.precision)] {
+        for (name, value) in [("auc", model.meta.auc), ("precision", model.meta.precision), ("hide_auc", model.meta.hide_auc), ("hide_precision", model.meta.hide_precision)] {
             metrics::gauge!("fuzzle_moderation_model", "metric" => name).set(value.unwrap_or(f64::NAN));
         }
         *self.moderation.write().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(model));
@@ -246,18 +246,19 @@ impl<E: Env> ModelService<E> {
 
     async fn train_moderation(&self, now: NaiveDateTime) -> Result<Training, InternalError> {
         let labels = self.database.moderation_labels().await?;
-        let bad = self.named_vectors(Collection::Banned, labels.iter().filter(|l| l.bad).map(|l| l.file.clone()).collect()).await?;
-        let good = self.named_vectors(Collection::Stickers, labels.iter().filter(|l| !l.bad).map(|l| l.file.clone()).collect()).await?;
+        let bad = self.named_vectors(Collection::Banned, labels.iter().filter(|l| l.label == Label::Bad).map(|l| l.file.clone()).collect()).await?;
+        let live = self.named_vectors(Collection::Stickers, labels.iter().filter(|l| l.label != Label::Bad).map(|l| l.file.clone()).collect()).await?;
         let config = self.config.clone();
         let current = self.moderation_model();
         let (candidate, current) = tokio::task::spawn_blocking(move || {
             let files = labels
                 .iter()
-                .filter_map(|label| Some(ModerationFile { sets: &label.sets, vector: if label.bad { bad.get(&label.file)? } else { good.get(&label.file)? }, bad: label.bad }))
+                .filter_map(|l| Some(ModerationFile { sets: &l.sets, vector: if l.label == Label::Bad { bad.get(&l.file)? } else { live.get(&l.file)? }, label: l.label }))
                 .collect_vec();
             let held_out = files.iter().filter(|file| moderation::is_held_out(file.sets, config.held_out_set_share)).collect_vec();
-            let current = current.map(|model| model.evaluate(&held_out, config.ban_precision, config.visible_ban_recall));
-            let candidate = train_moderation_model(&files, config.held_out_set_share, config.classifier_hidden_size, config.ban_precision, config.visible_ban_recall, now);
+            let targets = ModerationTargets { ban_precision: config.ban_precision, visible_recall: config.visible_ban_recall, hide_precision: config.hide_precision };
+            let current = current.map(|model| model.evaluate(&held_out, targets));
+            let candidate = train_moderation_model(&files, config.held_out_set_share, config.classifier_hidden_size, targets, now);
             (candidate, current)
         })
         .await
@@ -274,10 +275,14 @@ impl<E: Env> ModelService<E> {
         Ok(Training::Accepted)
     }
 
-    pub fn moderation_score(&self, vector: &[f32]) -> Option<(f32, Band)> {
+    pub fn moderation_score(&self, vector: &[f32]) -> Option<(f32, f32, Band)> {
         let model = self.moderation_model()?;
-        let logit = model.logit(vector);
-        Some((classifier::sigmoid(logit), model.band(logit)))
+        let logits = model.logits(vector);
+        Some((classifier::sigmoid(logits.0), classifier::sigmoid(logits.1), model.band(logits)))
+    }
+
+    pub fn hide_threshold(&self) -> Option<f32> {
+        self.moderation_model()?.meta.hide.map(classifier::sigmoid)
     }
 
     pub fn moderation_thresholds(&self) -> (Option<f32>, Option<f32>) {
@@ -291,7 +296,13 @@ impl<E: Env> ModelService<E> {
             let names = self.edge.run(Default::default(), move |edge| edge.names(collection, Some(&SIGLIP2_SO400M))).await?.into_iter().collect_vec();
             for chunk in names.chunks(VECTOR_BATCH) {
                 let vectors = self.named_vectors(collection, chunk.to_vec()).await?;
-                let scores = vectors.iter().map(|(file, vector)| (file.clone(), classifier::sigmoid(model.logit(vector)))).collect();
+                let scores = vectors
+                    .iter()
+                    .map(|(file, vector)| {
+                        let (ban, hide) = model.logits(vector);
+                        (file.clone(), classifier::sigmoid(ban), classifier::sigmoid(hide))
+                    })
+                    .collect();
                 self.database.set_moderation_scores(scores).await?;
             }
         }

@@ -122,6 +122,8 @@ pub struct FeedRow {
     pub at: String,
     #[diesel(sql_type = Nullable<Float>)]
     pub score: Option<f32>,
+    #[diesel(sql_type = Nullable<Float>)]
+    pub hide_score: Option<f32>,
     #[diesel(sql_type = Bool)]
     pub human: bool,
 }
@@ -148,8 +150,9 @@ macro_rules! feed_columns {
     () => {
         "c.file, c.sticker, c.\"set\", (SELECT title FROM sticker_set WHERE id = c.\"set\") AS title, c.banned, c.reason, CAST(c.at AS TEXT) AS at,
          (SELECT moderation_score FROM sticker_file WHERE id = c.file) AS score,
+         (SELECT hide_score FROM sticker_file WHERE id = c.file) AS hide_score,
          EXISTS (SELECT 1 FROM banned_sticker h WHERE h.sticker_file_id = c.file AND h.ban_reason IN (0, 2))
-             OR (SELECT allowed_at FROM sticker_file WHERE id = c.file) IS NOT NULL AS human"
+             OR EXISTS (SELECT 1 FROM sticker_file m WHERE m.id = c.file AND (m.allowed_at IS NOT NULL OR m.hide_marked_at IS NOT NULL)) AS human"
     };
 }
 
@@ -253,6 +256,7 @@ pub struct PreviewFile {
     pub sticker: String,
     pub set: String,
     pub score: Option<f32>,
+    pub hide_score: Option<f32>,
     pub allowed: bool,
     pub hidden: bool,
     pub current: std::collections::BTreeSet<String>,
@@ -269,6 +273,8 @@ struct PreviewRow {
     set: String,
     #[diesel(sql_type = Nullable<Float>)]
     score: Option<f32>,
+    #[diesel(sql_type = Nullable<Float>)]
+    hide_score: Option<f32>,
     #[diesel(sql_type = Bool)]
     allowed: bool,
     #[diesel(sql_type = Bool)]
@@ -283,8 +289,8 @@ impl Database {
             let rows: Vec<PreviewRow> = sql_query(
 concat!(
                     probes!("?1"),
-                    "SELECT f.id AS file, s.id AS sticker, s.sticker_set_id AS \"set\", f.moderation_score AS score,
-                         f.allowed_at IS NOT NULL AS allowed, f.hidden
+                    "SELECT f.id AS file, s.id AS sticker, s.sticker_set_id AS \"set\", f.moderation_score AS score, f.hide_score,
+                         f.allowed_at IS NOT NULL OR f.hide_marked_at IS NOT NULL AS allowed, f.hidden
                      FROM sticker_file f JOIN sticker s ON s.id = (SELECT min(id) FROM sticker WHERE sticker_file_id = f.id)
                      WHERE ",
                     rowid_probes!("(g.moderation_score IS NOT NULL OR EXISTS (SELECT 1 FROM sticker_file_tag_vote v WHERE v.sticker_file_id = g.id AND v.is_model))"),
@@ -313,6 +319,7 @@ concat!(
                     sticker: row.sticker,
                     set: row.set,
                     score: row.score,
+                    hide_score: row.hide_score,
                     allowed: row.allowed,
                     hidden: row.hidden,
                 });
@@ -347,6 +354,58 @@ concat!(
             .bind::<diesel::sql_types::BigInt, _>(limit)
             .load(conn)?;
             Ok(rows.into_iter().map(|r| (r.file, r.sticker, r.set)).collect())
+        })
+        .await
+    }
+}
+
+#[derive(QueryableByName)]
+struct Name {
+    #[diesel(sql_type = Text)]
+    name: String,
+}
+
+impl Database {
+    #[tracing::instrument(skip(self, files), err(Debug))]
+    pub async fn sparing_files(&self, files: Vec<String>, set: String) -> Result<std::collections::BTreeSet<String>, DatabaseError> {
+        let json = serde_json::to_string(&files)?;
+        self.exec(move |conn| {
+            let rows: Vec<Name> = sql_query(
+                "SELECT DISTINCT s.sticker_file_id AS name FROM sticker s
+                 WHERE s.sticker_file_id IN (SELECT value FROM json_each(?1))
+                   AND (s.sticker_set_id <> ?2 OR EXISTS (SELECT 1 FROM sticker_file_tag t WHERE t.sticker_file_id = s.sticker_file_id))",
+            )
+            .bind::<Text, _>(json)
+            .bind::<Text, _>(set)
+            .load(conn)?;
+            Ok(rows.into_iter().map(|row| row.name).collect())
+        })
+        .await
+    }
+
+    #[tracing::instrument(skip(self, exclude), err(Debug))]
+    pub async fn feed_disagreement(&self, old_banned: bool, visible: f32, exclude: Vec<String>) -> Result<Option<String>, DatabaseError> {
+        let json = serde_json::to_string(&exclude)?;
+        self.exec(move |conn| {
+            let query = if old_banned {
+                sql_query(
+                    "WITH p(r) AS (SELECT CAST((random() / 18446744073709551616.0 + 0.5) * coalesce((SELECT max(rowid) FROM banned_sticker), 0) AS INTEGER))
+                     SELECT b.sticker_file_id AS name FROM banned_sticker b JOIN sticker_file f ON f.id = b.sticker_file_id
+                     WHERE b.rowid >= (SELECT r FROM p) AND b.rowid < (SELECT r FROM p) + 20000 AND b.ban_reason = 1 AND NOT b.file_unavailable
+                       AND f.moderation_score < ?1 AND b.sticker_file_id NOT IN (SELECT value FROM json_each(?2))
+                       AND NOT EXISTS (SELECT 1 FROM banned_sticker h WHERE h.sticker_file_id = b.sticker_file_id AND h.ban_reason IN (0, 2))
+                     ORDER BY b.rowid LIMIT 1",
+                )
+            } else {
+                sql_query(
+                    "WITH p(u) AS (SELECT random() / 18446744073709551616.0 + 0.5)
+                     SELECT g.id AS name FROM sticker_file g
+                     WHERE g.moderation_score >= ?1 + (1.000001 - ?1) * (SELECT u FROM p) AND NOT g.file_unavailable
+                       AND EXISTS (SELECT 1 FROM sticker WHERE sticker_file_id = g.id) AND g.id NOT IN (SELECT value FROM json_each(?2))
+                     ORDER BY g.moderation_score LIMIT 1",
+                )
+            };
+            Ok(query.bind::<Float, _>(visible).bind::<Text, _>(json).get_result::<Name>(conn).optional()?.map(|row| row.name))
         })
         .await
     }

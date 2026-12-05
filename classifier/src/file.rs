@@ -15,6 +15,8 @@ pub enum FileError {
     Size { found: usize, expected: usize },
     #[error("model file has no header line")]
     NoHeader,
+    #[error("model has {found} outputs, expected {expected}")]
+    Outputs { found: usize, expected: usize },
 }
 
 #[derive(Serialize, Deserialize)]

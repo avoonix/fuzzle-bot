@@ -18,7 +18,7 @@ use tracing::Instrument;
 use telegram::UserId;
 
 use crate::{
-    bot::{BotError, InternalError}, database::{BanReason, BannedSticker, Sticker, StickerSet}, services::{Decision, Feed, PreviewKind, PreviewSettings, Services, TagFeed}, sticker::{
+    bot::{BotError, InternalError}, database::{BanReason, BannedSticker, Sticker, StickerSet}, services::{Decision, Feed, PreviewKind, PreviewSettings, Services, Side, TagFeed}, sticker::{
         create_historgram_image, create_sticker_thumbnail, fetch_sticker_file, resolve_file_hashes_to_sticker_ids_and_clean_up_unreferenced_files,
     }, tags::Category, util::{Required, StickerId, StickerSetId}, web::shared::{AppState, thumbnail_cache_control_header}
 };
@@ -72,7 +72,8 @@ async fn get_tags(data: Data<AppState>,
 }
 
 #[derive(Deserialize)]
-struct NearestBody {
+struct SimilarBody {
+    side: Side,
     exclude: HashSet<String>,
 }
 
@@ -98,8 +99,9 @@ async fn feed_item(Path(file): Path<String>, data: Data<AppState>) -> actix_web:
 
 #[actix_web::post("/api/feed/{file}/similar")]
 #[tracing::instrument(skip(data, body))]
-async fn feed_similar(Path(file): Path<String>, body: Json<NearestBody>, data: Data<AppState>) -> actix_web::Result<impl Responder> {
-    Ok(Json(data.services.import.feed_similar(&file, body.into_inner().exclude.into_iter().collect()).await?))
+async fn feed_similar(Path(file): Path<String>, body: Json<SimilarBody>, data: Data<AppState>) -> actix_web::Result<impl Responder> {
+    let body = body.into_inner();
+    Ok(Json(data.services.import.feed_similar(&file, body.side, body.exclude.into_iter().collect()).await?))
 }
 
 #[derive(Deserialize)]
@@ -111,7 +113,7 @@ struct ConfirmBody {
 #[tracing::instrument(skip(data, body))]
 async fn feed_confirm(body: Json<ConfirmBody>, data: Data<AppState>) -> actix_web::Result<impl Responder> {
     data.services.import.confirm_triage(body.into_inner().decisions).await?;
-    Ok(HttpResponse::Ok().finish())
+    Ok(Json(()))
 }
 
 #[derive(Deserialize, Debug)]

@@ -91,7 +91,7 @@ const BACKFILL_PASSES: [&str; 3] = [
     "SELECT id FROM sticker_file f WHERE id > ?1 AND NOT file_unavailable AND EXISTS (SELECT 1 FROM sticker WHERE sticker_file_id = f.id) AND (
          EXISTS (SELECT 1 FROM sticker_file_tag WHERE sticker_file_id = f.id)
          OR EXISTS (SELECT 1 FROM sticker s JOIN sticker_user u ON u.sticker_id = s.id WHERE s.sticker_file_id = f.id AND u.is_favorite)
-         OR f.allowed_at IS NOT NULL
+         OR f.allowed_at IS NOT NULL OR f.hide_marked_at IS NOT NULL
      ) ORDER BY id LIMIT ?2",
     "SELECT id FROM sticker_file f WHERE id > ?1 AND NOT file_unavailable AND EXISTS (SELECT 1 FROM sticker WHERE sticker_file_id = f.id)
      ORDER BY id LIMIT ?2",

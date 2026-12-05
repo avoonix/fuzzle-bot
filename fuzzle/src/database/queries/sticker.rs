@@ -657,14 +657,21 @@ impl Database {
     }
 
     #[tracing::instrument(skip(self), err(Debug))]
-    pub async fn allow_file(&self, file_id: &StickerFileId, by: Option<UserId>, at: chrono::NaiveDateTime) -> Result<Vec<StickerSetId>, DatabaseError> {
+    pub async fn allow_file(&self, file_id: &StickerFileId, by: Option<UserId>, at: chrono::NaiveDateTime, hide: bool) -> Result<Vec<StickerSetId>, DatabaseError> {
         let file_id = file_id.to_string();
         self.exec(move |conn| {
             conn.immediate_transaction(|conn| {
                 let sets: Vec<StickerSetId> =
                     delete(banned_sticker::table.filter(banned_sticker::sticker_file_id.eq(&file_id))).returning(banned_sticker::sticker_set_id).get_results(conn)?;
+                let (allowed, hidden) = if hide { (None, Some(at)) } else { (Some(at), None) };
                 update(sticker_file::table.find(&file_id))
-                    .set((sticker_file::allowed_by_user_id.eq(by), sticker_file::allowed_at.eq(Some(at)), sticker_file::hidden.eq(false)))
+                    .set((
+                        sticker_file::allowed_by_user_id.eq(by.filter(|_| !hide)),
+                        sticker_file::allowed_at.eq(allowed),
+                        sticker_file::hide_marked_by_user_id.eq(by.filter(|_| hide)),
+                        sticker_file::hide_marked_at.eq(hidden),
+                        sticker_file::hidden.eq(hide),
+                    ))
                     .execute(conn)?;
                 QueryResult::Ok(sets.into_iter().unique().collect())
             })
@@ -674,9 +681,10 @@ impl Database {
     }
 
     #[tracing::instrument(skip(self), err(Debug))]
-    pub async fn is_file_allowed(&self, file_id: &StickerFileId) -> Result<bool, DatabaseError> {
+    pub async fn is_file_protected(&self, file_id: &StickerFileId) -> Result<bool, DatabaseError> {
         let file_id = file_id.to_string();
-        self.exec(move |conn| Ok(diesel::select(diesel::dsl::exists(sticker_file::table.find(file_id).filter(sticker_file::allowed_at.is_not_null()))).get_result(conn)?))
+        let marked = sticker_file::allowed_at.is_not_null().or(sticker_file::hide_marked_at.is_not_null());
+        self.exec(move |conn| Ok(diesel::select(diesel::dsl::exists(sticker_file::table.find(file_id).filter(marked))).get_result(conn)?))
             .await
     }
 
@@ -711,7 +719,12 @@ impl Database {
                 delete(sticker::table.filter(sticker::sticker_file_id.eq(&file_id))).execute(conn)?;
                 if matches!(ban_reason, BanReason::Manual | BanReason::Confirmed) {
                     update(sticker_file::table.find(&file_id))
-                        .set((sticker_file::allowed_by_user_id.eq(None::<UserId>), sticker_file::allowed_at.eq(None::<chrono::NaiveDateTime>)))
+                        .set((
+                            sticker_file::allowed_by_user_id.eq(None::<UserId>),
+                            sticker_file::allowed_at.eq(None::<chrono::NaiveDateTime>),
+                            sticker_file::hide_marked_by_user_id.eq(None::<UserId>),
+                            sticker_file::hide_marked_at.eq(None::<chrono::NaiveDateTime>),
+                        ))
                         .execute(conn)?;
                 }
                 QueryResult::Ok(stickers.into_iter().map(|(id, set, ..)| (id, set)).collect())

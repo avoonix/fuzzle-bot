@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use env::Env;
+use env::{Env, Rng};
 use itertools::Itertools;
 use search::{Collection, models::{SIGLIP2_SO400M, Store}};
 use serde::{Deserialize, Serialize};
@@ -12,9 +12,11 @@ use crate::util::{StickerFileId, StickerId, StickerSetId};
 
 use super::{ImportService, OldRule, import_service::OLD_RULE_LOWEST};
 
-const SIMILAR_TO_RESCUED: usize = 10;
-const SIMILAR_TO_LIVE: usize = 2;
+const SIMILAR: usize = 10;
 const SIMILAR_CANDIDATES: usize = 100;
+const NEAR_MISS_SEEDS: usize = 3;
+const NEAR_MISS_CANDIDATES: usize = 5;
+const DISAGREEMENT_DRAWS: usize = 3;
 const PREVIEW: usize = 50;
 const PREVIEW_CANDIDATES: i64 = 500;
 
@@ -25,6 +27,20 @@ pub enum Feed {
     New,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FeedPick {
+    NearMiss,
+    Disagreement,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Side {
+    Banned,
+    Live,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct FeedItem {
     #[serde(flatten)]
@@ -33,7 +49,9 @@ pub struct FeedItem {
     pub old: Option<OldRule>,
     pub ban: Option<f32>,
     pub visible: Option<f32>,
+    pub hide: Option<f32>,
     pub trained_on: bool,
+    pub pick: Option<FeedPick>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -41,6 +59,7 @@ pub struct FeedItem {
 pub enum Decision {
     Ban,
     Allow,
+    Hide,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -91,24 +110,74 @@ pub(super) fn thumbnail(sticker: &str, banned: bool) -> String {
 
 impl<E: Env> ImportService<E> {
     pub async fn feed_next(&self, feed: Feed, before: Option<(String, String)>, exclude: Vec<String>) -> Result<Option<FeedItem>, InternalError> {
+        if feed == Feed::Banned {
+            let picked = match self.env.rng().next_u64() % 100 {
+                0..40 => None,
+                40..65 => self.feed_near_miss(&exclude).await?,
+                65..90 => self.feed_disagreement(&exclude).await?,
+                _ => self.feed_random_live(&exclude).await?,
+            };
+            if picked.is_some() {
+                return Ok(picked);
+            }
+        }
         let row = match feed {
             Feed::Banned => self.database.feed_banned(exclude).await?,
             Feed::New => self.database.feed_new(before, exclude).await?,
         };
         match row {
-            Some(row) => Ok(Some(self.feed_item(row).await?)),
+            Some(row) => Ok(Some(self.feed_item(row, None).await?)),
+            None => Ok(None),
+        }
+    }
+
+    async fn feed_near_miss(&self, exclude: &[String]) -> Result<Option<FeedItem>, InternalError> {
+        let clip = self.store_configured(Store::Server);
+        for _ in 0..NEAR_MISS_SEEDS {
+            let Some(seed) = self.database.feed_banned(vec![]).await? else { return Ok(None) };
+            let hits = self.similar_hits(&seed, &[Collection::Stickers]).await?;
+            let candidates = hits.into_iter().filter(|(name, score)| *name != seed.file && !exclude.contains(name) && (!clip || *score >= OLD_RULE_LOWEST)).map(|(name, _)| name).unique().take(NEAR_MISS_CANDIDATES).collect_vec();
+            for file in candidates {
+                let Some(row) = self.database.feed_row(file).await?.filter(|row| !row.banned) else { continue };
+                let item = self.feed_item(row, Some(FeedPick::NearMiss)).await?;
+                if !item.old.as_ref().is_some_and(OldRule::bans) {
+                    return Ok(Some(item));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    async fn feed_disagreement(&self, exclude: &[String]) -> Result<Option<FeedItem>, InternalError> {
+        let (_, Some(visible)) = self.model.moderation_thresholds() else { return Ok(None) };
+        for _ in 0..DISAGREEMENT_DRAWS {
+            let old_banned = self.env.rng().next_u64() % 2 == 0;
+            let Some(file) = self.database.feed_disagreement(old_banned, visible, exclude.to_vec()).await? else { continue };
+            let Some(row) = self.database.feed_row(file).await? else { continue };
+            let item = self.feed_item(row, Some(FeedPick::Disagreement)).await?;
+            if item.old.as_ref().is_none_or(|old| old.bans() == old_banned) {
+                return Ok(Some(item));
+            }
+        }
+        Ok(None)
+    }
+
+    async fn feed_random_live(&self, exclude: &[String]) -> Result<Option<FeedItem>, InternalError> {
+        let Some((file, ..)) = self.database.random_live_files(5).await?.into_iter().find(|(file, ..)| !exclude.contains(file)) else { return Ok(None) };
+        match self.database.feed_row(file).await? {
+            Some(row) => Ok(Some(self.feed_item(row, None).await?)),
             None => Ok(None),
         }
     }
 
     pub async fn feed_file(&self, file: &str) -> Result<Option<FeedItem>, InternalError> {
         match self.database.feed_row(file.to_owned()).await? {
-            Some(row) => Ok(Some(self.feed_item(row).await?)),
+            Some(row) => Ok(Some(self.feed_item(row, None).await?)),
             None => Ok(None),
         }
     }
 
-    async fn feed_item(&self, mut row: FeedRow) -> Result<FeedItem, InternalError> {
+    async fn feed_item(&self, mut row: FeedRow, pick: Option<FeedPick>) -> Result<FeedItem, InternalError> {
         let old = match self.feed_clip(&row).await {
             Ok(Some(clip)) => {
                 let sticker = StickerId::from(row.sticker.clone());
@@ -121,11 +190,12 @@ impl<E: Env> ImportService<E> {
             }
         };
         if row.score.is_none() {
-            row.score = self.feed_score(&row).await.inspect_err(|error| tracing::warn!(file = row.file, %error, "no moderation score for the feed")).ok().flatten();
+            let scores = self.feed_score(&row).await.inspect_err(|error| tracing::warn!(file = row.file, %error, "no moderation score for the feed")).ok().flatten();
+            (row.score, row.hide_score) = (scores.map(|s| s.0), scores.map(|s| s.1));
         }
-        let (ban, visible) = self.model.moderation_thresholds();
+        let ((ban, visible), hide) = (self.model.moderation_thresholds(), self.model.hide_threshold());
         let trained_on = row.human && !is_held_out(&self.database.file_sets(row.file.clone()).await?, self.config.held_out_set_share);
-        Ok(FeedItem { thumbnail: thumbnail(&row.sticker, row.banned), row, old, ban, visible, trained_on })
+        Ok(FeedItem { thumbnail: thumbnail(&row.sticker, row.banned), row, old, ban, visible, hide, trained_on, pick })
     }
 
     async fn feed_clip(&self, row: &FeedRow) -> Result<Option<Vec<f32>>, InternalError> {
@@ -148,7 +218,7 @@ impl<E: Env> ImportService<E> {
         Ok(Some(self.download_and_embed(kind, &source, &thumbnail).await?))
     }
 
-    async fn feed_score(&self, row: &FeedRow) -> Result<Option<f32>, InternalError> {
+    async fn feed_score(&self, row: &FeedRow) -> Result<Option<(f32, f32)>, InternalError> {
         if self.model.moderation_model().is_none() || !self.store_configured(Store::Edge) {
             return Ok(None);
         }
@@ -161,9 +231,9 @@ impl<E: Env> ImportService<E> {
         };
         let names = vec![row.file.clone()];
         let Some((_, vector)) = self.edge.index().run(vec![], move |edge| edge.vectors(collection, &SIGLIP2_SO400M, &names)).await?.pop() else { return Ok(None) };
-        let Some((score, _)) = self.model.moderation_score(&vector) else { return Ok(None) };
-        self.database.set_moderation_scores(vec![(row.file.clone(), score)]).await?;
-        Ok(Some(score))
+        let Some((score, hide, _)) = self.model.moderation_score(&vector) else { return Ok(None) };
+        self.database.set_moderation_scores(vec![(row.file.clone(), score, hide)]).await?;
+        Ok(Some((score, hide)))
     }
 
     async fn nearest(&self, file: &str, collections: &[Collection], limit: usize) -> Result<Vec<(String, f32)>, InternalError> {
@@ -198,12 +268,16 @@ impl<E: Env> ImportService<E> {
         Ok(hits)
     }
 
-    pub async fn feed_similar(&self, file: &str, exclude: BTreeSet<String>) -> Result<Vec<String>, InternalError> {
+    async fn similar_hits(&self, row: &FeedRow, collections: &[Collection]) -> Result<Vec<(String, f32)>, InternalError> {
+        if self.store_configured(Store::Server) { self.clip_nearest(row, collections).await } else { self.nearest(&row.file, collections, SIMILAR_CANDIDATES).await }
+    }
+
+    pub async fn feed_similar(&self, file: &str, side: Side, exclude: BTreeSet<String>) -> Result<Vec<String>, InternalError> {
         let Some(row) = self.database.feed_row(file.to_owned()).await? else { return Ok(vec![]) };
-        let (collections, limit) = if row.banned { (&[Collection::Banned][..], SIMILAR_TO_RESCUED) } else { (&[Collection::Stickers, Collection::Banned][..], SIMILAR_TO_LIVE) };
-        let hits = if self.store_configured(Store::Server) { self.clip_nearest(&row, collections).await? } else { self.nearest(file, collections, SIMILAR_CANDIDATES).await? };
+        let banned = side == Side::Banned;
+        let hits = self.similar_hits(&row, &[if banned { Collection::Banned } else { Collection::Stickers }]).await?;
         let names = hits.into_iter().map(|(name, _)| name).filter(|name| name != file && !exclude.contains(name)).unique().collect();
-        Ok(self.database.triage_rows(names).await?.into_iter().filter(|r| r.banned || !row.banned).take(limit).map(|r| r.file).collect())
+        Ok(self.database.triage_rows(names).await?.into_iter().filter(|r| r.banned == banned).take(SIMILAR).map(|r| r.file).collect())
     }
 
     pub async fn confirm_triage(&self, decisions: Vec<(String, Decision)>) -> Result<(), InternalError> {
@@ -213,19 +287,20 @@ impl<E: Env> ImportService<E> {
                 Decision::Ban if self.database.confirm_ban(file).await? == 0 => self.ban_file(&file_id, 0.0, BanReason::Confirmed).await?,
                 Decision::Ban => {}
                 Decision::Allow => self.allow_file(&file_id).await?,
+                Decision::Hide => self.hide_file(&file_id).await?,
             }
         }
         Ok(())
     }
 
     pub async fn model_preview(&self, kind: Option<PreviewKind>, settings: PreviewSettings, tag: Option<String>) -> Result<Preview, InternalError> {
-        let (ban, visible) = self.model.moderation_thresholds();
-        let (ban, visible) = if settings.classifier { (ban.unwrap_or(f32::INFINITY), visible.unwrap_or(f32::INFINITY)) } else { (f32::INFINITY, f32::INFINITY) };
+        let ((ban, visible), hide) = (self.model.moderation_thresholds(), self.model.hide_threshold());
+        let [ban, visible, hide] = [ban, visible, hide].map(|t| t.filter(|_| settings.classifier).unwrap_or(f32::INFINITY));
         let files = self.database.preview_files(PREVIEW_CANDIDATES, settings.model_votes, settings.sure_no, settings.min_votes).await?;
         let items = files.into_iter().filter_map(|file: PreviewFile| {
             let moderation = match file.score {
                 Some(score) if !file.allowed && score >= ban => Some(PreviewKind::Ban),
-                Some(score) if !file.allowed && !file.hidden && score >= visible => Some(PreviewKind::Hide),
+                Some(score) if !file.allowed && !file.hidden && (score >= visible || file.hide_score.is_some_and(|h| h >= hide)) => Some(PreviewKind::Hide),
                 _ => None,
             };
             let only = |tags: Vec<String>| tags.into_iter().filter(|t| tag.as_ref().is_none_or(|tag| t == tag)).collect_vec();

@@ -494,8 +494,8 @@ impl<E: Env> ImportService<E> {
             if model.id == embedding_models::SIGLIP2_SO400M.id {
                 self.database.refresh_files(vec![file_id.to_string()]).await?;
             }
-            if let Some((score, band)) = score {
-                self.moderate_new(&file_id, score, band).await?;
+            if let Some((score, hide, band)) = score {
+                self.moderate_new(&file_id, score, hide, band).await?;
             }
             return Ok(());
         }
@@ -629,7 +629,7 @@ impl<E: Env> ImportService<E> {
         sticker_set_id: &StickerSetId,
         sticker_file_id: &StickerFileId,
     ) -> Result<bool, InternalError> {
-        if self.config.auto_ban != AutoBan::Similarity || self.database.is_file_allowed(sticker_file_id).await? {
+        if self.config.auto_ban != AutoBan::Similarity || self.database.is_file_protected(sticker_file_id).await? {
             return Ok(false);
         }
         if self.similarity_rule(clip_vector, sticker_id, sticker_set_id, sticker_file_id, OLD_RULE_THRESHOLD).await?.bans() {
@@ -646,13 +646,9 @@ impl<E: Env> ImportService<E> {
         let bans = bans.into_iter().filter(|m| m.file_hash != *file_id).take(5).map(|m| m.score).collect_vec();
         let mut spare = None;
         if !tagged && !bans.is_empty() {
-            for m in self.vector_db.find_stickers_given_vector(clip_vector, 100, 0, Some(lowest)).await? {
-                let Some(matched) = self.database.get_some_sticker_by_file_id(&m.file_hash).await?.filter(|_| m.file_hash != *file_id) else { continue };
-                if matched.sticker_set_id != *sticker_set_id || !self.database.get_sticker_tags_by_file_id(&m.file_hash).await?.is_empty() {
-                    spare = Some(m.score);
-                    break;
-                }
-            }
+            let hits = self.vector_db.find_stickers_given_vector(clip_vector, 100, 0, Some(lowest)).await?.into_iter().filter(|m| m.file_hash != *file_id).collect_vec();
+            let sparing = self.database.sparing_files(hits.iter().map(|m| m.file_hash.to_string()).collect(), sticker_set_id.to_string()).await?;
+            spare = hits.iter().find(|m| sparing.contains(&m.file_hash.to_string())).map(|m| m.score);
         }
         Ok(OldRule { bans, spare, tagged, threshold: OLD_RULE_THRESHOLD })
     }
@@ -712,9 +708,9 @@ impl<E: Env> ImportService<E> {
         Ok(self.config.auto_ban_cap - self.database.classifier_bans_since(today).await?)
     }
 
-    async fn moderate_new(&self, file_id: &StickerFileId, score: f32, band: Band) -> Result<(), InternalError> {
-        self.database.set_moderation_scores(vec![(file_id.to_string(), score)]).await?;
-        if self.config.auto_ban != AutoBan::Classifier || self.database.is_file_allowed(file_id).await? {
+    async fn moderate_new(&self, file_id: &StickerFileId, score: f32, hide: f32, band: Band) -> Result<(), InternalError> {
+        self.database.set_moderation_scores(vec![(file_id.to_string(), score, hide)]).await?;
+        if self.config.auto_ban != AutoBan::Classifier || self.database.is_file_protected(file_id).await? {
             return Ok(());
         }
         if band == Band::Sure && self.ban_room().await? > 0 {
@@ -724,12 +720,12 @@ impl<E: Env> ImportService<E> {
     }
 
     pub async fn apply_moderation(&self) -> Result<(), InternalError> {
-        let (ban, visible) = self.model.moderation_thresholds();
-        let (would_ban, would_hide) = self.database.moderation_band_counts(ban, visible).await?;
+        let ((ban, visible), hide) = (self.model.moderation_thresholds(), self.model.hide_threshold());
+        let (would_ban, would_hide) = self.database.moderation_band_counts(ban, visible, hide).await?;
         metrics::gauge!("fuzzle_moderation_would_ban").set(would_ban as f64);
         metrics::gauge!("fuzzle_moderation_would_hide").set(would_hide as f64);
         if self.config.auto_ban != AutoBan::Classifier {
-            return Ok(self.database.apply_hidden(None).await?);
+            return Ok(self.database.apply_hidden(None, None).await?);
         }
         if let Some(ban) = ban {
             for file in self.database.ban_candidates(ban, self.ban_room().await?.max(0)).await? {
@@ -737,7 +733,7 @@ impl<E: Env> ImportService<E> {
             }
         }
         metrics::gauge!("fuzzle_moderation_bans_today").set((self.config.auto_ban_cap - self.ban_room().await?) as f64);
-        Ok(self.database.apply_hidden(visible).await?)
+        Ok(self.database.apply_hidden(visible, hide).await?)
     }
 
     pub async fn unban_sticker(&self, sticker_id: &StickerId) -> Result<(), InternalError> {
@@ -745,9 +741,17 @@ impl<E: Env> ImportService<E> {
         self.allow_file(&banned.sticker_file_id).await
     }
 
-    #[tracing::instrument(skip(self), err(Debug))]
     pub async fn allow_file(&self, file_id: &StickerFileId) -> Result<(), InternalError> {
-        let sets = self.database.allow_file(file_id, Some(self.config.get_admin_user_id()), self.now()).await?;
+        self.rescue_file(file_id, false).await
+    }
+
+    pub async fn hide_file(&self, file_id: &StickerFileId) -> Result<(), InternalError> {
+        self.rescue_file(file_id, true).await
+    }
+
+    #[tracing::instrument(skip(self), err(Debug))]
+    async fn rescue_file(&self, file_id: &StickerFileId, hide: bool) -> Result<(), InternalError> {
+        let sets = self.database.allow_file(file_id, Some(self.config.get_admin_user_id()), self.now(), hide).await?;
         if sets.is_empty() {
             return Ok(());
         }

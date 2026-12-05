@@ -23,6 +23,6 @@ pub use database::{BanReason, BatchExecute, Database, JobKind, Order, Priority, 
 pub use tags::{Category, TagSync, TagSyncError, votes};
 pub use telegram::Update;
 pub use util::{StickerFileId, StickerId};
-pub use services::{Decision, EmbedStep, Feed, FeedItem, Level, PreviewSettings, TagFeed, Training};
+pub use services::{Decision, EmbedStep, Feed, FeedItem, Level, FeedPick, PreviewSettings, Side, TagFeed, Training};
 pub use sticker::calculate_sticker_file_hash;
 pub use embedding_models::QDRANT_SERVER;

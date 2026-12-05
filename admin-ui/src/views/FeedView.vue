@@ -17,15 +17,20 @@ interface Item {
   reason: number | null
   at: string
   score: number | null
+  hide_score: number | null
   thumbnail: string
   old: OldRule | null
   ban: number | null
   visible: number | null
+  hide: number | null
   trained_on: boolean
+  pick: Pick | null
   added: boolean
 }
 
-type Decision = 'ban' | 'allow'
+type Pick = 'near_miss' | 'disagreement'
+
+type Decision = 'ban' | 'allow' | 'hide'
 type Says = 'ban' | 'hide' | 'visible'
 interface Decided {
   item: Item
@@ -34,7 +39,9 @@ interface Decided {
 }
 
 const STORE = 'feed-decisions'
-const AHEAD = 4
+const AHEAD = 100
+const PARALLEL = 3
+const AFTER = 5
 const OPEN = 10
 const SHOWN = 100
 const STEP = 0.05
@@ -52,29 +59,42 @@ const undoable = ref<{ item: Item; decision: Decision | 'skip' }[]>([])
 const decided = ref<Decided[]>(JSON.parse(localStorage.getItem(STORE) ?? '[]'))
 const hideAsBan = ref(true)
 const before = ref<[string, string]>()
-const loading = ref(false)
+const running = ref(0)
 const exhausted = ref(false)
 const error = ref<string>()
 let generation = 0
 
 const open = computed(() => decided.value.filter((d) => !d.submitted))
-const column = (decision: Decision) => decided.value.filter((d) => d.decision === decision).reverse()
+const sideOf = (decision: Decision) => (decision === 'allow' ? 'allow' : 'ban')
+const column = (side: Decision) => decided.value.filter((d) => sideOf(d.decision) === side).reverse()
 
 const oldBans = (old: OldRule, threshold = old.threshold) => {
   const bans = old.bans.filter((score) => score >= threshold)
   return !old.tagged && bans.length > 0 && (old.spare === null || old.spare < Math.min(...bans))
 }
+const hidOutput = (item: Item) => item.hide_score !== null && item.hide !== null && item.hide_score >= item.hide
 const says = (item: Item, banShift = 0, hideShift = 0): Says | undefined => {
   if (item.score === null || item.ban === null || item.visible === null) return undefined
   if (item.score >= item.ban + banShift) return 'ban'
+  if (hidOutput(item)) return 'hide'
   return item.score >= item.visible + hideShift ? 'hide' : 'visible'
 }
 const modelBans = (item: Item) => says(item) === 'ban' || (hideAsBan.value && says(item) === 'hide')
-const oldRight = (d: Decided) => (d.item.old ? oldBans(d.item.old) === (d.decision === 'ban') : undefined)
-const modelRight = (d: Decided) => (says(d.item) ? modelBans(d.item) === (d.decision === 'ban') : undefined)
+const oldRight = (d: Decided) => (d.item.old && d.decision !== 'hide' ? oldBans(d.item.old) === (d.decision === 'ban') : undefined)
+const modelRight = (d: Decided) => (says(d.item) && d.decision !== 'hide' ? modelBans(d.item) === (d.decision === 'ban') : undefined)
 
-const counted = computed(() => decided.value.filter((d) => !d.item.added && !d.item.trained_on))
+const counted = computed(() => decided.value.filter((d) => d.decision !== 'hide' && !d.item.added && !d.item.pick && !d.item.trained_on))
+const hides = computed(() => {
+  const list = decided.value.filter((d) => d.decision === 'hide' && !d.item.trained_on)
+  return {
+    of: list.length,
+    hidden: list.filter((d) => says(d.item) === 'hide').length,
+    output: list.filter((d) => hidOutput(d.item)).length,
+    band: list.filter((d) => d.item.score !== null && d.item.visible !== null && d.item.ban !== null && d.item.score >= d.item.visible && d.item.score < d.item.ban).length,
+  }
+})
 const added = computed(() => decided.value.filter((d) => d.item.added && !d.item.trained_on))
+const picked = (pick: Pick) => decided.value.filter((d) => d.item.pick === pick && !d.item.added && !d.item.trained_on)
 const agreed = (list: Decided[], right: (d: Decided) => boolean | undefined) => {
   const judged = list.filter((d) => right(d) !== undefined)
   return { right: judged.filter((d) => right(d)).length, of: judged.length }
@@ -135,26 +155,41 @@ const request = async (url: string, init?: RequestInit) => {
 const post = (url: string, body: unknown) => request(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
 const onPage = () => [...queue.value, ...open.value.map((d) => d.item)].map((item) => item.file).concat(toAdd.value)
 
-const fill = async () => {
-  if (loading.value) return
-  loading.value = true
-  const started = generation
+// added stickers go after the next few, behind earlier additions, so nothing changes under a key on its way
+const place = (item: Item) => {
+  if (!item.added) return queue.value.push(item)
+  let at = Math.min(queue.value.length, AFTER + 1)
+  while (at < queue.value.length && queue.value[at]!.added) at++
+  queue.value.splice(at, 0, item)
+}
+
+const load = async (started: number) => {
+  const file = toAdd.value.shift()
   try {
-    while (started === generation && queue.value.length < AHEAD && (toAdd.value.length > 0 || !exhausted.value)) {
-      const file = toAdd.value.shift()
-      const item: Item | null = file
-        ? await request(`/api/feed/item/${encodeURIComponent(file)}`)
-        : await post('/api/feed/next', { feed: feed.value, before: before.value ?? null, exclude: onPage() })
-      if (started !== generation) break
-      if (!file && !item) exhausted.value = true
-      if (!file && item && feed.value === 'new') before.value = [item.at, item.sticker]
-      if (item && !onPage().includes(item.file)) queue.value.push({ ...item, added: !!file })
-    }
+    const item: Item | null = file
+      ? await request(`/api/feed/item/${encodeURIComponent(file)}`)
+      : await post('/api/feed/next', { feed: feed.value, before: before.value ?? null, exclude: onPage() })
+    if (started !== generation) return true
+    if (!file && !item) exhausted.value = true
+    if (!file && item && feed.value === 'new') before.value = [item.at, item.sticker]
+    if (item && !onPage().includes(item.file)) place({ ...item, added: !!file })
+    return true
   } catch {
     // the error is shown; the next key tries again
-  } finally {
-    loading.value = false
-    if (started !== generation) fill()
+    return false
+  }
+}
+
+// the new feed's cursor needs the previous answer, so it loads one at a time
+const fill = () => {
+  const started = generation
+  const parallel = feed.value === 'new' ? 1 : PARALLEL
+  while (running.value < parallel && (toAdd.value.length > 0 || (queue.value.length + running.value < AHEAD && !exhausted.value))) {
+    running.value++
+    load(started).then((ok) => {
+      running.value--
+      if (ok || started !== generation) fill()
+    })
   }
 }
 
@@ -173,9 +208,9 @@ const submit = async (list: Decided[] = open.value) => {
   }
 }
 
-const similar = async (item: Item) => {
+const similar = async (item: Item, side: 'banned' | 'live') => {
   try {
-    const files: string[] = await post(`/api/feed/${encodeURIComponent(item.file)}/similar`, { exclude: onPage() })
+    const files: string[] = await post(`/api/feed/${encodeURIComponent(item.file)}/similar`, { side, exclude: onPage() })
     toAdd.value.push(...files.filter((file) => !onPage().includes(file)))
     fill()
   } catch {
@@ -189,9 +224,10 @@ const decide = (decision: Decision | 'skip') => {
   undoable.value.push({ item, decision })
   if (decision !== 'skip') {
     decided.value.push({ item, decision, submitted: false })
-    if (!item.banned || decision === 'allow') similar(item)
-    const older = (['allow', 'ban'] as Decision[]).flatMap((d) => {
-      const list = open.value.filter((o) => o.decision === d)
+    const oldSaid = item.old ? oldBans(item.old) : undefined
+    if (decision !== 'hide' && oldSaid !== undefined && oldSaid !== (decision === 'ban')) similar(item, oldSaid ? 'banned' : 'live')
+    const older = (['allow', 'ban'] as Decision[]).flatMap((side) => {
+      const list = open.value.filter((o) => sideOf(o.decision) === side)
       return list.slice(0, Math.max(0, list.length - OPEN))
     })
     submit(older)
@@ -212,6 +248,7 @@ const keys: Record<string, () => void> = {
   ArrowRight: () => decide('ban'),
   ArrowLeft: () => decide('allow'),
   ArrowDown: () => decide('skip'),
+  h: () => decide('hide'),
   ArrowUp: undo,
 }
 const onKey = (event: KeyboardEvent) => {
@@ -254,7 +291,7 @@ const signed = (value: number) => (value > 0 ? `+${value.toFixed(2)}` : value.to
     <div class="d-flex align-center ga-4 flex-wrap">
       <v-select v-model="feed" :items="feeds" label="Feed" density="compact" hide-details style="max-width: 220px" />
       <v-checkbox v-model="hideAsBan" label="count hide as ban" density="compact" hide-details />
-      <span>← allow · → ban · ↓ skip · ↑ undo</span>
+      <span>← allow · → ban · h hide · ↓ skip · ↑ undo</span>
       <v-btn color="primary" :disabled="!open.length" @click="submit()">Confirm {{ open.length }} open decisions</v-btn>
       <span v-if="error" class="text-error">{{ error }}</span>
     </div>
@@ -271,7 +308,10 @@ const signed = (value: number) => (value > 0 ? `+${value.toFixed(2)}` : value.to
         </div>
         <div class="text-body-2">
           Added stickers (not counted): old rule {{ share(agreed(added, oldRight)) }}, model {{ share(agreed(added, modelRight)) }} ·
-          {{ counts.trained }} trained on (not counted)
+          near misses: old rule {{ share(agreed(picked('near_miss'), oldRight)) }}, model {{ share(agreed(picked('near_miss'), modelRight)) }} ·
+          disagreements: old rule {{ share(agreed(picked('disagreement'), oldRight)) }}, model {{ share(agreed(picked('disagreement'), modelRight)) }} ·
+          {{ counts.trained }} trained on (not counted) · hides (not counted): the model would have hidden {{ hides.hidden }} of {{ hides.of }}
+          (hide output {{ hides.output }}, ban output's band {{ hides.band }})
         </div>
       </v-card>
       <v-card v-for="row in rows" :key="row.title" class="pa-3 flex-grow-1">
@@ -302,7 +342,7 @@ const signed = (value: number) => (value > 0 ? `+${value.toFixed(2)}` : value.to
               <span v-if="d.item.score !== null" class="text-caption"> score {{ d.item.score.toFixed(2) }}</span>
             </div>
             <div class="text-caption">
-              <span v-if="d.item.added">added · </span><span v-if="d.item.trained_on">trained on · </span><span v-if="d.submitted">submitted</span>
+              <span v-if="d.decision === 'hide'">hidden · </span><span v-if="d.item.added">added · </span><span v-if="d.item.pick">{{ d.item.pick.replace('_', ' ') }} · </span><span v-if="d.item.trained_on">trained on · </span><span v-if="d.submitted">submitted</span>
             </div>
           </div>
         </div>
@@ -321,7 +361,7 @@ const signed = (value: number) => (value > 0 ? `+${value.toFixed(2)}` : value.to
           </div>
         </div>
         <div class="text-caption font-italic">
-          {{ loading ? 'loading next sticker…' : exhausted && !queue.length ? 'no more stickers' : '' }}
+          {{ running ? 'loading next sticker…' : exhausted && !queue.length ? 'no more stickers' : '' }}
         </div>
       </div>
     </div>

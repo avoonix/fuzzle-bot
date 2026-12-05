@@ -163,6 +163,9 @@ diesel::table! {
         allowed_at -> Nullable<Timestamp>,
         moderation_score -> Nullable<Float>,
         hidden -> Bool,
+        hide_marked_by_user_id -> Nullable<BigInt>,
+        hide_marked_at -> Nullable<Timestamp>,
+        hide_score -> Nullable<Float>,
     }
 }
 
