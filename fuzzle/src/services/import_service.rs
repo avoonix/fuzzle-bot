@@ -28,6 +28,23 @@ use crate::{
 
 const BACKFILL_QUEUED: i64 = 1_000;
 const TAG_BATCH: i64 = 32;
+const OLD_RULE_THRESHOLD: f32 = 0.6;
+pub(super) const OLD_RULE_LOWEST: f32 = 0.5;
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct OldRule {
+    pub bans: Vec<f32>,
+    pub spare: Option<f32>,
+    pub tagged: bool,
+    pub threshold: f32,
+}
+
+impl OldRule {
+    pub fn bans(&self) -> bool {
+        let worst = self.bans.iter().copied().filter(|&score| score >= self.threshold).reduce(f32::min);
+        !self.tagged && worst.is_some_and(|worst| self.spare.is_none_or(|spare| spare < worst))
+    }
+}
 
 #[derive(Clone)]
 pub struct ImportService<E: Env> {
@@ -197,9 +214,9 @@ impl<E: Env> ImportService<E> {
         let span = tracing::info_span!("embed_job", target = job.target, model = model.id, priority = ?job.priority, custom.keep_trace = sample(0.01));
         let work = async {
             match job.kind {
-                JobKind::EmbedBanned => self.embed_banned(&job, model).await,
+                JobKind::EmbedBanned => self.embed_banned(&job.target, model).await,
                 JobKind::EmbedTag => self.embed_tags(&job, model, now).await,
-                _ => self.embed_file(&job, model).await,
+                _ => self.embed_file(&job.target, model).await,
             }
         };
         match work.instrument(span).await {
@@ -248,7 +265,7 @@ impl<E: Env> ImportService<E> {
         if has_been_renamed {
             tracing::info!("set with (almost) same name got recreated");
             self.database.upsert_sticker_set(&set_id, job.user_id).await?;
-            self.database.delete_sticker_set(&set_id).await?;
+            self.database.delete_sticker_set(&StickerSetId::from(&job.target)).await?;
         }
         let changed = self.save_set(&set, job).await?;
         self.database.set_fetched(set.name, changed, self.now()).await?;
@@ -437,8 +454,8 @@ impl<E: Env> ImportService<E> {
         Ok(canonical_file_hash)
     }
 
-    async fn embed_file(&self, job: &Job, model: &'static EmbeddingModel) -> Result<(), InternalError> {
-        let file_id = StickerFileId::from(job.target.clone());
+    pub(super) async fn embed_file(&self, target: &str, model: &'static EmbeddingModel) -> Result<(), InternalError> {
+        let file_id = StickerFileId::from(target.to_owned());
         let Some(file) = self.database.get_sticker_files_by_ids(&[file_id.clone()]).await?.pop() else {
             return Ok(());
         };
@@ -499,8 +516,8 @@ impl<E: Env> ImportService<E> {
         Ok(())
     }
 
-    async fn embed_banned(&self, job: &Job, model: &'static EmbeddingModel) -> Result<(), InternalError> {
-        let Some(banned) = self.database.get_banned_sticker_by_sticker_id(&StickerId::from(&job.target)).await? else {
+    pub(super) async fn embed_banned(&self, target: &str, model: &'static EmbeddingModel) -> Result<(), InternalError> {
+        let Some(banned) = self.database.get_banned_sticker_by_sticker_id(&StickerId::from(target)).await? else {
             return Ok(());
         };
         let name = banned.sticker_file_id.to_string();
@@ -509,8 +526,8 @@ impl<E: Env> ImportService<E> {
         }
         let source = if banned.sticker_type == StickerType::Static { Some(banned.telegram_file_identifier) } else { banned.thumbnail_file_id };
         let Some(buf) = self.download_for_embedding(source).await? else {
-            tracing::warn!(sticker_id = job.target, "banned sticker's file unavailable");
-            return Ok(self.database.set_banned_file_unavailable(job.target.clone()).await?);
+            tracing::warn!(sticker_id = target, "banned sticker's file unavailable");
+            return Ok(self.database.set_banned_file_unavailable(target.to_owned()).await?);
         };
         let vector = self.inference.image(model, buf.into()).await?;
         self.edge.index().run((), move |edge| edge.write_vectors(Collection::Banned, &name, vec![(model.id, vector)])).await?;
@@ -568,7 +585,7 @@ impl<E: Env> ImportService<E> {
     }
 
     #[tracing::instrument(skip(self), err(Debug))]
-    async fn download_and_embed(
+    pub(super) async fn download_and_embed(
         &self,
         sticker_type: StickerType,
         telegram_file_identifier: &TelegramFileId,
@@ -615,7 +632,7 @@ impl<E: Env> ImportService<E> {
         if self.config.auto_ban != AutoBan::Similarity || self.database.is_file_allowed(sticker_file_id).await? {
             return Ok(false);
         }
-        if self.similarity_rule_bans(clip_vector, sticker_id, sticker_set_id).await? {
+        if self.similarity_rule(clip_vector, sticker_id, sticker_set_id, sticker_file_id, OLD_RULE_THRESHOLD).await?.bans() {
             tracing::info!(%sticker_id, "auto banning sticker");
             self.ban_sticker(sticker_id, 0.95, BanReason::Automatic).await?; // TODO: get rid of magic number
             return Ok(true);
@@ -623,55 +640,21 @@ impl<E: Env> ImportService<E> {
         Ok(false)
     }
 
-    /// today's similarity rule, without acting on it
-    pub async fn similarity_rule_bans(&self, clip_vector: Vec<f32>, sticker_id: &StickerId, sticker_set_id: &StickerSetId) -> Result<bool, InternalError> {
-        // do not auto ban already tagged stickers
-        let has_tags = !self.database.get_sticker_tags(sticker_id).await?.is_empty();
-        if has_tags {
-            return Ok(false);
-        }
-        let matches = self
-            .vector_db
-            .find_banned_stickers_given_vector(clip_vector.clone(), 5, Some(0.6))
-            .await?;
-        let Some(worst_score) = matches.iter().map(|m| m.score).fmin() else {
-            return Ok(false);
-        };
-        let best_regular_matches = self.vector_db.find_stickers_given_vector(clip_vector.clone(), 100, 0, Some(worst_score)).await?;
-        let best_regular_matches_len = best_regular_matches.len();
-
-        let mut should_ban = false;
-        for m in matches {
-            if let Some(banned_sticker) = self.database.get_banned_sticker_by_sticker_file_id(&m.file_hash).await? {
-                let score_banned_sticker = m.score;
-                // TODO: get rid of the magic number; goal is to not call this too often; also move the vector db call outside the loop?
-
-                // if the sticker under consideration for a ban matches a banned sticker closer than
-                // the best match from a different set, also ban
-                for m in &best_regular_matches {
-                    let score_non_banned_sticker = m.score;
-                    if score_non_banned_sticker < score_banned_sticker {
-                        continue;
-                    }
-                    if let Some(matched_sticker) = self.database.get_some_sticker_by_file_id(&m.file_hash).await? {
-                        if matched_sticker.sticker_set_id != *sticker_set_id {
-                            tracing::info!(%score_banned_sticker, %score_non_banned_sticker, %sticker_id, %m.file_hash, %sticker_set_id, "sparing sticker, good match from other set");
-                            return Ok(false);
-                        }
-                        let has_tags = !self.database.get_sticker_tags_by_file_id(&m.file_hash).await?.is_empty();
-                        if has_tags {
-                            tracing::info!(%score_banned_sticker, %score_non_banned_sticker, %sticker_id, %m.file_hash, "sparing sticker, got match with tags");
-                            return Ok(false);
-                        }
-                    } else {
-                        tracing::warn!(%m.file_hash, "could not find sticker");
-                    }
+    pub async fn similarity_rule(&self, clip_vector: Vec<f32>, sticker_id: &StickerId, sticker_set_id: &StickerSetId, file_id: &StickerFileId, lowest: f32) -> Result<OldRule, InternalError> {
+        let tagged = !self.database.get_sticker_tags(sticker_id).await?.is_empty();
+        let bans = self.vector_db.find_banned_stickers_given_vector(clip_vector.clone(), 6, Some(lowest)).await?;
+        let bans = bans.into_iter().filter(|m| m.file_hash != *file_id).take(5).map(|m| m.score).collect_vec();
+        let mut spare = None;
+        if !tagged && !bans.is_empty() {
+            for m in self.vector_db.find_stickers_given_vector(clip_vector, 100, 0, Some(lowest)).await? {
+                let Some(matched) = self.database.get_some_sticker_by_file_id(&m.file_hash).await?.filter(|_| m.file_hash != *file_id) else { continue };
+                if matched.sticker_set_id != *sticker_set_id || !self.database.get_sticker_tags_by_file_id(&m.file_hash).await?.is_empty() {
+                    spare = Some(m.score);
+                    break;
                 }
-                tracing::info!(%banned_sticker.id, %banned_sticker.sticker_set_id, %score_banned_sticker, %best_regular_matches_len, %sticker_id, "sticker will be banned unless other matches are found");
-                should_ban = true;
             }
         }
-        Ok(should_ban)
+        Ok(OldRule { bans, spare, tagged, threshold: OLD_RULE_THRESHOLD })
     }
 
     /// ban set and record who is to blame for adding it

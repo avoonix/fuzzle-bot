@@ -85,6 +85,40 @@ impl Database {
         .await
     }
 
+    #[tracing::instrument(skip(self), err(Debug))]
+    pub async fn set_own_vote(&self, file: StickerFileId, tag: String, user: UserId, vote: Option<i64>) -> Result<(), DatabaseError> {
+        let rule = self.rule.clone();
+        self.exec(move |conn| {
+            conn.immediate_transaction(|conn| {
+                diesel::delete(sticker_file_tag_vote::table.filter(
+                    sticker_file_tag_vote::sticker_file_id.eq(&file).and(sticker_file_tag_vote::tag.eq(&tag)).and(sticker_file_tag_vote::user_id.eq(user)).and(sticker_file_tag_vote::is_model.eq(false)),
+                ))
+                .execute(conn)?;
+                if let Some(vote) = vote {
+                    insert_into(sticker_file_tag_vote::table)
+                        .values((sticker_file_tag_vote::sticker_file_id.eq(&file), sticker_file_tag_vote::tag.eq(&tag), sticker_file_tag_vote::user_id.eq(user), sticker_file_tag_vote::vote.eq(vote)))
+                        .execute(conn)?;
+                }
+                refresh_public_tags(conn, &[file.to_string()], &rule)
+            })
+            .map_err(DatabaseError::from)
+        })
+        .await
+    }
+
+    #[tracing::instrument(skip(self), err(Debug))]
+    pub async fn own_votes(&self, file: StickerFileId, user: UserId) -> Result<HashMap<String, i64>, DatabaseError> {
+        self.exec(move |conn| {
+            Ok(sticker_file_tag_vote::table
+                .filter(sticker_file_tag_vote::sticker_file_id.eq(&file).and(sticker_file_tag_vote::user_id.eq(user)).and(sticker_file_tag_vote::is_model.eq(false)))
+                .select((sticker_file_tag_vote::tag, sticker_file_tag_vote::vote))
+                .load(conn)?
+                .into_iter()
+                .collect())
+        })
+        .await
+    }
+
     /// except locked stickers
     #[tracing::instrument(skip(self), err(Debug))]
     pub async fn vote_on_set(

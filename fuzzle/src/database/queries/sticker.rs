@@ -812,24 +812,4 @@ impl Database {
             })
             .await
     }
-
-    #[tracing::instrument(skip(self), err(Debug))]
-    pub async fn get_banned_stickers(
-        &self,
-        limit: i64,
-        offset: i64,
-        ban_reason: BanReason,
-    ) -> Result<Vec<BannedSticker>, DatabaseError> {
-        self
-            .exec(move |conn| {
-        Ok(banned_sticker::table
-            .filter(banned_sticker::ban_reason.eq(ban_reason))
-            .order_by(banned_sticker::created_at.desc())
-            .limit(limit)
-            .offset(offset)
-            .select(BannedSticker::as_select())
-            .load(conn)?)
-            })
-            .await
-    }
 }

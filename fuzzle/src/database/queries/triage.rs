@@ -1,5 +1,5 @@
 use diesel::prelude::*;
-use diesel::sql_types::{Bool, Float, Nullable, Text};
+use diesel::sql_types::{BigInt, Bool, Float, Nullable, Text};
 
 use crate::database::{BanReason, sql_query};
 
@@ -22,15 +22,6 @@ pub struct TriageRow {
     pub score: Option<f32>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum TriageSource {
-    Ordered,
-    Random,
-    WouldBan,
-    ClipVsClassifier,
-}
-
 macro_rules! banned_candidates {
     ($($cond:tt)+) => {
         concat!(
@@ -48,7 +39,7 @@ macro_rules! live_candidates {
         concat!(
             "SELECT f.id AS file, s.id AS sticker, s.sticker_set_id AS \"set\", 0 AS banned, f.moderation_score AS score
              FROM sticker_file f JOIN sticker s ON s.id = (SELECT min(id) FROM sticker WHERE sticker_file_id = f.id)
-             WHERE f.allowed_at IS NULL AND ",
+             WHERE ",
             $($cond)+
         )
     };
@@ -61,16 +52,6 @@ macro_rules! probes {
              UNION ALL SELECT i + 1, random() / 18446744073709551616.0 + 0.5 FROM probe WHERE i < 2 * ",
             $limit,
             ") "
-        )
-    };
-}
-
-macro_rules! score_probes {
-    ($low:literal, $high:literal) => {
-        concat!(
-            "f.id IN (SELECT (SELECT g.id FROM sticker_file g
-                 WHERE g.allowed_at IS NULL AND g.moderation_score >= ", $low, " + (", $high, " - ", $low, ") * p.u AND g.moderation_score < ", $high, "
-                 AND EXISTS (SELECT 1 FROM sticker WHERE sticker_file_id = g.id) ORDER BY g.moderation_score LIMIT 1) FROM probe p)"
         )
     };
 }
@@ -93,46 +74,6 @@ macro_rules! candidate_columns {
 }
 
 impl Database {
-    #[tracing::instrument(skip(self), err(Debug))]
-    pub async fn triage_batch(&self, source: TriageSource, visible: f32, ban: f32, limit: i64) -> Result<Vec<TriageRow>, DatabaseError> {
-        self.exec(move |conn| {
-            let query = match source {
-                TriageSource::Ordered => sql_query(concat!(
-                    "WITH candidate AS (
-                         SELECT * FROM (", banned_candidates!("1"), " ORDER BY coalesce(score, 1) LIMIT ?3)
-                         UNION ALL SELECT * FROM (", live_candidates!("f.moderation_score >= (?1 + ?2) / 2 AND f.moderation_score < ?2"), " ORDER BY f.moderation_score LIMIT ?3)
-                         UNION ALL SELECT * FROM (", live_candidates!("f.moderation_score >= ?1 AND f.moderation_score < (?1 + ?2) / 2"), " ORDER BY f.moderation_score DESC LIMIT ?3)
-                     ) SELECT ", candidate_columns!(), " FROM candidate c
-                     ORDER BY c.banned DESC, CASE WHEN c.banned THEN coalesce(c.score, 1) ELSE abs(c.score - (?1 + ?2) / 2) END
-                     LIMIT ?3"
-                )),
-                TriageSource::Random => sql_query(concat!(
-                    probes!("?3"),
-                    ", candidate AS (
-                         SELECT * FROM (", banned_candidates!("1"), " ORDER BY random() LIMIT ?3)
-                         UNION ALL SELECT * FROM (", live_candidates!(score_probes!("?1", "?2")), ")
-                     ) SELECT ", candidate_columns!(), " FROM candidate c ORDER BY random() LIMIT ?3"
-                )),
-                TriageSource::ClipVsClassifier => sql_query(concat!(
-                    probes!("?3 / 2"),
-                    ", candidate AS (
-                         SELECT * FROM (", banned_candidates!(
-                             "NOT EXISTS (SELECT 1 FROM banned_sticker x WHERE x.sticker_file_id = f.id AND x.ban_reason != 1)
-                              AND coalesce(f.moderation_score, 0) < ?1"
-                         ), " ORDER BY random() LIMIT ?3 / 2)
-                         UNION ALL SELECT * FROM (", live_candidates!(score_probes!("?2", "1.000001")), " LIMIT ?3 / 2)
-                     ) SELECT ", candidate_columns!(), " FROM candidate c ORDER BY random()"
-                )),
-                TriageSource::WouldBan => sql_query(concat!(
-                    probes!("?3"),
-                    "SELECT ", candidate_columns!(), " FROM (", live_candidates!(score_probes!("?2", "1.000001")), ") c ORDER BY random() LIMIT ?3"
-                )),
-            };
-            Ok(query.bind::<Float, _>(visible).bind::<Float, _>(ban).bind::<diesel::sql_types::BigInt, _>(limit).load(conn)?)
-        })
-        .await
-    }
-
     #[tracing::instrument(skip(self, files), err(Debug))]
     pub async fn triage_rows(&self, files: Vec<String>) -> Result<Vec<TriageRow>, DatabaseError> {
         let json = serde_json::to_string(&files)?;
@@ -152,26 +93,155 @@ impl Database {
         Ok(files.iter().filter_map(|file| rows.iter().find(|row| &row.file == file).cloned()).collect())
     }
 
-    #[tracing::instrument(skip(self, files), err(Debug))]
-    pub async fn first_human_decisions(&self, files: Vec<String>) -> Result<(Option<String>, Option<String>), DatabaseError> {
-        self.exec(move |conn| {
-            let banned: Vec<String> = banned_sticker::table
-                .filter(banned_sticker::sticker_file_id.eq_any(&files).and(banned_sticker::ban_reason.eq_any([BanReason::Manual, BanReason::Confirmed])))
-                .select(banned_sticker::sticker_file_id)
-                .load(conn)?;
-            let allowed: Vec<String> =
-                sticker_file::table.filter(sticker_file::id.eq_any(&files).and(sticker_file::allowed_at.is_not_null())).select(sticker_file::id).load(conn)?;
-            Ok((files.iter().find(|f| banned.contains(f)).cloned(), files.iter().find(|f| allowed.contains(f)).cloned()))
-        })
-        .await
-    }
-
     #[tracing::instrument(skip(self), err(Debug))]
     pub async fn confirm_ban(&self, file: String) -> Result<usize, DatabaseError> {
         self.exec(move |conn| {
             Ok(diesel::update(banned_sticker::table.filter(banned_sticker::sticker_file_id.eq(file)))
                 .set(banned_sticker::ban_reason.eq(BanReason::Confirmed))
                 .execute(conn)?)
+        })
+        .await
+    }
+}
+
+#[derive(Debug, Clone, QueryableByName, serde::Serialize)]
+pub struct FeedRow {
+    #[diesel(sql_type = Text)]
+    pub file: String,
+    #[diesel(sql_type = Text)]
+    pub sticker: String,
+    #[diesel(sql_type = Text)]
+    pub set: String,
+    #[diesel(sql_type = Nullable<Text>)]
+    pub title: Option<String>,
+    #[diesel(sql_type = Bool)]
+    pub banned: bool,
+    #[diesel(sql_type = Nullable<BigInt>)]
+    pub reason: Option<i64>,
+    #[diesel(sql_type = Text)]
+    pub at: String,
+    #[diesel(sql_type = Nullable<Float>)]
+    pub score: Option<f32>,
+    #[diesel(sql_type = Bool)]
+    pub human: bool,
+}
+
+macro_rules! feed_live {
+    ($($cond:tt)+) => {
+        concat!(
+            "SELECT s.sticker_file_id AS file, s.id AS sticker, s.sticker_set_id AS \"set\", 0 AS banned, NULL AS reason, s.created_at AS at
+             FROM sticker s WHERE ", $($cond)+
+        )
+    };
+}
+
+macro_rules! feed_banned {
+    ($($cond:tt)+) => {
+        concat!(
+            "SELECT b.sticker_file_id AS file, b.id AS sticker, b.sticker_set_id AS \"set\", 1 AS banned, b.ban_reason AS reason, b.created_at AS at
+             FROM banned_sticker b WHERE ", $($cond)+
+        )
+    };
+}
+
+macro_rules! feed_columns {
+    () => {
+        "c.file, c.sticker, c.\"set\", (SELECT title FROM sticker_set WHERE id = c.\"set\") AS title, c.banned, c.reason, CAST(c.at AS TEXT) AS at,
+         (SELECT moderation_score FROM sticker_file WHERE id = c.file) AS score,
+         EXISTS (SELECT 1 FROM banned_sticker h WHERE h.sticker_file_id = c.file AND h.ban_reason IN (0, 2))
+             OR (SELECT allowed_at FROM sticker_file WHERE id = c.file) IS NOT NULL AS human"
+    };
+}
+
+impl Database {
+    #[tracing::instrument(skip(self, exclude), err(Debug))]
+    pub async fn feed_banned(&self, exclude: Vec<String>) -> Result<Option<FeedRow>, DatabaseError> {
+        let json = serde_json::to_string(&exclude)?;
+        self.exec(move |conn| {
+            Ok(sql_query(concat!(
+                "WITH p(r) AS (SELECT CAST((random() / 18446744073709551616.0 + 0.5) * coalesce((SELECT max(rowid) FROM banned_sticker), 0) AS INTEGER)),
+                 c AS (
+                     SELECT * FROM (", feed_banned!("b.rowid >= (SELECT r FROM p) AND NOT b.file_unavailable AND b.sticker_file_id NOT IN (SELECT value FROM json_each(?1))"), " ORDER BY b.rowid LIMIT 1)
+                     UNION ALL SELECT * FROM (", feed_banned!("NOT b.file_unavailable AND b.sticker_file_id NOT IN (SELECT value FROM json_each(?1))"), " ORDER BY b.rowid LIMIT 1)
+                 ) SELECT ", feed_columns!(), " FROM c LIMIT 1"
+            ))
+            .bind::<Text, _>(json)
+            .get_result(conn)
+            .optional()?)
+        })
+        .await
+    }
+
+    #[tracing::instrument(skip(self, exclude), err(Debug))]
+    pub async fn feed_new(&self, before: Option<(String, String)>, exclude: Vec<String>) -> Result<Option<FeedRow>, DatabaseError> {
+        let json = serde_json::to_string(&exclude)?;
+        let (at, sticker) = before.unwrap_or(("~".to_owned(), String::new()));
+        self.exec(move |conn| {
+            Ok(sql_query(concat!(
+                "WITH c AS (
+                     SELECT * FROM (", feed_live!(
+                         "(s.created_at, s.id) < (?1, ?2) AND s.sticker_file_id NOT IN (SELECT value FROM json_each(?3))"
+                     ), " ORDER BY s.created_at DESC, s.id DESC LIMIT 1)
+                     UNION ALL SELECT * FROM (", feed_banned!(
+                         "(b.created_at, b.id) < (?1, ?2) AND b.ban_reason IN (1, 3) AND NOT b.file_unavailable AND b.sticker_file_id NOT IN (SELECT value FROM json_each(?3))
+                          AND NOT EXISTS (SELECT 1 FROM banned_sticker h WHERE h.sticker_file_id = b.sticker_file_id AND h.ban_reason IN (0, 2))"
+                     ), " ORDER BY b.created_at DESC, b.id DESC LIMIT 1)
+                 ) SELECT ", feed_columns!(), " FROM c ORDER BY c.at DESC, c.sticker DESC LIMIT 1"
+            ))
+            .bind::<Text, _>(at)
+            .bind::<Text, _>(sticker)
+            .bind::<Text, _>(json)
+            .get_result(conn)
+            .optional()?)
+        })
+        .await
+    }
+
+    /// the newest live sticker before the cursor (import time, sticker id) whose file the user has no tag vote on
+    #[tracing::instrument(skip(self, exclude), err(Debug))]
+    pub async fn tag_feed_new(&self, before: Option<(String, String)>, exclude: Vec<String>, user: i64) -> Result<Option<FeedRow>, DatabaseError> {
+        let json = serde_json::to_string(&exclude)?;
+        let (at, sticker) = before.unwrap_or(("~".to_owned(), String::new()));
+        self.exec(move |conn| {
+            Ok(sql_query(concat!(
+                "WITH c AS (SELECT * FROM (", feed_live!(
+                    "(s.created_at, s.id) < (?1, ?2) AND s.sticker_file_id NOT IN (SELECT value FROM json_each(?3))
+                     AND NOT EXISTS (SELECT 1 FROM sticker_file f WHERE f.id = s.sticker_file_id AND f.file_unavailable)
+                     AND NOT EXISTS (SELECT 1 FROM sticker_file_tag_vote v WHERE v.sticker_file_id = s.sticker_file_id AND v.user_id = ?4 AND NOT v.is_model)"
+                ), " ORDER BY s.created_at DESC, s.id DESC LIMIT 1)) SELECT ", feed_columns!(), " FROM c"
+            ))
+            .bind::<Text, _>(at)
+            .bind::<Text, _>(sticker)
+            .bind::<Text, _>(json)
+            .bind::<BigInt, _>(user)
+            .get_result(conn)
+            .optional()?)
+        })
+        .await
+    }
+
+    #[tracing::instrument(skip(self), err(Debug))]
+    pub async fn feed_row(&self, file: String) -> Result<Option<FeedRow>, DatabaseError> {
+        self.exec(move |conn| {
+            Ok(sql_query(concat!(
+                "WITH c AS (
+                     SELECT * FROM (", feed_live!("s.sticker_file_id = ?1"), " ORDER BY s.id LIMIT 1)
+                     UNION ALL SELECT * FROM (", feed_banned!("b.sticker_file_id = ?1"), " ORDER BY b.id LIMIT 1)
+                 ) SELECT ", feed_columns!(), " FROM c ORDER BY c.banned LIMIT 1"
+            ))
+            .bind::<Text, _>(file)
+            .get_result(conn)
+            .optional()?)
+        })
+        .await
+    }
+
+    #[tracing::instrument(skip(self), err(Debug))]
+    pub async fn file_sets(&self, file: String) -> Result<std::collections::BTreeSet<String>, DatabaseError> {
+        self.exec(move |conn| {
+            let live: Vec<String> = sticker::table.filter(sticker::sticker_file_id.eq(&file)).select(sticker::sticker_set_id).load(conn)?;
+            let banned: Vec<String> = banned_sticker::table.filter(banned_sticker::sticker_file_id.eq(&file)).select(banned_sticker::sticker_set_id).load(conn)?;
+            Ok(live.into_iter().chain(banned).collect())
         })
         .await
     }
@@ -271,7 +341,7 @@ concat!(
                     probes!("?1"),
                     "SELECT f.id AS file, s.id AS sticker, s.sticker_set_id AS \"set\"
                      FROM sticker_file f JOIN sticker s ON s.id = (SELECT min(id) FROM sticker WHERE sticker_file_id = f.id)
-                     WHERE ", rowid_probes!("1"), " ORDER BY random() LIMIT ?1"
+                     WHERE ", rowid_probes!("NOT g.file_unavailable"), " ORDER BY random() LIMIT ?1"
                 ),
             )
             .bind::<diesel::sql_types::BigInt, _>(limit)

@@ -25,7 +25,8 @@ fn worse(new: Option<f64>, old: Option<f64>) -> bool {
     old.is_some_and(|old| new.is_none_or(|new| new < old - GATE_MARGIN))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Training {
     NotDue,
     NoData,
@@ -39,6 +40,15 @@ pub struct Trained {
     pub moderation: Training,
 }
 
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct RetrainStatus {
+    pub running: bool,
+    pub started: Option<NaiveDateTime>,
+    pub finished: Option<NaiveDateTime>,
+    pub tags: Option<Training>,
+    pub moderation: Option<Training>,
+}
+
 type Shared<T = TagModel> = Arc<RwLock<Option<Arc<T>>>>;
 
 #[derive(Clone)]
@@ -50,6 +60,7 @@ pub struct ModelService<E: Env> {
     tag: Shared,
     moderation: Shared<ModerationModel>,
     trained_on: Arc<Mutex<Option<NaiveDate>>>,
+    retrain: Arc<Mutex<RetrainStatus>>,
 }
 
 struct Scorer {
@@ -82,7 +93,7 @@ impl TagScorer for Scorer {
 
 impl<E: Env> ModelService<E> {
     pub fn new(env: E, database: Database, edge: EdgeIndex, config: Arc<Config>) -> Self {
-        let service = Self { env, database, edge, config, tag: Shared::default(), moderation: Shared::default(), trained_on: Arc::default() };
+        let service = Self { env, database, edge, config, tag: Shared::default(), moderation: Shared::default(), trained_on: Arc::default(), retrain: Arc::default() };
         if let Some(bytes) = service.read(TAG_MODEL) {
             match TagModel::from_bytes(&bytes) {
                 Ok(model) => service.set(Some(model)),
@@ -174,17 +185,45 @@ impl<E: Env> ModelService<E> {
         }
     }
 
+    pub fn request_retrain(&self) -> bool {
+        let mut status = self.retrain.lock().unwrap_or_else(PoisonError::into_inner);
+        if status.running {
+            return false;
+        }
+        status.running = true;
+        true
+    }
+
+    pub fn retrain_status(&self) -> RetrainStatus {
+        self.retrain.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
     pub async fn step(&self) -> Result<Trained, InternalError> {
         let now = self.env.clock().now().naive_utc();
         {
             let mut trained_on = self.trained_on.lock().unwrap_or_else(PoisonError::into_inner);
             let first = trained_on.is_none() && (self.tag_model().is_none() || self.moderation_model().is_none());
             let nightly = now.hour() == self.config.training_hour_utc && *trained_on != Some(now.date());
-            if !first && !nightly {
+            let requested = self.retrain.lock().unwrap_or_else(PoisonError::into_inner).running;
+            if !first && !nightly && !requested {
                 return Ok(Trained { tags: Training::NotDue, moderation: Training::NotDue });
             }
-            *trained_on = Some(now.date());
+            if !requested {
+                *trained_on = Some(now.date());
+            }
         }
+        *self.retrain.lock().unwrap_or_else(PoisonError::into_inner) = RetrainStatus { running: true, started: Some(now), ..RetrainStatus::default() };
+        let trained = self.train_all(now).await;
+        let mut status = self.retrain.lock().unwrap_or_else(PoisonError::into_inner);
+        status.running = false;
+        status.finished = Some(self.env.clock().now().naive_utc());
+        if let Ok(trained) = &trained {
+            (status.tags, status.moderation) = (Some(trained.tags), Some(trained.moderation));
+        }
+        trained
+    }
+
+    async fn train_all(&self, now: NaiveDateTime) -> Result<Trained, InternalError> {
         let start = Instant::now();
         let tags = self.train(now).await?;
         let moderation = self.train_moderation(now).await?;
@@ -291,7 +330,7 @@ impl<E: Env> ModelService<E> {
         Ok(Training::Accepted)
     }
 
-    pub async fn suggestions(&self, file: &StickerFileId) -> Result<Option<(Vec<(String, f32)>, BTreeSet<String>)>, InternalError> {
+    pub async fn logits(&self, file: &StickerFileId) -> Result<Option<(Arc<TagModel>, TagInput, Vec<f32>)>, InternalError> {
         let Some(model) = self.tag_model() else { return Ok(None) };
         let files = vec![file.to_string()];
         let Some((_, vector)) = self.edge.run(vec![], { let files = files.clone(); move |edge| edge.vectors(Collection::Stickers, &SIGLIP2_SO400M, &files) }).await?.pop() else {
@@ -299,6 +338,11 @@ impl<E: Env> ModelService<E> {
         };
         let Some(input) = self.database.tag_inputs(Some(files)).await?.pop() else { return Ok(None) };
         let logits = model.logits(&vector, &input.tags, &input.emojis);
+        Ok(Some((model, input, logits)))
+    }
+
+    pub async fn suggestions(&self, file: &StickerFileId) -> Result<Option<(Vec<(String, f32)>, BTreeSet<String>)>, InternalError> {
+        let Some((model, input, logits)) = self.logits(file).await? else { return Ok(None) };
         let top = model.meta.tags.iter().zip(&logits).filter(|(tag, _)| !input.tags.contains(*tag)).sorted_by(|a, b| b.1.total_cmp(a.1)).take(30);
         Ok(Some((top.map(|(tag, logit)| (tag.clone(), classifier::sigmoid(*logit))).collect(), model.sure_no(&logits))))
     }

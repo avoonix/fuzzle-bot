@@ -10,6 +10,8 @@ pub const MIN_FILES: usize = 20;
 pub const MIN_HELD_OUT_POSITIVES: usize = 20;
 const ALL_HIDDEN: f32 = 0.25;
 const VALIDATION_SHARE: f64 = 0.15;
+pub const SURE_YES_TARGETS: [f64; 5] = [0.90, 0.93, 0.95, 0.97, 0.99];
+pub const LIKELY_YES_TARGETS: [f64; 5] = [0.60, 0.65, 0.70, 0.75, 0.80];
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct Levels {
@@ -17,6 +19,10 @@ pub struct Levels {
     pub likely_yes: Option<f32>,
     pub sure_no: Option<f32>,
     pub average_precision: Option<f64>,
+    #[serde(default)]
+    pub sure_yes_what_if: [Option<f32>; 5],
+    #[serde(default)]
+    pub likely_yes_what_if: [Option<f32>; 5],
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -180,6 +186,8 @@ impl TagModel {
                 likely_yes: stricter(targets.likely_yes),
                 sure_no: negated(&none[j], &labels[j], targets.sure_no).zip(negated(&full_scores, &full_labels, targets.sure_no)).map(|(a, b)| a.min(b)),
                 average_precision: ap,
+                sure_yes_what_if: SURE_YES_TARGETS.map(stricter),
+                likely_yes_what_if: LIKELY_YES_TARGETS.map(stricter),
             };
         }
         let mean = |aps: &[f64]| (!aps.is_empty()).then(|| 100.0 * aps.iter().sum::<f64>() / aps.len() as f64);

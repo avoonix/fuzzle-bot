@@ -5,6 +5,7 @@ mod similarity_service;
 mod edge_service;
 mod model_service;
 mod triage;
+mod tag_feed;
 
 use std::sync::Arc;
 
@@ -15,6 +16,7 @@ pub use similarity_service::*;
 pub use edge_service::*;
 pub use model_service::*;
 pub use triage::*;
+pub use tag_feed::*;
 
 use env::Env;
 

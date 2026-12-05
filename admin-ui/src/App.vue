@@ -1,10 +1,9 @@
 <template>
   <v-app>
     <v-navigation-drawer v-model="drawer">
-      <RouterLink to="/">Triage</RouterLink>
+      <RouterLink to="/">Feed</RouterLink>
+      <RouterLink to="/tag-feed">Tag feed</RouterLink>
       <RouterLink to="/model-preview">Model preview</RouterLink>
-      <RouterLink to="/tag-check">Tag check</RouterLink>
-      <RouterLink to="/banned-stickers">Banned Stickers</RouterLink>
     </v-navigation-drawer>
 
     <v-app-bar>

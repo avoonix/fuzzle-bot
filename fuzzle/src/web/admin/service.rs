@@ -18,57 +18,11 @@ use tracing::Instrument;
 use telegram::UserId;
 
 use crate::{
-    bot::{BotError, InternalError}, database::{BanReason, BannedSticker, Sticker, StickerSet, TriageSource}, services::{Decision, PreviewKind, PreviewSettings, Services}, sticker::{
+    bot::{BotError, InternalError}, database::{BanReason, BannedSticker, Sticker, StickerSet}, services::{Decision, Feed, PreviewKind, PreviewSettings, Services, TagFeed}, sticker::{
         create_historgram_image, create_sticker_thumbnail, fetch_sticker_file, resolve_file_hashes_to_sticker_ids_and_clean_up_unreferenced_files,
     }, tags::Category, util::{Required, StickerId, StickerSetId}, web::shared::{AppState, thumbnail_cache_control_header}
 };
 use web::Data;
-
-#[derive(serde::Serialize)]
-struct StickerSetPub {
-    id: StickerSetId,
-    title: Option<String>,
-}
-
-impl From<StickerSet> for StickerSetPub {
-    fn from(value: StickerSet) -> Self {
-        Self {
-            id: value.id,
-            title: value.title,
-        }
-    }
-}
-
-#[derive(serde::Serialize)]
-struct StickerPub {
-    id: StickerId,
-    set_id: StickerSetId,
-}
-
-#[derive(serde::Serialize)]
-struct StickerWithSimilarityPub {
-    #[serde(flatten)]
-    sticker: StickerPub,
-    similarity: f32,
-}
-
-impl From<Sticker> for StickerPub {
-    fn from(value: Sticker) -> Self {
-        Self {
-            id: value.id,
-            set_id: value.sticker_set_id,
-        }
-    }
-}
-
-impl From<BannedSticker> for StickerPub {
-    fn from(value: BannedSticker) -> Self {
-        Self {
-            id: value.id,
-            set_id: value.sticker_set_id,
-        }
-    }
-}
 
 #[derive(Deserialize)]
 pub struct TagQuery {
@@ -117,135 +71,35 @@ async fn get_tags(data: Data<AppState>,
     ))
 }
 
-#[actix_web::post("/api/sets/{set_id}/ban")]
-#[tracing::instrument(skip(data))]
-async fn ban_set(
-    Path(set_id): Path<StickerSetId>,
-    data: Data<AppState>,
-) -> actix_web::Result<impl Responder> {
-    data.services.import.ban_sticker_set(&set_id, BanReason::Manual).await?;
-    Ok(HttpResponse::Ok().finish())
-}
-
-#[actix_web::post("/api/sets/{set_id}/unban")]
-#[tracing::instrument(skip(data))]
-async fn unban_set(
-    Path(set_id): Path<StickerSetId>,
-    data: Data<AppState>,
-) -> actix_web::Result<impl Responder> {
-    data.services.import.unban_sticker_set(&set_id).await?;
-    Ok(HttpResponse::Ok().finish())
-}
-
-#[derive(Deserialize)]
-struct StickerBanBody {
-    clip_max_match_distance: f32,
-}
-
-#[actix_web::get("/api/stickers/{sticker_id}/similar")]
-#[tracing::instrument(skip(data))]
-async fn get_similar_stickers(
-    Path(sticker_id): Path<StickerId>,
-    data: Data<AppState>,
-) -> actix_web::Result<impl Responder> {
-    let (matches, _) = data
-        .services
-        .similarity
-        .find_similar_stickers(
-            sticker_id,
-            crate::inline::SimilarityAspect::Embedding,
-            100,
-            0,
-        )
-        .await?;
-    let result = data
-        .services
-        .similarity
-        .matches_to_stickers(matches)
-        .await?;
-    Ok(actix_web::web::Json(
-        result
-            .into_iter()
-            .map(|(s, similarity)| StickerWithSimilarityPub {
-                sticker: StickerPub::from(s),
-                similarity,
-            })
-            .collect_vec(),
-    ))
-}
-
-#[actix_web::post("/api/stickers/{sticker_id}/ban")]
-#[tracing::instrument(skip(data, body))]
-async fn ban_sticker(
-    Path(sticker_id): Path<StickerId>,
-    body: Json<StickerBanBody>,
-    data: Data<AppState>,
-) -> actix_web::Result<impl Responder> {
-    data.services
-        .import
-        .ban_sticker(&sticker_id, body.clip_max_match_distance, BanReason::Manual)
-        .await?;
-    Ok(HttpResponse::Ok().finish())
-}
-
-#[actix_web::post("/api/stickers/{sticker_id}/unban")]
-#[tracing::instrument(skip(data))]
-async fn unban_sticker(
-    Path(sticker_id): Path<StickerId>,
-    data: Data<AppState>,
-) -> actix_web::Result<impl Responder> {
-    data.services.import.unban_sticker(&sticker_id).await?;
-    Ok(HttpResponse::Ok().finish())
-}
-
-#[actix_web::get("/api/sets/{set_id}/stickers")]
-#[tracing::instrument(skip(data))]
-async fn get_stickers_in_set(
-    Path(set_id): Path<StickerSetId>,
-    data: Data<AppState>,
-) -> actix_web::Result<impl Responder> {
-    let sticker_set = data.database.get_sticker_set_by_id(&set_id).await?;
-    if sticker_set.is_none() {
-        return Err(InternalError::UnexpectedNone {
-            type_name: "sticker set".to_string(),
-        }
-        .into()); // TODO: do not use that error
-    }
-    let stickers = data.database.get_all_stickers_in_set(&set_id).await?;
-    Ok(actix_web::web::Json(
-        stickers
-            .into_iter()
-            .map(|s| StickerPub::from(s))
-            .collect_vec(),
-    ))
-}
-
-#[derive(Deserialize, Debug)]
-struct TriageQuery {
-    source: TriageSource,
-}
-
-#[actix_web::get("/api/triage")]
-#[tracing::instrument(skip(data))]
-async fn triage_batch(data: Data<AppState>, Query(query): Query<TriageQuery>) -> actix_web::Result<impl Responder> {
-    Ok(Json(data.services.import.triage_batch(query.source).await?))
-}
-
-#[actix_web::get("/api/triage/{file}/neighbours")]
-#[tracing::instrument(skip(data))]
-async fn triage_neighbours(Path(file): Path<String>, data: Data<AppState>) -> actix_web::Result<impl Responder> {
-    Ok(Json(data.services.import.triage_neighbours(&file).await?))
-}
-
 #[derive(Deserialize)]
 struct NearestBody {
     exclude: HashSet<String>,
 }
 
-#[actix_web::post("/api/triage/{file}/nearest")]
+#[derive(Deserialize)]
+struct FeedBody {
+    feed: Feed,
+    before: Option<(String, String)>,
+    exclude: Vec<String>,
+}
+
+#[actix_web::post("/api/feed/next")]
 #[tracing::instrument(skip(data, body))]
-async fn triage_nearest(Path(file): Path<String>, body: Json<NearestBody>, data: Data<AppState>) -> actix_web::Result<impl Responder> {
-    Ok(Json(data.services.import.nearest_undecided(&file, body.into_inner().exclude.into_iter().collect()).await?))
+async fn feed_next(body: Json<FeedBody>, data: Data<AppState>) -> actix_web::Result<impl Responder> {
+    let body = body.into_inner();
+    Ok(Json(data.services.import.feed_next(body.feed, body.before, body.exclude).await?))
+}
+
+#[actix_web::get("/api/feed/item/{file}")]
+#[tracing::instrument(skip(data))]
+async fn feed_item(Path(file): Path<String>, data: Data<AppState>) -> actix_web::Result<impl Responder> {
+    Ok(Json(data.services.import.feed_file(&file).await?))
+}
+
+#[actix_web::post("/api/feed/{file}/similar")]
+#[tracing::instrument(skip(data, body))]
+async fn feed_similar(Path(file): Path<String>, body: Json<NearestBody>, data: Data<AppState>) -> actix_web::Result<impl Responder> {
+    Ok(Json(data.services.import.feed_similar(&file, body.into_inner().exclude.into_iter().collect()).await?))
 }
 
 #[derive(Deserialize)]
@@ -253,9 +107,9 @@ struct ConfirmBody {
     decisions: Vec<(String, Decision)>,
 }
 
-#[actix_web::post("/api/triage/confirm")]
+#[actix_web::post("/api/feed/confirm")]
 #[tracing::instrument(skip(data, body))]
-async fn triage_confirm(body: Json<ConfirmBody>, data: Data<AppState>) -> actix_web::Result<impl Responder> {
+async fn feed_confirm(body: Json<ConfirmBody>, data: Data<AppState>) -> actix_web::Result<impl Responder> {
     data.services.import.confirm_triage(body.into_inner().decisions).await?;
     Ok(HttpResponse::Ok().finish())
 }
@@ -277,48 +131,52 @@ async fn model_preview(data: Data<AppState>, Query(query): Query<PreviewQuery>) 
     Ok(Json(data.services.import.model_preview(query.kind, settings, query.tag.filter(|tag| !tag.is_empty())).await?))
 }
 
-#[actix_web::get("/api/tag-check")]
-#[tracing::instrument(skip(data))]
-async fn tag_check(data: Data<AppState>) -> actix_web::Result<impl Responder> {
-    Ok(Json(data.services.import.tag_check_batch(data.tag_manager.clone()).await?))
-}
-
 #[derive(Deserialize)]
-struct TagCheckBody {
-    decisions: Vec<(String, String, bool)>,
+struct TagFeedBody {
+    feed: TagFeed,
+    before: Option<(String, String)>,
+    exclude: Vec<String>,
 }
 
-#[actix_web::post("/api/tag-check/confirm")]
+#[actix_web::post("/api/tag-feed/next")]
 #[tracing::instrument(skip(data, body))]
-async fn tag_check_confirm(body: Json<TagCheckBody>, data: Data<AppState>) -> actix_web::Result<impl Responder> {
-    data.services.import.confirm_tag_check(body.into_inner().decisions).await?;
-    Ok(HttpResponse::Ok().finish())
+async fn tag_feed_next(body: Json<TagFeedBody>, data: Data<AppState>) -> actix_web::Result<impl Responder> {
+    let body = body.into_inner();
+    Ok(Json(data.services.import.tag_feed_next(body.feed, body.before, body.exclude, data.tag_manager.clone(), data.lift_service.clone()).await?))
+}
+
+#[actix_web::get("/api/tag-feed/item/{file}")]
+#[tracing::instrument(skip(data))]
+async fn tag_feed_item(Path(file): Path<String>, data: Data<AppState>) -> actix_web::Result<impl Responder> {
+    Ok(Json(data.services.import.tag_feed_file(&file, data.tag_manager.clone(), data.lift_service.clone()).await?))
 }
 
 #[derive(Deserialize)]
-pub struct BannedStickersQuery {
-    offset: i64,
-    #[serde(rename = "autoBan")]
-    auto_ban: bool,
+struct TagVoteBody {
+    tag: String,
+    vote: Option<bool>,
 }
 
-#[actix_web::get("/api/banned-stickers")]
-#[tracing::instrument(skip(data, filter))]
-async fn get_banned_stickers(data: Data<AppState>,
-    Query(filter): Query<BannedStickersQuery>,
-) -> actix_web::Result<impl Responder> {
-    let ban_reason = if filter.auto_ban {
-        BanReason::Automatic
-    } else {
-        BanReason::Manual
-    };
-    let stickers = data.database.get_banned_stickers(100, filter.offset, ban_reason).await?;
-    Ok(actix_web::web::Json(
-        stickers
-            .into_iter()
-            .map(|s| StickerPub::from(s))
-            .collect_vec(),
-    ))
+#[actix_web::post("/api/tag-feed/{file}/vote")]
+#[tracing::instrument(skip(data, body))]
+async fn tag_feed_vote(Path(file): Path<String>, body: Json<TagVoteBody>, data: Data<AppState>) -> actix_web::Result<impl Responder> {
+    let body = body.into_inner();
+    Ok(Json(data.services.import.tag_feed_vote(&file, body.tag, body.vote, data.tag_manager.clone(), data.lift_service.clone()).await?))
+}
+
+#[actix_web::post("/api/retrain")]
+#[tracing::instrument(skip(data))]
+async fn retrain(data: Data<AppState>) -> actix_web::Result<impl Responder> {
+    if !data.services.model.request_retrain() {
+        return Ok(HttpResponse::Conflict().body("a training run is going"));
+    }
+    Ok(HttpResponse::Ok().json(data.services.model.retrain_status()))
+}
+
+#[actix_web::get("/api/retrain")]
+#[tracing::instrument(skip(data))]
+async fn retrain_status(data: Data<AppState>) -> actix_web::Result<impl Responder> {
+    Ok(Json(data.services.model.retrain_status()))
 }
 
 #[actix_web::get("/api/banned-sticker/{sticker_id}/thumbnail.png")]

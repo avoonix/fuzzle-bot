@@ -22,6 +22,22 @@ use super::PrivacyPolicy;
 
 pub struct Keyboard;
 
+#[must_use]
+pub fn shown_suggestions(current_tags: &[String], suggested_tags: &[String]) -> Vec<String> {
+    let count = current_tags.iter().any(|tag| character_count(tag).is_some());
+    let rated = current_tags.iter().any(|tag| rating(tag).is_some());
+    if !count || !rated {
+        return (if count { vec![] } else { all_count_tags() }).into_iter().chain(if rated { vec![] } else { all_rating_tags() }).collect();
+    }
+    suggested_tags
+        .iter()
+        .filter(|tag| {
+            character_count(tag).is_none() && tags::rating(tag).is_none() && !current_tags.contains(tag)
+        })
+        .cloned()
+        .collect()
+}
+
 impl Keyboard {
     #[must_use]
     pub fn tagging(
@@ -102,15 +118,9 @@ impl Keyboard {
 
         button_layout.push(vec![]);
 
-        let suggested_tags = suggested_tags
-            .iter()
-            .filter(|tag| {
-                // TODO: instead of filtering this, allow these suggestions + remove incompatible tags if clicked (eg safe is present, user clicks explicit, -> safe is removed)
-                character_count(&(*tag).to_string()).is_none()
-                    && tags::rating(&(*tag).to_string()).is_none()
-            })
-            .filter(|tag| !button_layout.iter().flatten().any(|button| &button == tag))
-            .cloned()
+        let suggested_tags = shown_suggestions(current_tags, suggested_tags)
+            .into_iter()
+            .filter(|tag| !button_layout.iter().flatten().any(|button| button == tag))
             .collect::<Vec<String>>();
 
         // for tags in &suggested_tags.into_iter().chunks(2) {

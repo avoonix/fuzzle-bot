@@ -67,7 +67,7 @@ const percent = (value?: number) => (value === undefined || value === null ? 'â€
     <div v-for="item in data?.items ?? []" :key="item.file" class="d-flex ga-4 my-2">
       <img :src="item.thumbnail" loading="lazy" width="128" height="128" />
       <div>
-        <router-link :to="{ name: 'banSetView', params: { setId: item.set } }">{{ item.set }}</router-link>
+        <a :href="`https://t.me/addstickers/${item.set}`" target="_blank">{{ item.set }}</a>
         <div v-if="item.publish.length">would become public: {{ item.publish.join(', ') }}</div>
         <div v-if="item.unpublish.length">would stop being public: {{ item.unpublish.join(', ') }}</div>
         <div v-if="item.moderation">would {{ item.moderation }}</div>
