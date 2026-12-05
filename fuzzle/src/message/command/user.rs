@@ -14,6 +14,8 @@ use itertools::Itertools;
 use telegram::{KeyboardButton, KeyboardMarkup};
 use telegram::{ChatId, InputFile, MessageId};
 use tracing::warn;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use telegram::Message;
 
@@ -363,28 +365,58 @@ pub async fn send_sticker_with_tag_input<E: Env>(
     Ok(())
 }
 
+type ExportSteps = Vec<(&'static str, Instant, Option<Instant>)>;
+
+fn export_progress(steps: &ExportSteps) -> Markdown {
+    let lines = steps.iter().enumerate().map(|(i, (name, start, end))| {
+        let (mark, end) = end.map_or(("⏳", Instant::now()), |end| ("✅", end));
+        format!("{mark} {}/5 {name}, {} s", i + 1, (end - *start).as_secs())
+    });
+    Markdown::escaped(std::iter::once("Exporting…".to_owned()).chain(lines).join("\n"))
+}
+
+async fn send_export_progress<E: Env>(telegram: &Telegram<E>, chat_id: ChatId, text: Markdown) {
+    if chat_id.as_user().is_some()
+        && let Err(err) = telegram.send_draft_markdown(chat_id, 1, text).await
+    {
+        warn!("export progress draft failed: {err}");
+    }
+}
+
 pub async fn send_database_export_to_chat<E: Env>(
     chat_id: ChatId,
     database: Database,
     telegram: &Telegram<E>,
 ) -> Result<(), BotError> {
-    let mut step = 0;
-    let mut progress = |name: &'static str| {
-        step += 1;
-        let text = Markdown::escaped(format!("Exporting… step {step}/5: {name}"));
-        async move {
-            if chat_id.as_user().is_some()
-                && let Err(err) = telegram.send_draft_markdown(chat_id, 1, text).await
-            {
-                warn!("export progress draft failed: {err}");
-            }
+    let steps: Arc<Mutex<ExportSteps>> = Arc::default();
+    let (ticker, weak) = (telegram.clone(), Arc::downgrade(&steps));
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let Some(steps) = weak.upgrade() else { break };
+            let text = export_progress(&steps.lock().unwrap_or_else(PoisonError::into_inner));
+            drop(steps);
+            send_export_progress(&ticker, chat_id, text).await;
         }
+    });
+    let progress = |name: &'static str| {
+        let now = Instant::now();
+        let mut steps = steps.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(last) = steps.last_mut() {
+            last.2 = Some(now);
+        }
+        steps.push((name, now, None));
+        send_export_progress(telegram, chat_id, export_progress(&steps))
     };
-    let data = export_database(database, &mut progress).await?;
-    let packs = data.sets.keys();
-    let mut gz = GzEncoder::new(Vec::new(), Compression::best());
-    serde_json::to_writer(&mut gz, &data)?;
-    let data = gz.finish()?;
+    let data = export_database(database, progress).await?;
+    let packs = data.sets.keys().map(|pack| format!("https://t.me/addstickers/{pack}")).join("\n");
+    let data = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<u8>> {
+        let mut gz = GzEncoder::new(Vec::new(), Compression::best());
+        serde_json::to_writer(&mut gz, &data)?;
+        Ok(gz.finish()?)
+    })
+    .await
+    .map_err(anyhow::Error::from)??;
     tracing::info!("{} KiB exported", data.len() / 1024);
     progress("uploading").await;
     let export = InputFile { name: "stickers.json.gz".to_owned(), bytes: data.into() };
@@ -396,7 +428,6 @@ pub async fn send_database_export_to_chat<E: Env>(
         result => result?,
     };
 
-    let packs = packs.into_iter().map(|pack| format!("https://t.me/addstickers/{pack}")).join("\n");
     let packs = InputFile { name: "sticker_sets.txt".to_owned(), bytes: packs.into() };
     telegram
         .send_document_markdown(chat_id, packs, Some(Markdown::escaped("list of all sticker pack links")))

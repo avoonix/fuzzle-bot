@@ -284,7 +284,8 @@ impl Storage<Key> for OtelMetricStorage {
         };
 
         // Apply histogram bounds if they exist
-        let builder = if let Some(bounds) = self.metadata.get_histogram_bounds(&key_name) {
+        let bounds = self.metadata.get_histogram_bounds(&key_name).or_else(|| key_name.as_str().ends_with("_seconds").then(|| SECONDS_BOUNDS.to_vec()));
+        let builder = if let Some(bounds) = bounds {
             builder.with_boundaries(bounds)
         } else {
             builder
@@ -294,6 +295,8 @@ impl Storage<Key> for OtelMetricStorage {
         Arc::new(OtelHistogram::new(builder.build(), attributes))
     }
 }
+
+const SECONDS_BOUNDS: [f64; 21] = [0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 15.0, 20.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1800.0];
 
 use metrics::{CounterFn, GaugeFn, HistogramFn};
 use opentelemetry::metrics::{

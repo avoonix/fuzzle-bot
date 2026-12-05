@@ -1,0 +1,2 @@
+DROP INDEX banned_sticker_sticker_set_id_index;
+DROP INDEX sticker_file_moderation_score;
