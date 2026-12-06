@@ -416,7 +416,10 @@ impl<E: Env> ImportService<E> {
             return Ok(());
         }
 
-        let file_id = self.save_sticker(&sticker, &set_id).await?;
+        let file_id = match self.save_sticker(&sticker, &set_id).await {
+            Err(InternalError::Database(DatabaseError::TryingToInsertRemovedSticker)) => return Err(UserError::StickerBanned.into()),
+            other => other?,
+        };
         self.queue_embeds(&file_id, Priority::Person, Some(added_by_user_id)).await?;
         self.queue_fetch(&set_id, Priority::Person, Some(added_by_user_id), None).await?;
         Ok(())
@@ -431,6 +434,9 @@ impl<E: Env> ImportService<E> {
         let file_hash = task::spawn_blocking(move || thread_span.in_scope(|| calculate_sticker_file_hash(buf))).await??;
 
         let canonical_file_hash = self.database.find_canonical_sticker_file_id(&file_hash).await?;
+        if self.database.get_banned_sticker_by_sticker_file_id(&canonical_file_hash).await?.is_some() {
+            return Err(DatabaseError::TryingToInsertRemovedSticker.into());
+        }
 
         let sticker_type = if sticker.is_animated {
             StickerType::Animated
@@ -697,17 +703,12 @@ impl<E: Env> ImportService<E> {
         Ok(())
     }
 
-    async fn ban_room(&self) -> Result<i64, InternalError> {
-        let today = self.now().date().and_time(chrono::NaiveTime::MIN);
-        Ok(self.config.auto_ban_cap - self.database.classifier_bans_since(today).await?)
-    }
-
     async fn moderate_new(&self, file_id: &StickerFileId, score: f32, hide: f32, band: Band) -> Result<(), InternalError> {
         self.database.set_moderation_scores(vec![(file_id.to_string(), score, hide)]).await?;
         if self.config.auto_ban != AutoBan::Classifier || self.database.is_file_protected(file_id).await? {
             return Ok(());
         }
-        if band == Band::Sure && self.ban_room().await? > 0 {
+        if band == Band::Sure {
             return self.ban_file(file_id, 0.0, BanReason::Classifier).await;
         }
         Ok(self.database.set_hidden(file_id.to_string(), band != Band::Visible).await?)
@@ -722,11 +723,12 @@ impl<E: Env> ImportService<E> {
             return Ok(self.database.apply_hidden(None, None).await?);
         }
         if let Some(ban) = ban {
-            for file in self.database.ban_candidates(ban, self.ban_room().await?.max(0)).await? {
+            for file in self.database.ban_candidates(ban).await? {
                 self.ban_file(&StickerFileId::from(file), 0.0, BanReason::Classifier).await?;
             }
         }
-        metrics::gauge!("fuzzle_moderation_bans_today").set((self.config.auto_ban_cap - self.ban_room().await?) as f64);
+        let today = self.now().date().and_time(chrono::NaiveTime::MIN);
+        metrics::gauge!("fuzzle_moderation_bans_today").set(self.database.classifier_bans_since(today).await? as f64);
         Ok(self.database.apply_hidden(visible, hide).await?)
     }
 

@@ -30,7 +30,6 @@ pub struct Config {
     pub training_hour_utc: u32,
     pub classifier_hidden_size: usize,
     pub auto_ban: AutoBan,
-    pub auto_ban_cap: i64,
     pub ban_precision: f64,
     pub visible_ban_recall: f64,
     pub hide_precision: f64,

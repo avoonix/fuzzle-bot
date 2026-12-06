@@ -7,7 +7,7 @@ use std::{
 
 use qdrant_edge::{
     AnyVariants, Condition, CountRequest, CreateIndex, CreateVectorName, DeleteVectorName, Direction, Distance,
-    EdgeConfigBuilder, EdgeShard, EdgeVectorParams, EdgeVectorParamsBuilder, FieldCondition, FieldIndexOperations, Filter,
+    EdgeConfigBuilder, EdgeOptimizersConfig, EdgeShard, EdgeVectorParams, EdgeVectorParamsBuilder, FieldCondition, FieldIndexOperations, Filter,
     HasIdCondition, HasVectorCondition, IntegerIndexParamsBuilder, IsEmptyCondition, JsonPath, KeywordIndexParamsBuilder, Match,
     Memory, NamedQuery, OperationError, OrderBy, Payload, PayloadFieldSchema, PayloadOps, PayloadSchemaParams, PayloadSelector,
     PayloadSelectorInclude, PointId, PointInsertOperations, PointOperations, PointStructPersisted, PointVectorsPersisted,
@@ -464,7 +464,12 @@ impl EdgeIndex {
 }
 
 fn open_shard(dir: &Path, on_disk: bool, indexes: Vec<(&str, PayloadSchemaParams)>) -> Result<EdgeShard, EdgeError> {
-    let payload_in_ram = || EdgeConfigBuilder::new().payload_memory(Memory::Cached);
+    match std::fs::remove_dir_all(dir.join("temp_segments")) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
+        _ => {}
+    }
+    let optimizers = EdgeOptimizersConfig { default_segment_number: Some(16), ..Default::default() };
+    let payload_in_ram = || EdgeConfigBuilder::new().payload_memory(Memory::Cached).optimizers(optimizers.clone());
     let shard = if dir.exists() {
         EdgeShard::load(dir, Some(payload_in_ram().build()))?
     } else {

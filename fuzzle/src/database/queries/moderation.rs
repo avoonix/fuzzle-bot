@@ -91,13 +91,12 @@ impl Database {
     }
 
     #[tracing::instrument(skip(self), err(Debug))]
-    pub async fn ban_candidates(&self, ban: f32, limit: i64) -> Result<Vec<String>, DatabaseError> {
+    pub async fn ban_candidates(&self, ban: f32) -> Result<Vec<String>, DatabaseError> {
         self.exec(move |conn| {
             Ok(sticker_file::table
                 .filter(sticker_file::allowed_at.is_null().and(sticker_file::hide_marked_at.is_null()).and(sticker_file::moderation_score.ge(ban)))
                 .filter(exists(sticker::table.filter(sticker::sticker_file_id.eq(sticker_file::id))))
                 .order_by(sticker_file::moderation_score.desc())
-                .limit(limit)
                 .select(sticker_file::id)
                 .load(conn)?)
         })

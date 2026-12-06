@@ -41,7 +41,6 @@ pub async fn init() -> Result<()> {
         .set_default("training_hour_utc", 3)?
         .set_default("classifier_hidden_size", 1024)?
         .set_default("auto_ban", "similarity")?
-        .set_default("auto_ban_cap", 1000)?
         .set_default("ban_precision", 0.99)?
         .set_default("visible_ban_recall", 0.98)?
         .set_default("hide_precision", 0.9)?
