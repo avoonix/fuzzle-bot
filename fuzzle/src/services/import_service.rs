@@ -22,7 +22,7 @@ use crate::{
     inference::Inference,
     qdrant::VectorDatabase,
     services::{EdgeService, ExternalTelegramService, ModelService},
-    sticker::{Histogram, automerge, calculate_color_histogram, calculate_sticker_file_hash, fetch_sticker_file},
+    sticker::{automerge, calculate_sticker_file_hash, fetch_sticker_file},
     util::{Emoji, FloatIteratorExt, StickerFileId, StickerId, StickerSetId, decode_sticker_set_id},
 };
 
@@ -482,13 +482,9 @@ impl<E: Env> ImportService<E> {
             }).await? {
                 self.edge.write_points(vec![file_id.to_string()]).await?;
             }
-            let vector = self.inference.image(model, buf.clone().into()).await?;
+            let vector = self.inference.image(model, buf.into()).await?;
             let score = (model.id == embedding_models::SIGLIP2_SO400M.id).then(|| self.model.moderation_score(&vector)).flatten();
-            let mut vectors = vec![(model.id, vector)];
-            if model.id == embedding_models::HISTOGRAM_WITH.id {
-                let histogram: Vec<u8> = task::spawn_blocking(move || calculate_color_histogram(buf)).await??.into();
-                vectors.push((embedding_models::COLOR_HISTOGRAM.id, histogram.into_iter().map(f32::from).collect()));
-            }
+            let vectors = vec![(model.id, vector)];
             let name = file_id.to_string();
             self.edge.index().run((), move |edge| edge.write_vectors(Collection::Stickers, &name, vectors)).await?;
             if model.id == embedding_models::SIGLIP2_SO400M.id {
@@ -500,11 +496,11 @@ impl<E: Env> ImportService<E> {
             return Ok(());
         }
 
-        let (histogram, vector) = self.embed_image(buf).await?;
+        let vector = self.embed_image(buf).await?;
         if self.possibly_auto_ban_sticker(vector.clone(), &sticker.id, &sticker.sticker_set_id, &file_id).await? {
             return Ok(());
         }
-        self.vector_db.insert_sticker(vector, histogram.into(), file_id).await?;
+        self.vector_db.insert_sticker(vector, file_id).await?;
 
         if file.sticker_type == StickerType::Static {
             // TODO: this might happen too frequently
@@ -578,10 +574,8 @@ impl<E: Env> ImportService<E> {
         }
     }
 
-    async fn embed_image(&self, buf: Vec<u8>) -> Result<(Histogram, Vec<f32>), InternalError> {
-        let bytes = bytes::Bytes::from(buf.clone());
-        let histogram = task::spawn_blocking(move || calculate_color_histogram(buf)).await??;
-        Ok((histogram, self.inference.image(&embedding_models::QDRANT_SERVER, bytes).await?))
+    async fn embed_image(&self, buf: Vec<u8>) -> Result<Vec<f32>, InternalError> {
+        Ok(self.inference.image(&embedding_models::QDRANT_SERVER, buf.into()).await?)
     }
 
     #[tracing::instrument(skip(self), err(Debug))]
@@ -599,7 +593,7 @@ impl<E: Env> ImportService<E> {
                 .ok_or_else(|| anyhow::anyhow!("no thumbnail for {}, needed for the embedding", telegram_file_identifier.0))?
         };
         let (buf, _) = fetch_sticker_file(source, &self.telegram).await?;
-        Ok(self.embed_image(buf).await?.1)
+        self.embed_image(buf).await
     }
 
     #[tracing::instrument(skip(self), err(Debug))]

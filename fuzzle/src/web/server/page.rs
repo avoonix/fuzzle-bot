@@ -335,13 +335,8 @@ async fn sticker_page(
         crate::database::StickerType::Static => "not animated",
     };
 
-    let similar_color = {
-        let (matches, _) = data.services.similarity.find_similar_stickers(sticker_id.clone(), crate::inline::SimilarityAspect::Color, 20, 0).await?;
-        let stickers = data.services.similarity.matches_to_stickers(matches).await?;
-        stickers.into_iter().map(|(s, _)| s).collect_vec()
-    };
     let similar_embedding = {
-        let (matches, _) = data.services.similarity.find_similar_stickers(sticker_id.clone(), crate::inline::SimilarityAspect::Embedding, 20, 0).await?;
+        let (matches, _) = data.services.similarity.find_similar_stickers(sticker_id.clone(), 20, 0).await?;
         let stickers = data.services.similarity.matches_to_stickers(matches).await?;
         stickers.into_iter().map(|(s, _)| s).collect_vec()
     };
@@ -398,16 +393,6 @@ async fn sticker_page(
             }
             div class="grid" {
                 @for sticker in &set_stickers {
-                    (sticker_list_item(&sticker.id))
-                }
-            }
-
-            h2 {
-                        "Similar Color"
-            }
-
-            div class="grid" {
-                @for sticker in &similar_color {
                     (sticker_list_item(&sticker.id))
                 }
             }

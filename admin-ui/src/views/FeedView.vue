@@ -50,9 +50,10 @@ const reasons = ['banned by hand', 'banned by the old rule', 'ban confirmed', 'b
 const feeds = [
   { title: 'Banned stickers', value: 'banned' },
   { title: 'New stickers', value: 'new' },
+  { title: 'Newly banned stickers', value: 'newly_banned' },
 ]
 
-const feed = ref<'banned' | 'new'>('banned')
+const feed = ref<'banned' | 'new' | 'newly_banned'>('banned')
 const queue = ref<Item[]>([])
 const toAdd = ref<string[]>([])
 const undoable = ref<{ item: Item; decision: Decision | 'skip' }[]>([])
@@ -171,7 +172,7 @@ const load = async (started: number) => {
       : await post('/api/feed/next', { feed: feed.value, before: before.value ?? null, exclude: onPage() })
     if (started !== generation) return true
     if (!file && !item) exhausted.value = true
-    if (!file && item && feed.value === 'new') before.value = [item.at, item.sticker]
+    if (!file && item && feed.value !== 'banned') before.value = [item.at, item.sticker]
     if (item && !onPage().includes(item.file)) place({ ...item, added: !!file })
     return true
   } catch {
@@ -180,10 +181,10 @@ const load = async (started: number) => {
   }
 }
 
-// the new feed's cursor needs the previous answer, so it loads one at a time
+// the newest-first feeds' cursor needs the previous answer, so they load one at a time
 const fill = () => {
   const started = generation
-  const parallel = feed.value === 'new' ? 1 : PARALLEL
+  const parallel = feed.value === 'banned' ? PARALLEL : 1
   while (running.value < parallel && (toAdd.value.length > 0 || (queue.value.length + running.value < AHEAD && !exhausted.value))) {
     running.value++
     load(started).then((ok) => {

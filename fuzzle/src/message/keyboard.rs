@@ -492,15 +492,8 @@ impl Keyboard {
             ],
             vec![
                 InlineKeyboardButton::switch_inline_query_current_chat(
-                    "🎨 Color",
-                    InlineQueryData::similar(sticker_id.clone(), crate::inline::SimilarityAspect::Color),
-                ),
-                InlineKeyboardButton::switch_inline_query_current_chat(
                     "🦄 Similar",
-                    InlineQueryData::similar(
-                        sticker_id.clone(),
-                        crate::inline::SimilarityAspect::Embedding,
-                    ),
+                    InlineQueryData::similar(sticker_id.clone()),
                 ),
                 InlineKeyboardButton::switch_inline_query_current_chat(
                     format!("🪞 Sets"),
@@ -1021,22 +1014,8 @@ impl Keyboard {
                 },
                 vec![
                     vec![InlineKeyboardButton::switch_inline_query_current_chat(
-                        "🎨 Similarly colored stickers (⚠️ ignores blacklist)",
-                        InlineQueryData::similar(
-                            sticker_id.clone(),
-                            crate::inline::SimilarityAspect::Color,
-                        ),
-                    )],
-                    // vec![InlineKeyboardButton::switch_inline_query_current_chat(
-                    //     "Similar shape (Warning: ignores blacklist)",
-                    //     InlineQueryData::similar(sticker_unique_id, crate::inline::SimilarityAspect::Shape),
-                    // )],
-                    vec![InlineKeyboardButton::switch_inline_query_current_chat(
-                        "🦄 Similar stickers (⚠️ ignores blacklist)",
-                        InlineQueryData::similar(
-                            sticker_id.clone(),
-                            crate::inline::SimilarityAspect::Embedding,
-                        ),
+                        "🦄 Similar stickers v1 (⚠️ ignores blacklist)",
+                        InlineQueryData::similar(sticker_id.clone()),
                     )],
                     vec![InlineKeyboardButton::switch_inline_query_current_chat(
                         "🦄 Similar stickers v2 (preview, supports tags)",

@@ -76,7 +76,6 @@ pub enum InlineQueryData {
     },
     ListSimilarStickers {
         unique_id: StickerId,
-        aspect: SimilarityAspect,
     },
     SearchSimilarStickers {
         unique_id: StickerId,
@@ -121,13 +120,6 @@ impl FromStr for TagKind {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Copy)]
-pub enum SimilarityAspect {
-    Color,
-    // Shape, TODO: autoencoder?
-    Embedding,
-}
-
 impl InlineQueryData {
     #[must_use]
     pub fn empty_sticker_query(unique_id: StickerId) -> Self {
@@ -140,8 +132,8 @@ impl InlineQueryData {
     }
 
     #[must_use]
-    pub fn similar(unique_id: StickerId, aspect: SimilarityAspect) -> Self {
-        Self::ListSimilarStickers { unique_id, aspect, }
+    pub fn similar(unique_id: StickerId) -> Self {
+        Self::ListSimilarStickers { unique_id }
     }
 
     #[must_use]
@@ -437,23 +429,8 @@ fn parse_inline_query_data(input: &str) -> IResult<&str, InlineQueryData> {
                     },
                 ),
                 map(
-                    terminated(preceded(tag("(color:"), sticker_id_literal), tag(")")),
-                    |unique_id| InlineQueryData::ListSimilarStickers {
-                        aspect: SimilarityAspect::Color,
-                        unique_id: StickerId::from(unique_id),
-                    },
-                ),
-                // map(
-                //     terminated(preceded(tag("(shape:"), sticker_id_literal), tag(")")),
-                //     |unique_id| InlineQueryData::Similar {
-                //         aspect: SimilarityAspect::Shape,
-                //         unique_id: unique_id.to_string(),
-                //     },
-                // ),
-                map(
                     terminated(preceded(tag("(embed:"), sticker_id_literal), tag(")")),
                     |unique_id| InlineQueryData::ListSimilarStickers {
-                        aspect: SimilarityAspect::Embedding,
                         unique_id: StickerId::from(unique_id),
                     },
                 ),
@@ -574,18 +551,7 @@ impl Display for InlineQueryData {
                 let tags = tags.into_iter().map(|t| t.join(" ")).join(", ");
                 write!(f, "(-cont) {tags}")
             }
-            InlineQueryData::ListSimilarStickers {
-                aspect: SimilarityAspect::Color,
-                unique_id,
-            } => write!(f, "(color:{unique_id}) "),
-            // InlineQueryData::Similar {
-            //     aspect: SimilarityAspect::Shape,
-            //     unique_id,
-            // } => write!(f, "(shape:{unique_id}) {tags}"),
-            InlineQueryData::ListSimilarStickers {
-                aspect: SimilarityAspect::Embedding,
-                unique_id,
-            } => write!(f, "(embed:{unique_id}) "),
+            InlineQueryData::ListSimilarStickers { unique_id } => write!(f, "(embed:{unique_id}) "),
             InlineQueryData::SearchSimilarStickers { unique_id, tags, emoji } => {
                 let search = InlineQueryData::SearchStickers { tags: tags.clone(), emoji: emoji.clone() };
                 write!(f, "(similar:{unique_id}) {search}")

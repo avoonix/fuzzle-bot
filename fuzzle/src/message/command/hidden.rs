@@ -11,7 +11,7 @@ use crate::database::{
     ContinuousTag, Database, DialogState, Order, ReportReason, Sticker, TagCreator,
 };
 use crate::database::Priority;
-use crate::inline::{SetOperation, SimilarityAspect, TagKind};
+use crate::inline::{SetOperation, TagKind};
 use crate::message::message_handler::handle_readonly;
 use crate::message::Keyboard;
 use crate::qdrant::{StickerMatch, VectorDatabase};
@@ -630,7 +630,6 @@ async fn suggest_sticker<E: Env>(
         .find_similar_stickers(
             &sticker_file_ids,
             &negative_examples,
-            crate::inline::SimilarityAspect::Embedding,
             0.0,
             100,
             0,
@@ -986,7 +985,6 @@ async fn suggest_sticker_recommender<E: Env>(
         .find_similar_stickers(
             &positive_file_ids,
             &negative_file_ids,
-            SimilarityAspect::Embedding,
             0.0,
             50,
             0,

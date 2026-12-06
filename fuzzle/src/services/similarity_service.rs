@@ -5,7 +5,6 @@ use itertools::Itertools;
 use crate::{
     bot::{BotError, InternalError, UserError},
     database::{Database, Sticker, StickerSet},
-    inline::SimilarityAspect,
     qdrant::VectorDatabase,
     services::ImportService,
     sticker::{Match, resolve_file_hashes_to_sticker_ids_and_clean_up_unreferenced_files},
@@ -32,7 +31,6 @@ impl<E: Env> SimilarityService<E> {
     pub async fn find_similar_stickers(
         &self,
         sticker_id: StickerId,
-        aspect: SimilarityAspect,
         limit: u64,
         offset: u64,
     ) -> Result<(Vec<Match>, usize), BotError> {
@@ -50,7 +48,6 @@ impl<E: Env> SimilarityService<E> {
             .find_similar_stickers(
                 &[sticker.sticker_file_id.clone()],
                 &[],
-                aspect,
                 score_threshold,
                 limit,
                 offset,

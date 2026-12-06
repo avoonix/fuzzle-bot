@@ -15,7 +15,7 @@ use itertools::Itertools;
 
 use crate::{
     sticker::{
-        create_historgram_image, create_sticker_thumbnail, fetch_sticker_file,
+        create_sticker_thumbnail, fetch_sticker_file,
     },
     util::{Required, StickerId, StickerSetId}, web::{server::WebAppInitData, shared::{AppState, HOUR, thumbnail_cache_control_header}},
 };

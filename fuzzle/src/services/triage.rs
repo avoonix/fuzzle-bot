@@ -21,10 +21,11 @@ const PREVIEW: usize = 50;
 const PREVIEW_CANDIDATES: i64 = 500;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum Feed {
     Banned,
     New,
+    NewlyBanned,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -124,6 +125,7 @@ impl<E: Env> ImportService<E> {
         let row = match feed {
             Feed::Banned => self.database.feed_banned(exclude).await?,
             Feed::New => self.database.feed_new(before, exclude).await?,
+            Feed::NewlyBanned => self.database.feed_newly_banned(before, exclude).await?,
         };
         match row {
             Some(row) => Ok(Some(self.feed_item(row, None).await?)),

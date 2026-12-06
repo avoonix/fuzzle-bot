@@ -12,7 +12,7 @@ use qdrant_client::qdrant::vector_output::Vector;
 use qdrant_client::qdrant::vectors_config::Config;
 use qdrant_client::qdrant::vectors_output::VectorsOptions;
 use qdrant_client::qdrant::{
-    Condition, CreateCollection, Datatype, DeletePoints, Distance, Filter, GetPoints, LookupLocation,
+    Condition, CreateCollection, DeletePoints, DeleteVectorNameRequestBuilder, Distance, Filter, GetPoints, LookupLocation,
     PayloadIncludeSelector, PointId, PointStruct, PointsIdsList, RecommendPoints, RecommendResponse,
     RecommendStrategy, ScoredPoint, ScrollPoints, SearchPoints, UpsertPoints, VectorParams,
     VectorParamsMap, VectorsConfig, WithPayloadSelector,
@@ -20,8 +20,6 @@ use qdrant_client::qdrant::{
 use serde_json::json;
 use uuid::Uuid;
 
-use crate::inline::SimilarityAspect;
-use crate::sticker::{cosine_similarity, vec_u8_to_f32};
 use crate::util::StickerFileId;
 
 const TAG_COLLECTION_NAME: &str = "tag_v0";
@@ -128,15 +126,6 @@ impl VectorDatabase {
                                         ..Default::default()
                                     },
                                 ),
-                                (
-                                    "histogram".to_string(),
-                                    VectorParams {
-                                        size: 125,
-                                        distance: Distance::Cosine.into(),
-                                        datatype: Some(Datatype::Uint8.into()),
-                                        ..Default::default()
-                                    },
-                                ),
                             ]
                             .into(),
                         })),
@@ -144,6 +133,13 @@ impl VectorDatabase {
                     ..Default::default()
                 })
                 .await?;
+        }
+        let info = self.client.collection_info(STICKER_COLLECTION_NAME).await?;
+        let vectors = info.result.and_then(|info| info.config).and_then(|config| config.params).and_then(|params| params.vectors_config);
+        if let Some(VectorsConfig { config: Some(Config::ParamsMap(vectors)) }) = vectors
+            && vectors.map.contains_key("histogram")
+        {
+            self.client.delete_vector_name(DeleteVectorNameRequestBuilder::new(STICKER_COLLECTION_NAME, "histogram").wait(true)).await?;
         }
         Ok(())
     }
@@ -178,11 +174,10 @@ impl VectorDatabase {
         Ok(())
     }
 
-    #[tracing::instrument(skip(self, clip_vector, histogram_vector), err(Debug))]
+    #[tracing::instrument(skip(self, clip_vector), err(Debug))]
     pub async fn insert_sticker(
         &self,
         clip_vector: Vec<f32>,
-        histogram_vector: Vec<u8>,
         file_hash: StickerFileId,
     ) -> Result<(), VectorDatabaseError> {
         let id = file_hash_to_uuid(&file_hash);
@@ -198,10 +193,7 @@ impl VectorDatabase {
 
         let points = vec![PointStruct::new(
             id,
-            HashMap::from([
-                ("clip".to_string(), clip_vector),
-                ("histogram".to_string(), vec_u8_to_f32(histogram_vector)),
-            ]),
+            HashMap::from([("clip".to_string(), clip_vector)]),
             payload,
         )];
         self.client
@@ -376,40 +368,6 @@ impl VectorDatabase {
     }
 
     /// panics if invalid
-    fn vectors_options_to_hist_vec(opt: &Option<VectorsOptions>) -> Vec<u8> {
-        match opt {
-            Some(options) => match options.clone() {
-                qdrant_client::qdrant::vectors_output::VectorsOptions::Vector(v) => {
-                    todo!()
-                }
-                qdrant_client::qdrant::vectors_output::VectorsOptions::Vectors(v) => {
-                    let vectors_old = v.vectors["histogram"].data.clone();
-                    if !vectors_old.is_empty() {
-                        return vectors_old
-                        
-                                    .iter()
-                                    .map(|entry| entry.round().min(255.0) as u8)
-                                    .collect_vec()
-                        ;
-                    }
-
-                    match v.vectors["histogram"].clone().into_vector() {
-                            qdrant_client::qdrant::vector_output::Vector::Dense(dense_vector) => {
-                                assert!(dense_vector.data.len() > 0);
-                                dense_vector.data
-                                    .iter()
-                                    .map(|entry| entry.round().min(255.0) as u8)
-                                    .collect_vec()
-                            }
-                            _ => todo!(),
-                    }
-                }
-            },
-            None => todo!(),
-        }
-    }
-
-    /// panics if invalid
     fn vectors_options_to_clip_vec(opt: &Option<VectorsOptions>) -> Vec<f32> {
         match opt {
             Some(options) => match options.clone() {
@@ -481,49 +439,6 @@ impl VectorDatabase {
     }
 
     #[tracing::instrument(skip(self), err(Debug))]
-    pub async fn scroll_stickers(
-        &self,
-        limit: u64,
-        next_offset: Option<PointId>,
-    ) -> Result<(Vec<(Vec<f32>, Vec<u8>, StickerFileId)>, Option<PointId>), VectorDatabaseError> {
-        // TODO: this would probably be better as "stream"?
-        let result = self
-            .client
-            .scroll(ScrollPoints {
-                collection_name: STICKER_COLLECTION_NAME.into(),
-                limit: Some(limit as u32),
-                offset: next_offset,
-                with_payload: Some(true.into()),
-                with_vectors: Some(true.into()),
-                timeout: Some(300),
-                ..Default::default()
-            })
-            .await?;
-        let r = result
-            .result
-            .into_iter()
-            .map(|scored_point| {
-                (
-                    scored_point
-                        .vectors
-                        .clone()
-                        .map(|v| Self::vectors_options_to_clip_vec(&v.vectors_options))
-                        .unwrap(),
-                    scored_point
-                        .vectors
-                        .map(|v| Self::vectors_options_to_hist_vec(&v.vectors_options))
-                        .unwrap(),
-                    StickerFileId::from(scored_point.payload["file_hash"]
-                        .as_str()
-                        .unwrap()
-                        .to_string()),
-                )
-            })
-            .collect_vec();
-        Ok((r, result.next_page_offset))
-    }
-
-    #[tracing::instrument(skip(self), err(Debug))]
     pub async fn find_stickers_given_vector(
         &self,
         clip_vector: Vec<f32>,
@@ -588,15 +503,10 @@ impl VectorDatabase {
         &self,
         positive_file_ids: &[StickerFileId],
         negative_file_ids: &[StickerFileId],
-        similarity_aspect: SimilarityAspect,
         score_threshold: f32,
         limit: u64,
         offset: u64,
     ) -> Result<Option<Vec<StickerMatch>>, VectorDatabaseError> {
-        let vector_name = match similarity_aspect {
-            SimilarityAspect::Color => "histogram".to_string(),
-            SimilarityAspect::Embedding => "clip".to_string(),
-        };
         let strategy = if positive_file_ids.len() != 1 || negative_file_ids.len() != 0 {
             Some(RecommendStrategy::BestScore.into())
         } else {
@@ -615,7 +525,7 @@ impl VectorDatabase {
                     .into_iter()
                     .map(|id| file_hash_to_uuid(id).into())
                     .collect_vec(),
-                using: Some(vector_name), // TODO: allow to switch between clip and historgram
+                using: Some("clip".to_string()),
                 // filter: Some(Filter::all([Condition::matches("bar", 12)])),
                 limit,
                 offset: Some(offset),
@@ -629,66 +539,6 @@ impl VectorDatabase {
             .convert_to_sensible_error()?;
         Ok(search_result
             .map(|search_result| convert_sticker_recommend_response(search_result.result)))
-    }
-
-    #[tracing::instrument(skip(self), err(Debug))]
-    pub async fn compare_sticker_similarities(
-        &self,
-        file_hash_a: StickerFileId,
-        file_hash_b: StickerFileId,
-    ) -> Result<StickerSimilarities, VectorDatabaseError> {
-        let a = file_hash_to_uuid(&file_hash_a);
-        let b = file_hash_to_uuid(&file_hash_b);
-
-        let points = self
-            .client
-            .get_points(GetPoints {
-                collection_name: STICKER_COLLECTION_NAME.to_string(),
-                ids: vec![a.into(), b.into()],
-                with_vectors: Some(true.into()),
-                with_payload: Some(false.into()),
-                ..Default::default()
-            })
-            .await?;
-        let vectors = points
-            .result
-            .into_iter()
-            .filter_map(|point| {
-                point.vectors.and_then(|v| {
-                    v.vectors_options.and_then(|o| match o {
-                        qdrant_client::qdrant::vectors_output::VectorsOptions::Vector(_) => None,
-                        qdrant_client::qdrant::vectors_output::VectorsOptions::Vectors(v) => {
-                            Some(v.vectors)
-                        }
-                    })
-                })
-            })
-            .collect_vec();
-
-        let a = vectors
-            .get(0)
-            .ok_or_else(|| VectorDatabaseError::MissingVector("0".to_string()))?;
-        let b = vectors
-            .get(1)
-            .ok_or_else(|| VectorDatabaseError::MissingVector("1".to_string()))?;
-
-        let clip_a = a
-            .get("clip")
-            .ok_or_else(|| VectorDatabaseError::MissingVector("clip".to_string()))?;
-        let clip_b = b
-            .get("clip")
-            .ok_or_else(|| VectorDatabaseError::MissingVector("clip".to_string()))?;
-        let hist_a = a
-            .get("histogram")
-            .ok_or_else(|| VectorDatabaseError::MissingVector("histogram".to_string()))?;
-        let hist_b = b
-            .get("histogram")
-            .ok_or_else(|| VectorDatabaseError::MissingVector("histogram".to_string()))?;
-
-        Ok(StickerSimilarities {
-            clip: cosine_similarity(Self::vector_into_f32_vec(clip_a.clone().into_vector()), Self::vector_into_f32_vec(clip_b.clone().into_vector())),
-            histogram: cosine_similarity(Self::vector_into_f32_vec(hist_a.clone().into_vector()), Self::vector_into_f32_vec(hist_b.clone().into_vector())),
-        })
     }
 
     #[tracing::instrument(skip(self), err(Debug))]
@@ -730,11 +580,6 @@ impl VectorDatabase {
         Ok(missing)
         // convert_tag_recommend_response(search_result.result)
     }
-}
-
-pub struct StickerSimilarities {
-    pub clip: f32,
-    pub histogram: f32,
 }
 
 #[derive(Debug, Clone)]

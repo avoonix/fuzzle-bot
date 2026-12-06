@@ -156,6 +156,18 @@ macro_rules! feed_columns {
     };
 }
 
+macro_rules! feed_new_banned {
+    () => {
+        concat!(
+            feed_banned!(
+                "(b.created_at, b.id) < (?1, ?2) AND b.ban_reason IN (1, 3) AND NOT b.file_unavailable AND b.sticker_file_id NOT IN (SELECT value FROM json_each(?3))
+                 AND NOT EXISTS (SELECT 1 FROM banned_sticker h WHERE h.sticker_file_id = b.sticker_file_id AND h.ban_reason IN (0, 2))"
+            ),
+            " ORDER BY b.created_at DESC, b.id DESC LIMIT 1"
+        )
+    };
+}
+
 impl Database {
     #[tracing::instrument(skip(self, exclude), err(Debug))]
     pub async fn feed_banned(&self, exclude: Vec<String>) -> Result<Option<FeedRow>, DatabaseError> {
@@ -185,10 +197,7 @@ impl Database {
                      SELECT * FROM (", feed_live!(
                          "(s.created_at, s.id) < (?1, ?2) AND s.sticker_file_id NOT IN (SELECT value FROM json_each(?3))"
                      ), " ORDER BY s.created_at DESC, s.id DESC LIMIT 1)
-                     UNION ALL SELECT * FROM (", feed_banned!(
-                         "(b.created_at, b.id) < (?1, ?2) AND b.ban_reason IN (1, 3) AND NOT b.file_unavailable AND b.sticker_file_id NOT IN (SELECT value FROM json_each(?3))
-                          AND NOT EXISTS (SELECT 1 FROM banned_sticker h WHERE h.sticker_file_id = b.sticker_file_id AND h.ban_reason IN (0, 2))"
-                     ), " ORDER BY b.created_at DESC, b.id DESC LIMIT 1)
+                     UNION ALL SELECT * FROM (", feed_new_banned!(), ")
                  ) SELECT ", feed_columns!(), " FROM c ORDER BY c.at DESC, c.sticker DESC LIMIT 1"
             ))
             .bind::<Text, _>(at)
@@ -196,6 +205,21 @@ impl Database {
             .bind::<Text, _>(json)
             .get_result(conn)
             .optional()?)
+        })
+        .await
+    }
+
+    #[tracing::instrument(skip(self, exclude), err(Debug))]
+    pub async fn feed_newly_banned(&self, before: Option<(String, String)>, exclude: Vec<String>) -> Result<Option<FeedRow>, DatabaseError> {
+        let json = serde_json::to_string(&exclude)?;
+        let (at, sticker) = before.unwrap_or(("~".to_owned(), String::new()));
+        self.exec(move |conn| {
+            Ok(sql_query(concat!("WITH c AS (", feed_new_banned!(), ") SELECT ", feed_columns!(), " FROM c"))
+                .bind::<Text, _>(at)
+                .bind::<Text, _>(sticker)
+                .bind::<Text, _>(json)
+                .get_result(conn)
+                .optional()?)
         })
         .await
     }

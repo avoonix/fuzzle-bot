@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     bot::{InternalError, Telegram},
+    embedding_models,
     database::{
 Database, MergeStatus, StickerType
     },
@@ -23,7 +24,6 @@ pub struct StickerSetDto {
 pub struct StickerMergeInfos {
     pub can_be_merged: bool,
     pub embedding_similarity: f32,
-    pub histogram_similarity: f32,
     pub sticker_a: StickerMergeInfo,
     pub sticker_b: StickerMergeInfo,
 }
@@ -56,58 +56,19 @@ pub async fn automerge<E: env::Env>(
     telegram: &Telegram<E>,
 ) -> Result<(), InternalError> {
     let sticker = database.get_sticker_by_id(sticker_id).await?.required()?;
-    let similar_sticker_file_hashes_1 = vector_db
-        .find_similar_stickers(
-            &[sticker.sticker_file_id.clone()],
-            &[],
-            crate::inline::SimilarityAspect::Embedding,
-            0.96,
-            10,
-            0,
-        )
-        .await?;
-    let similar_sticker_file_hashes_2 = vector_db
-        .find_similar_stickers(
-            &[sticker.sticker_file_id.clone()],
-            &[],
-            crate::inline::SimilarityAspect::Color,
-            0.98,
-            10,
-            0,
-        )
-        .await?;
-    let Some((similar_sticker_file_hashes_1, similar_sticker_file_hashes_2)) =
-        similar_sticker_file_hashes_1.zip(similar_sticker_file_hashes_2)
+    let Some(similar) = vector_db
+        .find_similar_stickers(&[sticker.sticker_file_id.clone()], &[], embedding_models::DUPLICATES.thresholds.duplicate_candidate, 10, 0)
+        .await?
     else {
         return Ok(());
     };
     let already_considered = database
         .get_all_merge_candidate_file_ids(&sticker.sticker_file_id)
         .await?;
-    let similar_sticker_file_hashes_1 = similar_sticker_file_hashes_1
+    let most_similar = similar
         .into_iter()
         .filter(|sticker| !already_considered.contains(&sticker.file_hash))
-        .collect_vec();
-    let similar_sticker_file_hashes_2 = similar_sticker_file_hashes_2
-        .into_iter()
-        .filter(|sticker| !already_considered.contains(&sticker.file_hash))
-        .collect_vec();
-    let most_similar = similar_sticker_file_hashes_1
-        .into_iter()
-        .filter_map(|match_1| {
-            similar_sticker_file_hashes_2
-                .iter()
-                .find(|m| m.file_hash == match_1.file_hash)
-                .map(|match_2| {
-                    (
-                        match_1.file_hash,
-                        harmonic_mean(vec![match_1.score, match_2.score]),
-                    )
-                })
-        })
-        .filter(|(_, m)| *m > 0.98)
-        .sorted_by(|(_, m1), (_, m2)| m2.total_cmp(&m1))
-        .map(|(file_hash, _)| file_hash)
+        .map(|sticker| sticker.file_hash)
         .collect_vec();
     let result = database
         .get_some_sticker_ids_for_sticker_file_ids(most_similar.clone())
@@ -196,23 +157,6 @@ pub async fn determine_canonical_sticker_and_merge(
         .merge_stickers(canonical_file_id, duplicate_file_id, None)
         .await?;
     Ok(())
-}
-
-// TODO: unit tests
-fn harmonic_mean(numbers: Vec<f32>) -> f32 {
-    let len = numbers.len() as f32;
-    let mut sum = 0.0;
-    for num in numbers {
-        if num == 0.0 {
-            return 0.0;
-        }
-        sum += 1.0 / num;
-    }
-    if sum == 0.0 {
-        0.0
-    } else {
-        len / sum
-    }
 }
 
 // - after inserting new sticker in qdrant: check if inserted sticker is not animated + check if both histogram and embedding similarities are >.99

@@ -32,7 +32,7 @@ use url::Url;
 
 use super::pagination::QueryPage;
 use super::result_id::InlineQueryResultId;
-use super::{SimilarityAspect, TagKind};
+use super::TagKind;
 
 // TODO: seems like switch_pm_text can not be updated dynamically (eg to abuse it and show the number of results, resolved tags, etc) -> find other way to show that info
 
@@ -332,7 +332,6 @@ async fn handle_similar_sticker_query<E: Env>(
     current_offset: QueryPage,
     query: InlineQueryData,
     sticker_unique_id: StickerId,
-    aspect: SimilarityAspect,
     q: InlineQuery,
     request_context: RequestContext<E>,
 ) -> Result<(), BotError> {
@@ -340,7 +339,6 @@ async fn handle_similar_sticker_query<E: Env>(
     // TODO: blacklist?
     let (result, original_len) = request_context.services.similarity.find_similar_stickers(
         sticker_unique_id,
-        aspect,
         current_offset.page_size() as u64,
         current_offset.skip() as u64,
     )
@@ -606,12 +604,11 @@ pub async fn inline_query_handler<E: Env>(
         InlineQueryData::TagCreatorTagId { tag_id, kind } => {
             handle_tag_creator(q, request_context, tag_id, kind).await
         }
-        InlineQueryData::ListSimilarStickers { unique_id, aspect } => {
+        InlineQueryData::ListSimilarStickers { unique_id } => {
             handle_similar_sticker_query(
                 current_offset,
                 query,
                 unique_id,
-                aspect,
                 q,
                 request_context,
             )
@@ -968,7 +965,6 @@ async fn get_recommended_stickers_in_recommender_mode<E: Env>(
         .find_similar_stickers(
             &positive_file_ids,
             &negative_file_ids,
-            SimilarityAspect::Embedding,
             0.0,
             current_offset.page_size() as u64,
             current_offset.skip() as u64,

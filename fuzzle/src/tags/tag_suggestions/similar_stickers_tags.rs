@@ -12,7 +12,7 @@ pub async fn suggest_tags_from_similar_stickers(
     score_threshold: f32,
     limit: u64,
 ) -> Result<Vec<ScoredTagSuggestion>, InternalError> {
-    let result = vector_db.find_similar_stickers(&[file_hash.clone()], &[], crate::inline::SimilarityAspect::Embedding, score_threshold, limit, 0).await;
+    let result = vector_db.find_similar_stickers(&[file_hash.clone()], &[], score_threshold, limit, 0).await;
     let Some(result) = (match result {
         Ok(res) => res,
         Err(err) => {

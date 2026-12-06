@@ -12,12 +12,12 @@ use qdrant_edge::{
     Memory, NamedQuery, OperationError, OrderBy, Payload, PayloadFieldSchema, PayloadOps, PayloadSchemaParams, PayloadSelector,
     PayloadSelectorInclude, PointId, PointInsertOperations, PointOperations, PointStructPersisted, PointVectorsPersisted,
     QuantizationConfig, QueryEnum, QueryRequest, Range, RetrieveRequest, ScoredPoint, ScoringQuery, ScrollRequest, SetPayloadOp, StartFrom, UpdateOperation, UpdateVectorsOp, VectorInternal, VectorNameConfig, VectorNameOperations,
-    ValueVariants, VectorOperations, VectorPersisted, VectorStorageDatatype, VectorStructInternal, VectorStructPersisted, WithPayloadInterface, WithVector,
+    ValueVariants, VectorOperations, VectorPersisted, VectorStructInternal, VectorStructPersisted, WithPayloadInterface, WithVector,
     external::ordered_float::OrderedFloat,
 };
 use serde_json::{Value, json};
 
-use crate::models::{self, COLOR_HISTOGRAM, EmbeddingModel, SIMILARITY_PREVIEW};
+use crate::models::{self, EmbeddingModel, SIMILARITY_PREVIEW};
 
 #[derive(Debug, Clone, thiserror::Error)]
 #[error("qdrant edge: {0}")]
@@ -125,11 +125,10 @@ impl Edge {
             stickers: open_shard(
                 &dir.join(Collection::Stickers.name()),
                 true,
-                true,
                 vec![("tags", keyword()), ("emojis", keyword()), (NEWEST_FIELD, ordered()), (R_FIELD, ordered()), ("hidden", boolean())],
             )?,
-            tags: open_shard(&dir.join(Collection::Tags.name()), false, false, vec![])?,
-            banned: open_shard(&dir.join(Collection::Banned.name()), false, true, vec![])?,
+            tags: open_shard(&dir.join(Collection::Tags.name()), false, vec![])?,
+            banned: open_shard(&dir.join(Collection::Banned.name()), true, vec![])?,
             created,
             writes: Mutex::new(()),
         })
@@ -395,7 +394,7 @@ impl Edge {
         let names: Vec<String> = shard.config().vectors.keys().cloned().collect();
         let count = |filter: Option<Filter>| shard.count(CountRequest { filter, exact: true });
         let mut with_vector = vec![];
-        for model in models::edge_models().chain([&COLOR_HISTOGRAM]).filter(|model| names.iter().any(|n| n == model.id)) {
+        for model in models::edge_models().filter(|model| names.iter().any(|n| n == model.id)) {
             with_vector.push((model.id, count(Some(Filter::new_must(has_vector(model.id))))?));
         }
         let without = Filter { must_not: Some(names.iter().map(|name| has_vector(name)).collect()), ..Filter::new() };
@@ -403,12 +402,18 @@ impl Edge {
     }
 
     pub fn optimize(&self) -> Result<(), EdgeError> {
+        let mut result = Ok(());
         for collection in Collection::ALL {
             let shard = self.shard(collection);
-            while shard.optimize()? {}
-            shard.flush()?;
+            let optimized = loop {
+                match shard.optimize() {
+                    Ok(true) => {}
+                    done => break done,
+                }
+            };
+            result = result.and(optimized.and(shard.flush()));
         }
-        Ok(())
+        Ok(result?)
     }
 
     fn exists(&self, collection: Collection, id: PointId) -> Result<bool, EdgeError> {
@@ -458,21 +463,15 @@ impl EdgeIndex {
     }
 }
 
-fn open_shard(dir: &Path, histogram: bool, on_disk: bool, indexes: Vec<(&str, PayloadSchemaParams)>) -> Result<EdgeShard, EdgeError> {
+fn open_shard(dir: &Path, on_disk: bool, indexes: Vec<(&str, PayloadSchemaParams)>) -> Result<EdgeShard, EdgeError> {
+    let payload_in_ram = || EdgeConfigBuilder::new().payload_memory(Memory::Cached);
     let shard = if dir.exists() {
-        EdgeShard::load(dir, None)?
+        EdgeShard::load(dir, Some(payload_in_ram().build()))?
     } else {
         std::fs::create_dir_all(dir)?;
-        let mut config = EdgeConfigBuilder::new();
+        let mut config = payload_in_ram();
         for model in models::edge_models() {
             config = config.vector(model.id, vector_params(model, on_disk));
-        }
-        if histogram {
-            let params = EdgeVectorParamsBuilder::new(COLOR_HISTOGRAM.dimensions, Distance::Cosine)
-                .datatype(VectorStorageDatatype::Uint8)
-                .memory(Memory::Pinned)
-                .build();
-            config = config.vector(COLOR_HISTOGRAM.id, params);
         }
         EdgeShard::new(dir, config.build())?
     };
@@ -492,7 +491,7 @@ fn open_shard(dir: &Path, histogram: bool, on_disk: bool, indexes: Vec<(&str, Pa
             config,
         })))?;
     }
-    for name in existing.iter().filter(|name| *name != COLOR_HISTOGRAM.id && !models::edge_models().any(|model| model.id == *name)) {
+    for name in existing.iter().filter(|name| !models::edge_models().any(|model| model.id == *name)) {
         shard.update(UpdateOperation::VectorNameOperation(VectorNameOperations::DeleteVectorName(DeleteVectorName {
             vector_name: name.clone(),
         })))?;

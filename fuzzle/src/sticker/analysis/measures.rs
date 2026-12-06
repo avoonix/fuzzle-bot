@@ -22,6 +22,5 @@ impl Ord for Match {
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct Measures {
-    pub histogram_cosine: Vec<Match>,
     pub embedding_cosine: Vec<Match>,
 }
