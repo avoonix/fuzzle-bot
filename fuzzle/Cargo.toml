@@ -154,5 +154,6 @@ deadpool = { version = "0.13", features = ["rt_tokio_1"] }
 
 [dev-dependencies]
 env = { path = "../env", features = ["testing"] }
+tonic = "0.14.9"
 
 # the docker build script will add the bin-target-triple option below this line

@@ -8,6 +8,6 @@ mod lift;
 mod image_tag_similarity;
 mod owner_tags;
 
-pub use suggest_tags::{clip_suggestions, suggest_tags};
+pub use suggest_tags::suggest_tags;
 pub use tag_suggestion::ScoredTagSuggestion;
 pub use lift::*;

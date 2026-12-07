@@ -35,30 +35,13 @@ async fn empty_on_error(
 // - `TagSuggestions` should be a map
 // - each `Vec<ScoredTagSuggestion>` should also be a map
 
-pub async fn clip_suggestions(
-    file: &StickerFileId,
-    sticker_tags: &[String],
-    database: &Database,
-    vector_db: &VectorDatabase,
-    tag_manager: TagManagerService,
-) -> Result<Vec<String>, InternalError> {
-    let sources = tokio::try_join!(
-        empty_on_error(suggest_tags_from_similar_stickers(database, vector_db, file, 0.7, 200)),
-        empty_on_error(suggest_tags_from_similar_stickers(database, vector_db, file, 0.9, 30)),
-        empty_on_error(suggest_similar_tags(database, vector_db, tag_manager.clone(), sticker_tags)),
-        empty_on_error(suggest_closest_tags(database, vector_db, tag_manager, file)),
-    )?;
-    let merged = [sources.0, sources.1, sources.2, sources.3].into_iter().fold(vec![], ScoredTagSuggestion::merge);
-    Ok(merged.into_iter().map(|s| s.tag).filter(|tag| !sticker_tags.contains(tag)).collect())
-}
-
 #[tracing::instrument(skip(tag_manager, database, lift_service, vector_db))]
 pub async fn suggest_tags(
     sticker_id: &StickerId,
     tag_manager: TagManagerService,
     database: Database,
     lift_service: LiftService,
-    vector_db: VectorDatabase,
+    vector_db: Option<VectorDatabase>,
     model: Option<(Vec<(String, f32)>, BTreeSet<String>)>,
 ) -> Result<Vec<String>, BotError> {
     let sticker = database.get_sticker_by_id(sticker_id).await?.required()?;
@@ -83,14 +66,16 @@ pub async fn suggest_tags(
             sure_no
         }
         None => {
-            let vector_sources = tokio::try_join!(
-                lift_service.suggest_tags_for_emojis(emojis),
-                empty_on_error(suggest_tags_from_similar_stickers(&database, &vector_db, &sticker.sticker_file_id, 0.7, 200)),
-                empty_on_error(suggest_tags_from_similar_stickers(&database, &vector_db, &sticker.sticker_file_id, 0.9, 30)),
-                empty_on_error(suggest_similar_tags(&database, &vector_db, tag_manager.clone(), sticker_tags.as_slice())),
-                empty_on_error(suggest_closest_tags(&database, &vector_db, tag_manager.clone(), &sticker.sticker_file_id)),
-            )?;
-            suggestions.extend([vector_sources.0, vector_sources.1, vector_sources.2, vector_sources.3, vector_sources.4]);
+            suggestions.push(lift_service.suggest_tags_for_emojis(emojis).await?);
+            if let Some(vector_db) = vector_db {
+                let vector_sources = tokio::try_join!(
+                    empty_on_error(suggest_tags_from_similar_stickers(&database, &vector_db, &sticker.sticker_file_id, 0.7, 200)),
+                    empty_on_error(suggest_tags_from_similar_stickers(&database, &vector_db, &sticker.sticker_file_id, 0.9, 30)),
+                    empty_on_error(suggest_similar_tags(&database, &vector_db, tag_manager.clone(), sticker_tags.as_slice())),
+                    empty_on_error(suggest_closest_tags(&database, &vector_db, tag_manager.clone(), &sticker.sticker_file_id)),
+                )?;
+                suggestions.extend([vector_sources.0, vector_sources.1, vector_sources.2, vector_sources.3]);
+            }
             BTreeSet::new()
         }
     };

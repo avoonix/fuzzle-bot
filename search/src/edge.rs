@@ -7,7 +7,7 @@ use std::{
 
 use qdrant_edge::{
     AnyVariants, Condition, CountRequest, CreateIndex, CreateVectorName, DeleteVectorName, Direction, Distance,
-    EdgeConfigBuilder, EdgeOptimizersConfig, EdgeShard, EdgeVectorParams, EdgeVectorParamsBuilder, FieldCondition, FieldIndexOperations, Filter,
+    EdgeConfigBuilder, EdgeOptimizersConfig, EdgeShard, HnswIndexConfig, EdgeVectorParams, EdgeVectorParamsBuilder, FieldCondition, FieldIndexOperations, Filter,
     HasIdCondition, HasVectorCondition, IntegerIndexParamsBuilder, IsEmptyCondition, JsonPath, KeywordIndexParamsBuilder, Match,
     Memory, NamedQuery, OperationError, OrderBy, Payload, PayloadFieldSchema, PayloadOps, PayloadSchemaParams, PayloadSelector,
     PayloadSelectorInclude, PointId, PointInsertOperations, PointOperations, PointStructPersisted, PointVectorsPersisted,
@@ -18,6 +18,8 @@ use qdrant_edge::{
 use serde_json::{Value, json};
 
 use crate::models::{self, EmbeddingModel, SIMILARITY_PREVIEW};
+
+const MAX_UNINDEXED_FOR_SIMILAR: usize = 100_000;
 
 #[derive(Debug, Clone, thiserror::Error)]
 #[error("qdrant edge: {0}")]
@@ -301,6 +303,11 @@ impl Edge {
         }
     }
 
+    pub fn similar_ready(&self) -> Result<bool, EdgeError> {
+        let info = self.stickers.info()?;
+        Ok(info.points_count.saturating_sub(info.indexed_vectors_count) <= MAX_UNINDEXED_FOR_SIMILAR)
+    }
+
     pub fn search(&self, query: &StickerQuery) -> Result<Vec<String>, EdgeError> {
         let start = Instant::now();
         let mut filter = Filter::new();
@@ -469,7 +476,8 @@ fn open_shard(dir: &Path, on_disk: bool, indexes: Vec<(&str, PayloadSchemaParams
         _ => {}
     }
     let optimizers = EdgeOptimizersConfig { default_segment_number: Some(16), ..Default::default() };
-    let payload_in_ram = || EdgeConfigBuilder::new().payload_memory(Memory::Cached).optimizers(optimizers.clone());
+    let hnsw = HnswIndexConfig { max_indexing_threads: 3, ..Default::default() };
+    let payload_in_ram = || EdgeConfigBuilder::new().payload_memory(Memory::Cached).optimizers(optimizers.clone()).hnsw_config(hnsw);
     let shard = if dir.exists() {
         EdgeShard::load(dir, Some(payload_in_ram().build()))?
     } else {

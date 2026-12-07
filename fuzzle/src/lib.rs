@@ -15,7 +15,7 @@ mod services;
 pub mod classifiers;
 use search::{inference, models as embedding_models};
 
-pub use bot::{AutoBan, BotDeps, Config, Poller, UpdateListener};
+pub use bot::{AutoBan, BotDeps, Config, InternalError, Poller, UpdateListener};
 pub use qdrant::VectorDatabase;
 pub use fmetrics::setup_observability;
 pub use background_tasks::{TagManagerService, discover_step};

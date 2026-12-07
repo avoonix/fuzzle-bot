@@ -1974,6 +1974,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-metrics",
+ "tonic",
  "tracing",
  "tracing-actix-web",
  "tracing-opentelemetry",

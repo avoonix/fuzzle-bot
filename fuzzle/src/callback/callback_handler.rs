@@ -164,7 +164,7 @@ pub async fn tagging_keyboard<E: Env>(
         request_context.tag_manager.clone(),
         request_context.database.clone(),
         request_context.lift.clone(),
-        request_context.vector_db.clone(),
+        Some(request_context.vector_db.clone()),
         request_context.services.model.suggestions(&file.id).await.unwrap_or_else(|error| {
             tracing::warn!(%error, "no tag model suggestions");
             None

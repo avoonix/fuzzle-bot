@@ -29,9 +29,8 @@ use crate::{
 const BACKFILL_QUEUED: i64 = 1_000;
 const TAG_BATCH: i64 = 32;
 const OLD_RULE_THRESHOLD: f32 = 0.6;
-pub(super) const OLD_RULE_LOWEST: f32 = 0.5;
 
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone)]
 pub struct OldRule {
     pub bans: Vec<f32>,
     pub spare: Option<f32>,
@@ -632,7 +631,7 @@ impl<E: Env> ImportService<E> {
         if self.config.auto_ban != AutoBan::Similarity || self.database.is_file_protected(sticker_file_id).await? {
             return Ok(false);
         }
-        if self.similarity_rule(clip_vector, sticker_id, sticker_set_id, sticker_file_id, OLD_RULE_THRESHOLD).await?.bans() {
+        if self.similarity_rule(clip_vector, sticker_id, sticker_set_id, sticker_file_id).await?.bans() {
             tracing::info!(%sticker_id, "auto banning sticker");
             self.ban_sticker(sticker_id, 0.95, BanReason::Automatic).await?; // TODO: get rid of magic number
             return Ok(true);
@@ -640,13 +639,13 @@ impl<E: Env> ImportService<E> {
         Ok(false)
     }
 
-    pub async fn similarity_rule(&self, clip_vector: Vec<f32>, sticker_id: &StickerId, sticker_set_id: &StickerSetId, file_id: &StickerFileId, lowest: f32) -> Result<OldRule, InternalError> {
+    async fn similarity_rule(&self, clip_vector: Vec<f32>, sticker_id: &StickerId, sticker_set_id: &StickerSetId, file_id: &StickerFileId) -> Result<OldRule, InternalError> {
         let tagged = !self.database.get_sticker_tags(sticker_id).await?.is_empty();
-        let bans = self.vector_db.find_banned_stickers_given_vector(clip_vector.clone(), 6, Some(lowest)).await?;
+        let bans = self.vector_db.find_banned_stickers_given_vector(clip_vector.clone(), 6, Some(OLD_RULE_THRESHOLD)).await?;
         let bans = bans.into_iter().filter(|m| m.file_hash != *file_id).take(5).map(|m| m.score).collect_vec();
         let mut spare = None;
         if !tagged && !bans.is_empty() {
-            let hits = self.vector_db.find_stickers_given_vector(clip_vector, 100, 0, Some(lowest)).await?.into_iter().filter(|m| m.file_hash != *file_id).collect_vec();
+            let hits = self.vector_db.find_stickers_given_vector(clip_vector, 100, 0, Some(OLD_RULE_THRESHOLD)).await?.into_iter().filter(|m| m.file_hash != *file_id).collect_vec();
             let sparing = self.database.sparing_files(hits.iter().map(|m| m.file_hash.to_string()).collect(), sticker_set_id.to_string()).await?;
             spare = hits.iter().find(|m| sparing.contains(&m.file_hash.to_string())).map(|m| m.score);
         }
@@ -680,7 +679,7 @@ impl<E: Env> ImportService<E> {
         let Some(sticker) = self.database.get_some_sticker_by_file_id(file_id).await? else {
             return Ok(());
         };
-        if self.store_configured(Store::Server) {
+        if self.store_configured(Store::Server) && self.config.auto_ban == AutoBan::Similarity {
             let sticker_file = self.database.get_sticker_file_by_sticker_id(&sticker.id).await?.ok_or_else(|| anyhow::anyhow!("sticker file {file_id} not found"))?;
             let clip_vector = match self.vector_db.get_sticker_clip_vector(file_id.clone()).await? {
                 Some(v) => v,
@@ -751,7 +750,7 @@ impl<E: Env> ImportService<E> {
         if sets.is_empty() {
             return Ok(());
         }
-        if self.store_configured(Store::Server) {
+        if self.store_configured(Store::Server) && self.config.auto_ban == AutoBan::Similarity {
             self.vector_db.delete_banned_stickers(vec![file_id.clone()]).await?;
         }
         let name = file_id.to_string();

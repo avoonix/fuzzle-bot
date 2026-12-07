@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::fmt::Debug;
 use std::sync::Arc;
 
-use error::SensibleQdrantErrorExt;
+use error::{SensibleQdrantErrorExt, TimeoutQdrantErrorExt};
 pub use error::VectorDatabaseError;
 use itertools::Itertools;
 use qdrant_client::{Payload, Qdrant};
@@ -299,6 +299,7 @@ impl VectorDatabase {
                 ..Default::default()
             })
             .await
+            .empty_on_timeout()
             .convert_to_sensible_error()?;
         Ok(search_result.map(|search_result| convert_tag_recommend_response(search_result.result)))
     }
@@ -326,6 +327,7 @@ impl VectorDatabase {
                 ..Default::default()
             })
             .await
+            .empty_on_timeout()
             .convert_to_sensible_error()?;
         Ok(search_result.map(|search_result| convert_tag_recommend_response(search_result.result)))
     }
@@ -355,15 +357,6 @@ impl VectorDatabase {
         file_hash: StickerFileId,
     ) -> Result<Option<Vec<f32>>, VectorDatabaseError> {
         self.get_sticker_clip_vector_from_collection(file_hash, STICKER_COLLECTION_NAME)
-            .await
-    }
-
-    #[tracing::instrument(skip(self), err(Debug))]
-    pub async fn get_banned_sticker_clip_vector(
-        &self,
-        file_hash: StickerFileId,
-    ) -> Result<Option<Vec<f32>>, VectorDatabaseError> {
-        self.get_sticker_clip_vector_from_collection(file_hash, BANNED_STICKER_COLLECTION_NAME)
             .await
     }
 
@@ -420,6 +413,7 @@ impl VectorDatabase {
                 ..Default::default()
             })
             .await
+            .empty_on_timeout()
             .convert_to_sensible_error()?;
         let Some(search_result) = search_result else {
             return Ok(None);
@@ -493,7 +487,8 @@ impl VectorDatabase {
                 score_threshold,
                 ..Default::default()
             })
-            .await?;
+            .await
+            .empty_on_timeout()?;
         Ok(convert_sticker_recommend_response(search_result.result))
     }
 
@@ -536,6 +531,7 @@ impl VectorDatabase {
                 ..Default::default()
             })
             .await
+            .empty_on_timeout()
             .convert_to_sensible_error()?;
         Ok(search_result
             .map(|search_result| convert_sticker_recommend_response(search_result.result)))

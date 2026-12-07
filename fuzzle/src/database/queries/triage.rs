@@ -126,6 +126,10 @@ pub struct FeedRow {
     pub hide_score: Option<f32>,
     #[diesel(sql_type = Bool)]
     pub human: bool,
+    #[diesel(sql_type = Bool)]
+    pub allowed: bool,
+    #[diesel(sql_type = Bool)]
+    pub hide_marked: bool,
 }
 
 macro_rules! feed_live {
@@ -152,7 +156,9 @@ macro_rules! feed_columns {
          (SELECT moderation_score FROM sticker_file WHERE id = c.file) AS score,
          (SELECT hide_score FROM sticker_file WHERE id = c.file) AS hide_score,
          EXISTS (SELECT 1 FROM banned_sticker h WHERE h.sticker_file_id = c.file AND h.ban_reason IN (0, 2))
-             OR EXISTS (SELECT 1 FROM sticker_file m WHERE m.id = c.file AND (m.allowed_at IS NOT NULL OR m.hide_marked_at IS NOT NULL)) AS human"
+             OR EXISTS (SELECT 1 FROM sticker_file m WHERE m.id = c.file AND (m.allowed_at IS NOT NULL OR m.hide_marked_at IS NOT NULL)) AS human,
+         EXISTS (SELECT 1 FROM sticker_file m WHERE m.id = c.file AND m.allowed_at IS NOT NULL) AS allowed,
+         EXISTS (SELECT 1 FROM sticker_file m WHERE m.id = c.file AND m.hide_marked_at IS NOT NULL) AS hide_marked"
     };
 }
 
@@ -430,6 +436,58 @@ impl Database {
                 )
             };
             Ok(query.bind::<Float, _>(visible).bind::<Text, _>(json).get_result::<Name>(conn).optional()?.map(|row| row.name))
+        })
+        .await
+    }
+}
+
+#[derive(Debug, Clone, QueryableByName)]
+pub struct FoundSet {
+    #[diesel(sql_type = Text)]
+    pub id: String,
+    #[diesel(sql_type = Nullable<Text>)]
+    pub title: Option<String>,
+    #[diesel(sql_type = Nullable<BigInt>)]
+    pub reason: Option<i64>,
+    #[diesel(sql_type = Nullable<Text>)]
+    pub removed_at: Option<String>,
+    #[diesel(sql_type = Bool)]
+    pub fetching: bool,
+}
+
+impl Database {
+    #[tracing::instrument(skip(self), err(Debug))]
+    pub async fn find_set(&self, name: String) -> Result<Option<FoundSet>, DatabaseError> {
+        self.exec(move |conn| {
+            Ok(sql_query(
+                "WITH c AS (
+                     SELECT id, title, NULL AS reason, NULL AS removed_at FROM sticker_set WHERE id = ?1 COLLATE NOCASE
+                     UNION ALL SELECT id, NULL, reason, CAST(removed_at AS TEXT) FROM removed_set WHERE id = ?1 COLLATE NOCASE
+                 ) SELECT c.id, c.title, c.reason, c.removed_at, EXISTS (SELECT 1 FROM job WHERE kind = ?2 AND target = c.id) AS fetching
+                 FROM c ORDER BY c.id = ?1 DESC LIMIT 1",
+            )
+            .bind::<Text, _>(name)
+            .bind::<diesel::sql_types::Integer, _>(super::JobKind::Fetch as i32)
+            .get_result(conn)
+            .optional()?)
+        })
+        .await
+    }
+
+    #[tracing::instrument(skip(self), err(Debug))]
+    pub async fn set_feed_files(&self, set: String) -> Result<Vec<String>, DatabaseError> {
+        self.exec(move |conn| {
+            let live: Vec<String> = sticker::table
+                .filter(sticker::sticker_set_id.eq(&set))
+                .order(diesel::dsl::sql::<BigInt>("sticker.rowid").desc())
+                .select(sticker::sticker_file_id)
+                .load(conn)?;
+            let banned: Vec<String> = banned_sticker::table
+                .filter(banned_sticker::sticker_set_id.eq(&set))
+                .order((banned_sticker::created_at.desc(), banned_sticker::id.desc()))
+                .select(banned_sticker::sticker_file_id)
+                .load(conn)?;
+            Ok(itertools::Itertools::unique(live.into_iter().chain(banned)).collect())
         })
         .await
     }

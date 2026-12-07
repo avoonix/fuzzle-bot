@@ -114,6 +114,9 @@ pub enum UserError {
 
     #[error("export is over Telegram's upload limit for bots")]
     ExportTooLarge,
+
+    #[error("similar search is not ready")]
+    TryAgainLater,
 }
 
 impl InternalError {
@@ -145,6 +148,7 @@ impl UserError {
             UserError::StickerBanned => (format!("I can't or don't want to handle that sticker."), UserErrorSeverity::Error),
             UserError::StickerSetBanned => (format!("I can't or dont want to handle that sticker set."), UserErrorSeverity::Error),
             UserError::ExportTooLarge => ("I can't send the export: it is larger than Telegram's upload limit for bots (50 MB).".to_string(), UserErrorSeverity::Error),
+            UserError::TryAgainLater => ("Try again later".to_string(), UserErrorSeverity::Info),
         }
     }
 }

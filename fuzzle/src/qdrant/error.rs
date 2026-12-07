@@ -43,6 +43,22 @@ impl<T> SensibleQdrantErrorExt<T> for Result<T, QdrantError> {
     }
 }
 
+pub trait TimeoutQdrantErrorExt {
+    fn empty_on_timeout(self) -> Self;
+}
+
+impl<T: Default> TimeoutQdrantErrorExt for Result<T, QdrantError> {
+    fn empty_on_timeout(self) -> Self {
+        match self {
+            Err(QdrantError::ResponseError { status }) if [1, 4, 14].contains(&i32::from(status.code())) => {
+                tracing::error!(%status, "the Qdrant server timed out or is unreachable, answering empty");
+                Ok(T::default())
+            }
+            other => other,
+        }
+    }
+}
+
 impl From<anyhow::Error> for VectorDatabaseError {
     fn from(err: anyhow::Error) -> Self {
         Self::Other(err)
@@ -52,5 +68,20 @@ impl From<anyhow::Error> for VectorDatabaseError {
 impl From<QdrantError> for VectorDatabaseError {
     fn from(err: QdrantError) -> Self {
         Self::Other(err.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timeouts_and_an_unreachable_server_answer_empty_other_errors_stay() {
+        let response = |status| Err::<Vec<f32>, _>(QdrantError::ResponseError { status });
+        for status in [tonic::Status::cancelled("Timeout expired"), tonic::Status::deadline_exceeded(""), tonic::Status::unavailable("")] {
+            assert_eq!(response(status).empty_on_timeout().unwrap(), Vec::<f32>::new());
+        }
+        assert!(response(tonic::Status::invalid_argument("")).empty_on_timeout().is_err());
+        assert_eq!(Ok::<_, QdrantError>(vec![1.0]).empty_on_timeout().unwrap(), vec![1.0]);
     }
 }

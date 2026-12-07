@@ -62,8 +62,11 @@ impl<E: Env> EdgeService<E> {
         emojis: Vec<String>,
         limit: usize,
         offset: usize,
-    ) -> Result<Vec<Sticker>, InternalError> {
-        self.search(StickerQuery { similar_to: Some(file_id.to_string()), ..self.query(&tags, &blacklist, emojis, limit, offset) }).await
+    ) -> Result<Option<Vec<Sticker>>, InternalError> {
+        if !self.edge.run(true, |edge| edge.similar_ready()).await? {
+            return Ok(None);
+        }
+        Ok(Some(self.search(StickerQuery { similar_to: Some(file_id.to_string()), ..self.query(&tags, &blacklist, emojis, limit, offset) }).await?))
     }
 
     fn query(&self, tags: &[String], blacklist: &[String], emojis: Vec<String>, limit: usize, offset: usize) -> StickerQuery {

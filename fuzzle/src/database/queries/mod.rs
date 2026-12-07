@@ -30,7 +30,7 @@ use crate::bot::InternalError;
 pub use tag_tables::{E621Checksums, TagSnapshot};
 pub use tag_model::{PublicRule, TagInput, TagScorer};
 pub use moderation::ModerationLabel;
-pub use triage::{FeedRow, PreviewFile, TriageRow};
+pub use triage::{FeedRow, FoundSet, PreviewFile, TriageRow};
 pub use job::{Job, JobKind, Priority, MAX_ATTEMPTS, retry_delay};
 
 use super::DatabaseError;

@@ -319,7 +319,7 @@ pub async fn query_stickers<E: Env>(
 
         // TODO: if tags are empty -> show the user's recently used or favorited (if implemented alread) stickers
         match similar_to {
-            Some(file_id) => edge.find_similar(file_id, tags, blacklist, emoji, limit, offset).await?,
+            Some(file_id) => edge.find_similar(file_id, tags, blacklist, emoji, limit, offset).await?.ok_or(UserError::TryAgainLater)?,
             None => edge.find_stickers(tags, blacklist, emoji, limit, offset, order).await?,
         }
     };

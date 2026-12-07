@@ -97,6 +97,17 @@ async fn feed_item(Path(file): Path<String>, data: Data<AppState>) -> actix_web:
     Ok(Json(data.services.import.feed_file(&file).await?))
 }
 
+#[derive(Deserialize, Debug)]
+struct SetQuery {
+    name: String,
+}
+
+#[actix_web::get("/api/feed/set")]
+#[tracing::instrument(skip(data))]
+async fn feed_set(Query(query): Query<SetQuery>, data: Data<AppState>) -> actix_web::Result<impl Responder> {
+    Ok(Json(data.services.import.feed_set(&query.name).await?))
+}
+
 #[actix_web::post("/api/feed/{file}/similar")]
 #[tracing::instrument(skip(data, body))]
 async fn feed_similar(Path(file): Path<String>, body: Json<SimilarBody>, data: Data<AppState>) -> actix_web::Result<impl Responder> {

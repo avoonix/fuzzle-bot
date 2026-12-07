@@ -177,7 +177,7 @@ impl<E: Env> ImportService<E> {
             .filter_map(|((tag, levels), &logit)| pick(tag, levels, logit))
             .sorted_by(|a, b| b.score.total_cmp(&a.score))
             .collect();
-        let suggested = suggest_tags(&StickerId::from(row.sticker.clone()), tag_manager, self.database.clone(), lift, self.vector_db.clone(), self.model.suggestions(&file).await?)
+        let suggested = suggest_tags(&StickerId::from(row.sticker.clone()), tag_manager, self.database.clone(), lift, None, self.model.suggestions(&file).await?)
             .await
             .map_err(|e| anyhow::anyhow!("{e}"))?;
         Ok(Some(TagFeedItem {
