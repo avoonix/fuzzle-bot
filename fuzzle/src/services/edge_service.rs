@@ -63,7 +63,7 @@ impl<E: Env> EdgeService<E> {
         limit: usize,
         offset: usize,
     ) -> Result<Option<Vec<Sticker>>, InternalError> {
-        if !self.edge.run(true, |edge| edge.similar_ready()).await? {
+        if !self.edge.blocking(true, |edge| Ok(edge.similar_ready()))? {
             return Ok(None);
         }
         Ok(Some(self.search(StickerQuery { similar_to: Some(file_id.to_string()), ..self.query(&tags, &blacklist, emojis, limit, offset) }).await?))

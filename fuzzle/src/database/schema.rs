@@ -121,7 +121,7 @@ diesel::table! {
     potentially_similar_file (file_id_a, file_id_b) {
         file_id_a -> Text,
         file_id_b -> Text,
-        status -> Integer,
+        method -> Text,
     }
 }
 

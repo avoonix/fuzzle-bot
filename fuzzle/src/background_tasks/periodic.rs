@@ -103,6 +103,13 @@ pub fn start_periodic_tasks(
                 report_periodic_task_error(edge.maintain().await);
             }
         });
+        let edge = services_clone.edge.clone();
+        tokio::spawn(async move {
+            loop {
+                sleep(Duration::from_mins(1)).await;
+                report_periodic_task_error(edge.index().run((), |edge| edge.refresh_similar_ready()).await.map_err(Into::into));
+            }
+        });
     }
 
     let import = services_clone.import.clone();

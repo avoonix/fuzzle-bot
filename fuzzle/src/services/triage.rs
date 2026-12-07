@@ -85,7 +85,6 @@ pub struct PreviewSettings {
     pub model_votes: bool,
     pub sure_no: bool,
     pub min_votes: i64,
-    pub classifier: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -271,7 +270,7 @@ impl<E: Env> ImportService<E> {
 
     pub async fn model_preview(&self, kind: Option<PreviewKind>, settings: PreviewSettings, tag: Option<String>) -> Result<Preview, InternalError> {
         let ((ban, visible), hide) = (self.model.moderation_thresholds(), self.model.hide_threshold());
-        let [ban, visible, hide] = [ban, visible, hide].map(|t| t.filter(|_| settings.classifier).unwrap_or(f32::INFINITY));
+        let [ban, visible, hide] = [ban, visible, hide].map(|t| t.unwrap_or(f32::INFINITY));
         let files = self.database.preview_files(PREVIEW_CANDIDATES, settings.model_votes, settings.sure_no, settings.min_votes).await?;
         let items = files.into_iter().filter_map(|file: PreviewFile| {
             let moderation = match file.score {

@@ -15,7 +15,7 @@ mod services;
 pub mod classifiers;
 use search::{inference, models as embedding_models};
 
-pub use bot::{AutoBan, BotDeps, Config, InternalError, Poller, UpdateListener};
+pub use bot::{BotDeps, Config, InternalError, Poller, UpdateListener};
 pub use qdrant::VectorDatabase;
 pub use fmetrics::setup_observability;
 pub use background_tasks::{TagManagerService, discover_step};
@@ -24,5 +24,4 @@ pub use tags::{Category, TagSync, TagSyncError, votes};
 pub use telegram::Update;
 pub use util::{StickerFileId, StickerId};
 pub use services::{Decision, EmbedStep, Feed, FeedItem, Level, FeedPick, PreviewSettings, Side, TagFeed, Training};
-pub use sticker::calculate_sticker_file_hash;
-pub use embedding_models::QDRANT_SERVER;
+pub use sticker::{calculate_sticker_file_hash, dedupe_method};

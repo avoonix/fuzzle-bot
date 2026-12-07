@@ -5,13 +5,15 @@ use image::{GenericImageView, Rgba, RgbaImage};
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 
+use search::{Collection, EdgeIndex};
+
 use crate::{
     bot::{InternalError, Telegram},
     embedding_models,
     database::{
-Database, MergeStatus, StickerType
+Database, StickerType
     },
-    qdrant::VectorDatabase, util::{Required, StickerId},
+    util::{Required, StickerFileId, StickerId},
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -48,27 +50,41 @@ async fn get_sticker_file<E: env::Env>(
     Ok(buf)
 }
 
-#[tracing::instrument(skip(database, vector_db, telegram))]
+/// bump when `same_image` changes
+const DEDUPE_VERSION: u32 = 1;
+
+#[must_use]
+pub fn dedupe_method() -> String {
+    format!("dedupe-{DEDUPE_VERSION}+{}", embedding_models::DUPLICATES.id)
+}
+
+#[tracing::instrument(skip(vector, database, edge, telegram))]
 pub async fn automerge<E: env::Env>(
     sticker_id: &StickerId,
+    vector: Vec<f32>,
     database: Database,
-    vector_db: VectorDatabase,
+    edge: &EdgeIndex,
     telegram: &Telegram<E>,
 ) -> Result<(), InternalError> {
-    let sticker = database.get_sticker_by_id(sticker_id).await?.required()?;
-    let Some(similar) = vector_db
-        .find_similar_stickers(&[sticker.sticker_file_id.clone()], &[], embedding_models::DUPLICATES.thresholds.duplicate_candidate, 10, 0)
-        .await?
-    else {
+    let Some(sticker) = database.get_sticker_by_id(sticker_id).await? else {
         return Ok(());
     };
+    if !edge.blocking(true, |edge| Ok(edge.similar_ready()))? {
+        tracing::info!("edge index not ready, skipping automerge");
+        return Ok(());
+    }
+    let model = &embedding_models::DUPLICATES;
+    let similar = edge.run(vec![], move |edge| edge.nearest_to(Collection::Stickers, model, vector, 11)).await?;
+    let method = dedupe_method();
     let already_considered = database
-        .get_all_merge_candidate_file_ids(&sticker.sticker_file_id)
+        .get_all_merge_candidate_file_ids(&sticker.sticker_file_id, &method)
         .await?;
     let most_similar = similar
         .into_iter()
-        .filter(|sticker| !already_considered.contains(&sticker.file_hash))
-        .map(|sticker| sticker.file_hash)
+        .filter(|(file, score)| *score >= model.thresholds.duplicate_candidate && *file != *sticker.sticker_file_id)
+        .map(|(file, _)| StickerFileId::from(file))
+        .filter(|file| !already_considered.contains(file))
+        .take(10)
         .collect_vec();
     let result = database
         .get_some_sticker_ids_for_sticker_file_ids(most_similar.clone())
@@ -114,7 +130,7 @@ pub async fn automerge<E: env::Env>(
                 .add_or_modify_potential_merge(
                     &sticker_a_file.id,
                     &sticker_b_file.id,
-                    MergeStatus::Queued,
+                    &method,
                 )
                 .await?;
         }

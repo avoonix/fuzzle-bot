@@ -5,13 +5,6 @@ use telegram::UserId;
 
 use crate::util::StickerId;
 
-#[derive(Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum AutoBan {
-    Similarity,
-    Classifier,
-}
-
 #[derive(Deserialize, Clone)]
 pub struct Config {
     pub cache_dir_path: String,
@@ -29,7 +22,6 @@ pub struct Config {
     pub held_out_set_share: f64,
     pub training_hour_utc: u32,
     pub classifier_hidden_size: usize,
-    pub auto_ban: AutoBan,
     pub ban_precision: f64,
     pub visible_ban_recall: f64,
     pub hide_precision: f64,

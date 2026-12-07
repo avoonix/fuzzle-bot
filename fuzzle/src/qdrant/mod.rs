@@ -174,77 +174,9 @@ impl VectorDatabase {
         Ok(())
     }
 
-    #[tracing::instrument(skip(self, clip_vector), err(Debug))]
-    pub async fn insert_sticker(
-        &self,
-        clip_vector: Vec<f32>,
-        file_hash: StickerFileId,
-    ) -> Result<(), VectorDatabaseError> {
-        let id = file_hash_to_uuid(&file_hash);
-        // TODO: add sticker_id + set_id + has_tags as payload
-        let payload: Payload = json!(
-            {
-                "file_hash": file_hash,
-                // "has_tags": has_tags,
-            }
-        )
-        .try_into()
-        .expect("valid conversion");
-
-        let points = vec![PointStruct::new(
-            id,
-            HashMap::from([("clip".to_string(), clip_vector)]),
-            payload,
-        )];
-        self.client
-            .upsert_points(UpsertPoints {
-                collection_name: STICKER_COLLECTION_NAME.to_string(),
-                wait: Some(true),
-                points,
-                ..Default::default()
-            })
-            .await?;
-        Ok(())
-    }
-
-    #[tracing::instrument(skip(self, clip_vector), err(Debug))]
-    pub async fn insert_banned_sticker(
-        &self,
-        clip_vector: Vec<f32>,
-        file_hash: StickerFileId,
-    ) -> Result<(), VectorDatabaseError> {
-        let id = file_hash_to_uuid(&file_hash);
-        let payload: Payload = json!( { "file_hash": file_hash, })
-            .try_into()
-            .expect("valid conversion");
-        let points = vec![PointStruct::new(
-            id,
-            HashMap::from([("clip".to_string(), clip_vector)]),
-            payload,
-        )];
-        self.client
-            .upsert_points(UpsertPoints {
-                collection_name: BANNED_STICKER_COLLECTION_NAME.to_string(),
-                wait: Some(true),
-                points,
-                ..Default::default()
-            })
-            .await?;
-        Ok(())
-    }
-
     #[tracing::instrument(skip(self), err(Debug))]
     pub async fn delete_stickers(&self, file_ids: Vec<StickerFileId>) -> Result<(), VectorDatabaseError> {
         self.delete_stickers_from_collection(file_ids, STICKER_COLLECTION_NAME)
-            .await
-    }
-
-    #[tracing::instrument(skip(self), err(Debug))]
-    pub async fn delete_banned_stickers(
-        &self,
-        file_ids: Vec<StickerFileId>,
-    ) -> Result<(), VectorDatabaseError> {
-        self.delete_stickers_from_collection(file_ids, BANNED_STICKER_COLLECTION_NAME)
             .await
     }
 
@@ -351,40 +283,6 @@ impl VectorDatabase {
         Ok(convert_tag_recommend_response(search_result.result))
     }
 
-    #[tracing::instrument(skip(self), err(Debug))]
-    pub async fn get_sticker_clip_vector(
-        &self,
-        file_hash: StickerFileId,
-    ) -> Result<Option<Vec<f32>>, VectorDatabaseError> {
-        self.get_sticker_clip_vector_from_collection(file_hash, STICKER_COLLECTION_NAME)
-            .await
-    }
-
-    /// panics if invalid
-    fn vectors_options_to_clip_vec(opt: &Option<VectorsOptions>) -> Vec<f32> {
-        match opt {
-            Some(options) => match options.clone() {
-                qdrant_client::qdrant::vectors_output::VectorsOptions::Vector(v) => {
-                    todo!()
-                }
-                qdrant_client::qdrant::vectors_output::VectorsOptions::Vectors(v) => {
-                    let vectors_old = v.vectors["clip"].data.clone();
-                    if !vectors_old.is_empty() {
-                        return vectors_old;
-                    }
-
-                    match v.vectors["clip"].clone().into_vector() {
-                            qdrant_client::qdrant::vector_output::Vector::Dense(dense_vector) => {
-                                assert!(dense_vector.data.len() > 0);
-                                dense_vector.data
-                            }
-                            _ => todo!(),
-                    }
-                }
-            },
-            None => todo!(),
-        }
-    }
     
     /// panics if invalid
     fn vector_into_f32_vec(v: Vector) -> Vec<f32> {
@@ -395,41 +293,6 @@ impl VectorDatabase {
                 }
                 _ => todo!(),
         }
-    }
-
-    async fn get_sticker_clip_vector_from_collection(
-        &self,
-        file_hash: StickerFileId,
-        collection_name: &str,
-    ) -> Result<Option<Vec<f32>>, VectorDatabaseError> {
-        let point_uuid = file_hash_to_uuid(&file_hash).into();
-        let search_result = self
-            .client
-            .get_points(GetPoints {
-                collection_name: collection_name.to_string(),
-                ids: vec![point_uuid],
-                with_vectors: Some(true.into()),
-                with_payload: Some(false.into()),
-                ..Default::default()
-            })
-            .await
-            .empty_on_timeout()
-            .convert_to_sensible_error()?;
-        let Some(search_result) = search_result else {
-            return Ok(None);
-        };
-
-        let Some(result) = search_result.result.first() else {
-            tracing::info!("retrieved points are empty");
-            return Ok(None);
-        };
-        let clip_vector = result
-            .vectors
-            .clone()
-            .map(|v| Self::vectors_options_to_clip_vec(&v.vectors_options))
-            .unwrap();
-
-        Ok(Some(clip_vector))
     }
 
     #[tracing::instrument(skip(self), err(Debug))]
@@ -445,23 +308,6 @@ impl VectorDatabase {
             limit,
             offset,
             STICKER_COLLECTION_NAME,
-            score_threshold,
-        )
-        .await
-    }
-
-    #[tracing::instrument(skip(self), err(Debug))]
-    pub async fn find_banned_stickers_given_vector(
-        &self,
-        clip_vector: Vec<f32>,
-        limit: u64,
-        score_threshold: Option<f32>,
-    ) -> Result<Vec<StickerMatch>, VectorDatabaseError> {
-        self.find_stickers_given_vector_using_collection(
-            clip_vector,
-            limit,
-            0,
-            BANNED_STICKER_COLLECTION_NAME,
             score_threshold,
         )
         .await
@@ -537,45 +383,6 @@ impl VectorDatabase {
             .map(|search_result| convert_sticker_recommend_response(search_result.result)))
     }
 
-    #[tracing::instrument(skip(self), err(Debug))]
-    pub async fn find_missing_stickers(
-        &self,
-        file_hashes: Vec<StickerFileId>,
-    ) -> Result<Vec<StickerFileId>, VectorDatabaseError> {
-        let point_uuids: Vec<PointId> = file_hashes
-            .iter()
-            .map(|hash| file_hash_to_uuid(&hash).into())
-            .collect_vec();
-        let search_result = self
-            .client
-            .get_points(GetPoints {
-                collection_name: STICKER_COLLECTION_NAME.to_string(),
-                ids: point_uuids.clone(),
-                with_vectors: Some(false.into()),
-                with_payload: Some(false.into()),
-                ..Default::default()
-            })
-            .await?;
-        let zipped = file_hashes
-            .into_iter()
-            .zip(point_uuids.into_iter())
-            .collect_vec();
-        let points = search_result
-            .result
-            .into_iter()
-            .flat_map(|point| point.id)
-            .collect_vec();
-
-        let missing = zipped
-            .into_iter()
-            .filter(|(hash, uuid)| !points.contains(uuid))
-            .map(|(hash, _)| hash)
-            .collect_vec();
-        // TODO: test the "missing" logic in an unit test
-
-        Ok(missing)
-        // convert_tag_recommend_response(search_result.result)
-    }
 }
 
 #[derive(Debug, Clone)]

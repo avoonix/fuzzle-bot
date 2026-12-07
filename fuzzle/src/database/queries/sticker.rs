@@ -8,7 +8,7 @@ use tracing::warn;
 
 use crate::{
     database::{
-        BanReason, BannedSticker, MergeStatus, Order, Sticker, StickerFile, StickerIdStickerFileId, StickerSet, StickerType, StickerUser, min_max, sql_query
+        BanReason, BannedSticker, Order, Sticker, StickerFile, StickerIdStickerFileId, StickerSet, StickerType, StickerUser, min_max, sql_query
     },
     util::{Emoji, StickerFileId, StickerId, StickerSetId},
 };
@@ -530,18 +530,19 @@ impl Database {
         &self,
         file_id_a: &str,
         file_id_b: &str,
-        status: MergeStatus,
+        method: &str,
     ) -> Result<(), DatabaseError> {
         let file_id_a = file_id_a.to_string();
         let file_id_b = file_id_b.to_string();
+        let method = method.to_string();
         self
             .exec(move |conn| {
         let (smaller, bigger) = min_max(file_id_a, file_id_b);
         insert_into(potentially_similar_file::table)
-            .values((potentially_similar_file::file_id_a.eq(smaller), potentially_similar_file::file_id_b.eq(bigger), potentially_similar_file::status.eq(status)))
+            .values((potentially_similar_file::file_id_a.eq(smaller), potentially_similar_file::file_id_b.eq(bigger), potentially_similar_file::method.eq(&method)))
             .on_conflict((potentially_similar_file::file_id_a, potentially_similar_file::file_id_b))
             .do_update()
-            .set(potentially_similar_file::status.eq(status))
+            .set(potentially_similar_file::method.eq(&method))
             .execute(conn)?;
         Ok(())
             })
@@ -552,18 +553,20 @@ impl Database {
     pub async fn get_all_merge_candidate_file_ids(
         &self,
         file_id: &StickerFileId,
+        method: &str,
     ) -> Result<Vec<StickerFileId>, DatabaseError> {
         let file_id = file_id.to_string();
+        let method = method.to_string();
         self
             .exec(move |conn| {
         Ok(potentially_similar_file::table
             .select(potentially_similar_file::file_id_a)
             .distinct()
-            .filter(potentially_similar_file::file_id_b.eq(&file_id))
+            .filter(potentially_similar_file::file_id_b.eq(&file_id).and(potentially_similar_file::method.eq(&method)))
             .union(potentially_similar_file::table
                 .select(potentially_similar_file::file_id_b)
                 .distinct()
-                .filter(potentially_similar_file::file_id_a.eq(&file_id)))
+                .filter(potentially_similar_file::file_id_a.eq(&file_id).and(potentially_similar_file::method.eq(&method))))
             .load(conn)?)
             })
             .await

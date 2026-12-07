@@ -30,14 +30,12 @@ const kind = ref('')
 const modelVotes = ref(true)
 const sureNo = ref(true)
 const minVotes = ref(2)
-const classifier = ref(true)
 const tag = ref('')
 const url = computed(() => {
   const params = new URLSearchParams({
     model_votes: String(modelVotes.value),
     sure_no: String(sureNo.value),
     min_votes: String(minVotes.value),
-    classifier: String(classifier.value),
     tag: tag.value.trim(),
   })
   if (kind.value) params.set('kind', kind.value)
@@ -54,7 +52,6 @@ const percent = (value?: number) => (value === undefined || value === null ? 'â€
       <v-checkbox v-model="modelVotes" label="model votes" density="compact" hide-details />
       <v-checkbox v-model="sureNo" label="sure no" density="compact" hide-details />
       <v-select v-model="minVotes" :items="[1, 2]" label="n" density="compact" hide-details style="max-width: 80px" />
-      <v-checkbox v-model="classifier" label="classifier" density="compact" hide-details />
       <v-select v-model="kind" :items="kinds" label="Show" density="compact" hide-details style="max-width: 320px" />
       <v-text-field v-model="tag" label="tag" density="compact" hide-details style="max-width: 200px" />
       <v-btn @click="execute()">other stickers</v-btn>

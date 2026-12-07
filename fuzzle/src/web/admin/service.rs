@@ -133,14 +133,13 @@ struct PreviewQuery {
     model_votes: bool,
     sure_no: bool,
     min_votes: i64,
-    classifier: bool,
     tag: Option<String>,
 }
 
 #[actix_web::get("/api/model-preview")]
 #[tracing::instrument(skip(data))]
 async fn model_preview(data: Data<AppState>, Query(query): Query<PreviewQuery>) -> actix_web::Result<impl Responder> {
-    let settings = PreviewSettings { model_votes: query.model_votes, sure_no: query.sure_no, min_votes: query.min_votes, classifier: query.classifier };
+    let settings = PreviewSettings { model_votes: query.model_votes, sure_no: query.sure_no, min_votes: query.min_votes };
     Ok(Json(data.services.import.model_preview(query.kind, settings, query.tag.filter(|tag| !tag.is_empty())).await?))
 }
 

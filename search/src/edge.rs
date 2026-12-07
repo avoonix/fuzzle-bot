@@ -1,7 +1,10 @@
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Instant,
 };
 
@@ -110,6 +113,7 @@ pub struct Edge {
     banned: EdgeShard,
     created: bool,
     writes: Mutex<()>,
+    similar_ready: AtomicBool,
 }
 
 const NEWEST_FIELD: &str = "newest";
@@ -123,7 +127,7 @@ impl Edge {
         let keyword = || PayloadSchemaParams::Keyword(KeywordIndexParamsBuilder::new().build());
         let ordered = || PayloadSchemaParams::Integer(IntegerIndexParamsBuilder::new().lookup(false).range(true).build());
         let boolean = || serde_json::from_value::<PayloadSchemaParams>(json!({ "type": "bool" })).unwrap_or_else(|_| unreachable!("a valid bool index"));
-        Ok(Self {
+        let edge = Self {
             stickers: open_shard(
                 &dir.join(Collection::Stickers.name()),
                 true,
@@ -133,7 +137,10 @@ impl Edge {
             banned: open_shard(&dir.join(Collection::Banned.name()), true, vec![])?,
             created,
             writes: Mutex::new(()),
-        })
+            similar_ready: AtomicBool::new(false),
+        };
+        edge.refresh_similar_ready()?;
+        Ok(edge)
     }
 
     #[must_use]
@@ -303,9 +310,15 @@ impl Edge {
         }
     }
 
-    pub fn similar_ready(&self) -> Result<bool, EdgeError> {
-        let info = self.stickers.info()?;
-        Ok(info.points_count.saturating_sub(info.indexed_vectors_count) <= MAX_UNINDEXED_FOR_SIMILAR)
+    pub fn similar_ready(&self) -> bool {
+        self.similar_ready.load(Ordering::Relaxed)
+    }
+
+    pub fn refresh_similar_ready(&self) -> Result<(), EdgeError> {
+        let with_vector = self.stickers.count(CountRequest { filter: Some(Filter::new_must(has_vector(SIMILARITY_PREVIEW.id))), exact: true })?;
+        let ready = with_vector.saturating_sub(self.stickers.info()?.indexed_vectors_count) <= MAX_UNINDEXED_FOR_SIMILAR;
+        self.similar_ready.store(ready, Ordering::Relaxed);
+        Ok(())
     }
 
     pub fn search(&self, query: &StickerQuery) -> Result<Vec<String>, EdgeError> {

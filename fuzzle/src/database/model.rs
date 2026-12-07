@@ -209,14 +209,6 @@ impl_json!(ModerationTaskDetails);
 impl_json!(StringVec);
 impl_json!(DialogState);
 
-#[derive(PartialEq, Debug, Copy, Clone, Primitive, AsExpression)]
-#[diesel(sql_type = diesel::sql_types::BigInt)]
-pub enum MergeStatus {
-    Queued = 0,
-    Merged = 1,
-    NotMerged = 2,
-}
-
 #[derive(PartialEq, Debug, Copy, Clone, Primitive, AsExpression, FromSqlRow)]
 #[diesel(sql_type = diesel::sql_types::BigInt)]
 pub enum StickerType {
@@ -272,7 +264,6 @@ macro_rules! impl_enum {
     };
 }
 
-impl_enum!(MergeStatus);
 impl_enum!(StickerType);
 impl_enum!(Category);
 impl_enum!(ModerationTaskStatus);
