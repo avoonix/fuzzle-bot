@@ -19,12 +19,7 @@ pub struct Tags {
     pub implications: Vec<(String, String)>,
 }
 
-pub fn filter(
-    tags: Vec<TagRow>,
-    aliases: Vec<AliasRow>,
-    implications: Vec<ImplicationRow>,
-    cutoff: &Cutoff,
-) -> Tags {
+pub fn filter(tags: Vec<TagRow>, aliases: Vec<AliasRow>, implications: Vec<ImplicationRow>, cutoff: &Cutoff) -> Tags {
     let tags: Vec<TagRow> = tags
         .into_iter()
         .filter(|t| {

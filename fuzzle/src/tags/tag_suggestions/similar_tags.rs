@@ -1,18 +1,9 @@
-use std::{collections::HashMap, sync::Arc};
+use crate::{background_tasks::TagManagerService, bot::InternalError, qdrant::VectorDatabase};
 
-use itertools::Itertools;
+use super::{ScoredTagSuggestion, image_tag_similarity::convert_vectordb_recommended_tags_to_suggestions};
 
-use crate::{
-    background_tasks::TagManagerService, bot::InternalError, database::Database, qdrant::VectorDatabase,
-};
-
-use super::{
-    image_tag_similarity::convert_vectordb_recommended_tags_to_suggestions, ScoredTagSuggestion,
-};
-
-#[tracing::instrument(skip(database, vector_db, tag_manager))]
+#[tracing::instrument(skip(vector_db, tag_manager))]
 pub async fn suggest_similar_tags(
-    database: &Database,
     vector_db: &VectorDatabase,
     tag_manager: TagManagerService,
     tags: &[String],

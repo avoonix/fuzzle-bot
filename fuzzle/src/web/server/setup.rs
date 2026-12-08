@@ -1,12 +1,14 @@
 use std::sync::Arc;
 
-use actix_files::Files;
-use actix_web::{web::route, middleware, web, App, HttpServer};
 use crate::services::Services;
 use crate::web::shared::AppState;
+use actix_web::{App, HttpServer, middleware, web, web::route};
 
 use crate::{
-    background_tasks::{TagManagerService, LiftService}, database::Database, qdrant::VectorDatabase, web::server::page, Config
+    Config,
+    background_tasks::{LiftService, TagManagerService},
+    database::Database,
+    web::server::page,
 };
 
 use super::service;
@@ -17,7 +19,6 @@ pub fn setup_public_server(
     tag_manager: TagManagerService,
     lift_service: LiftService,
     // tag_worker: TagWorker,
-    vector_db: VectorDatabase,
     services: Services<env::RealEnv>,
 ) {
     tokio::spawn(async move {
@@ -32,7 +33,6 @@ pub fn setup_public_server(
                     tag_manager: tag_manager.clone(),
                     lift_service: lift_service.clone(),
                     // tag_worker: tag_worker.clone(),
-                    vector_db: vector_db.clone(),
                     services: services.clone(),
                 }))
                 // .service(Files::new("/pkg", format!("{site_root}/pkg")))

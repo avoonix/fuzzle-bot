@@ -22,7 +22,7 @@ pub use update::*;
 const RETRIES: usize = 3;
 
 #[derive(Debug, thiserror::Error)]
-pub enum Error {
+pub enum TelegramError {
     #[error(transparent)]
     Transport(#[from] TransportError),
     #[error("invalid response to {method}: {source}")]
@@ -31,17 +31,14 @@ pub enum Error {
         source: serde_json::Error,
     },
     #[error("{method} failed: {description}")]
-    Api {
-        method: &'static str,
-        description: String,
-    },
+    Api { method: &'static str, description: String },
     #[error("file download answered {0}")]
     Download(u16),
     #[error("{method} failed: request too large")]
     TooLarge { method: &'static str },
 }
 
-impl Error {
+impl TelegramError {
     pub fn is_query_too_old(&self) -> bool {
         matches!(self, Self::Api { description, .. } if description.starts_with("Bad Request: query is too old"))
     }
@@ -100,6 +97,10 @@ pub struct Client<E: Env> {
 }
 
 impl<E: Env> Client<E> {
+    pub const fn env(&self) -> &E {
+        &self.env
+    }
+
     pub fn new(env: E, api_url: &str, token: &str) -> Self {
         Self {
             env,
@@ -109,12 +110,16 @@ impl<E: Env> Client<E> {
         }
     }
 
-    pub async fn call<M: Method>(&self, method: &M) -> Result<M::Response, Error> {
-        let json_error = |source| Error::Json { method: M::NAME, source };
+    pub async fn call<M: Method>(&self, method: &M) -> Result<M::Response, TelegramError> {
+        let json_error = |source| TelegramError::Json { method: M::NAME, source };
         let body = self.body(method).map_err(json_error)?;
         if let Some(chat) = method.limited_chat() {
             let now = self.env.clock().now();
-            let at = self.limiter.lock().unwrap_or_else(std::sync::PoisonError::into_inner).reserve(chat, now);
+            let at = self
+                .limiter
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .reserve(chat, now);
             if let Ok(wait) = (at - now).to_std()
                 && !wait.is_zero()
             {
@@ -130,7 +135,7 @@ impl<E: Env> Client<E> {
             };
             let response = self.env.transport().send(request).await?;
             if response.status == 413 {
-                return Err(Error::TooLarge { method: M::NAME });
+                return Err(TelegramError::TooLarge { method: M::NAME });
             }
             let response: ApiResponse<M::Response> = serde_json::from_slice(&response.body).map_err(json_error)?;
             if response.ok
@@ -144,7 +149,7 @@ impl<E: Env> Client<E> {
                     self.env.clock().sleep(Duration::from_secs(seconds)).await;
                 }
                 _ => {
-                    return Err(Error::Api {
+                    return Err(TelegramError::Api {
                         method: M::NAME,
                         description: response.description.unwrap_or_default(),
                     });
@@ -161,9 +166,18 @@ impl<E: Env> Client<E> {
         let mut bytes = vec![];
         for (name, value) in serde_json::to_value(method)?.as_object().into_iter().flatten() {
             let value = value.as_str().map_or_else(|| value.to_string(), str::to_owned);
-            bytes.extend(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n").as_bytes());
+            bytes.extend(
+                format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n")
+                    .as_bytes(),
+            );
         }
-        bytes.extend(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"document\"; filename=\"{}\"\r\n\r\n", file.name).as_bytes());
+        bytes.extend(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"document\"; filename=\"{}\"\r\n\r\n",
+                file.name
+            )
+            .as_bytes(),
+        );
         bytes.extend(&file.bytes);
         bytes.extend(format!("\r\n--{boundary}--\r\n").as_bytes());
         Ok(Body {
@@ -172,10 +186,14 @@ impl<E: Env> Client<E> {
         })
     }
 
-    pub async fn download(&self, file_path: &str) -> Result<Bytes, Error> {
-        let response = self.env.transport().send(Request::get(format!("{}/{file_path}", self.file_url))).await?;
+    pub async fn download(&self, file_path: &str) -> Result<Bytes, TelegramError> {
+        let response = self
+            .env
+            .transport()
+            .send(Request::get(format!("{}/{file_path}", self.file_url)))
+            .await?;
         if response.status != 200 {
-            return Err(Error::Download(response.status));
+            return Err(TelegramError::Download(response.status));
         }
         Ok(response.body)
     }
@@ -184,11 +202,11 @@ impl<E: Env> Client<E> {
         self.prepare(GetStickerSet { name: name.into() })
     }
 
-    pub fn get_file(&self, file_id: TelegramFileId) -> Call<'_, E, GetFile> {
+    pub const fn get_file(&self, file_id: TelegramFileId) -> Call<'_, E, GetFile> {
         self.prepare(GetFile { file_id })
     }
 
-    pub fn get_updates(&self, offset: i64, timeout: u32) -> Call<'_, E, GetUpdates> {
+    pub const fn get_updates(&self, offset: i64, timeout: u32) -> Call<'_, E, GetUpdates> {
         self.prepare(GetUpdates {
             offset,
             timeout,
@@ -196,7 +214,7 @@ impl<E: Env> Client<E> {
         })
     }
 
-    pub fn delete_webhook(&self) -> Call<'_, E, DeleteWebhook> {
+    pub const fn delete_webhook(&self) -> Call<'_, E, DeleteWebhook> {
         self.prepare(DeleteWebhook {})
     }
 
@@ -210,7 +228,12 @@ impl<E: Env> Client<E> {
         })
     }
 
-    pub fn send_message_draft(&self, chat_id: ChatId, draft_id: i64, text: impl Into<String>) -> Call<'_, E, SendMessageDraft> {
+    pub fn send_message_draft(
+        &self,
+        chat_id: ChatId,
+        draft_id: i64,
+        text: impl Into<String>,
+    ) -> Call<'_, E, SendMessageDraft> {
         self.prepare(SendMessageDraft {
             chat_id,
             draft_id,
@@ -219,7 +242,12 @@ impl<E: Env> Client<E> {
         })
     }
 
-    pub fn send_document(&self, chat_id: ChatId, document: InputFile, caption: Option<String>) -> Call<'_, E, SendDocument> {
+    pub const fn send_document(
+        &self,
+        chat_id: ChatId,
+        document: InputFile,
+        caption: Option<String>,
+    ) -> Call<'_, E, SendDocument> {
         self.prepare(SendDocument {
             chat_id,
             document,
@@ -237,7 +265,12 @@ impl<E: Env> Client<E> {
         })
     }
 
-    pub fn edit_message_text(&self, chat_id: ChatId, message_id: MessageId, text: impl Into<String>) -> Call<'_, E, EditMessageText> {
+    pub fn edit_message_text(
+        &self,
+        chat_id: ChatId,
+        message_id: MessageId,
+        text: impl Into<String>,
+    ) -> Call<'_, E, EditMessageText> {
         self.prepare(EditMessageText {
             chat_id,
             message_id,
@@ -248,12 +281,13 @@ impl<E: Env> Client<E> {
         })
     }
 
-    pub fn edit_message_reply_markup(&self, chat_id: ChatId, message_id: MessageId, reply_markup: InlineKeyboardMarkup) -> Call<'_, E, EditMessageReplyMarkup> {
-        self.prepare(EditMessageReplyMarkup {
-            chat_id,
-            message_id,
-            reply_markup,
-        })
+    pub const fn edit_message_reply_markup(
+        &self,
+        chat_id: ChatId,
+        message_id: MessageId,
+        reply_markup: InlineKeyboardMarkup,
+    ) -> Call<'_, E, EditMessageReplyMarkup> {
+        self.prepare(EditMessageReplyMarkup { chat_id, message_id, reply_markup })
     }
 
     pub fn answer_callback_query(&self, callback_query_id: impl Into<String>) -> Call<'_, E, AnswerCallbackQuery> {
@@ -264,7 +298,11 @@ impl<E: Env> Client<E> {
         })
     }
 
-    pub fn answer_inline_query(&self, inline_query_id: impl Into<String>, results: Vec<InlineQueryResult>) -> Call<'_, E, AnswerInlineQuery> {
+    pub fn answer_inline_query(
+        &self,
+        inline_query_id: impl Into<String>,
+        results: Vec<InlineQueryResult>,
+    ) -> Call<'_, E, AnswerInlineQuery> {
         self.prepare(AnswerInlineQuery {
             inline_query_id: inline_query_id.into(),
             results,
@@ -285,7 +323,13 @@ impl<E: Env> Client<E> {
         })
     }
 
-    pub fn create_new_sticker_set(&self, user_id: UserId, name: impl Into<String>, title: impl Into<String>, sticker: InputSticker) -> Call<'_, E, CreateNewStickerSet> {
+    pub fn create_new_sticker_set(
+        &self,
+        user_id: UserId,
+        name: impl Into<String>,
+        title: impl Into<String>,
+        sticker: InputSticker,
+    ) -> Call<'_, E, CreateNewStickerSet> {
         self.prepare(CreateNewStickerSet {
             user_id,
             name: name.into(),
@@ -294,23 +338,24 @@ impl<E: Env> Client<E> {
         })
     }
 
-    pub fn add_sticker_to_set(&self, user_id: UserId, name: impl Into<String>, sticker: InputSticker) -> Call<'_, E, AddStickerToSet> {
-        self.prepare(AddStickerToSet {
-            user_id,
-            name: name.into(),
-            sticker,
-        })
+    pub fn add_sticker_to_set(
+        &self,
+        user_id: UserId,
+        name: impl Into<String>,
+        sticker: InputSticker,
+    ) -> Call<'_, E, AddStickerToSet> {
+        self.prepare(AddStickerToSet { user_id, name: name.into(), sticker })
     }
 
-    pub fn delete_sticker_from_set(&self, sticker: TelegramFileId) -> Call<'_, E, DeleteStickerFromSet> {
+    pub const fn delete_sticker_from_set(&self, sticker: TelegramFileId) -> Call<'_, E, DeleteStickerFromSet> {
         self.prepare(DeleteStickerFromSet { sticker })
     }
 
-    pub fn set_my_commands(&self, commands: Vec<BotCommand>) -> Call<'_, E, SetMyCommands> {
+    pub const fn set_my_commands(&self, commands: Vec<BotCommand>) -> Call<'_, E, SetMyCommands> {
         self.prepare(SetMyCommands { commands, scope: None })
     }
 
-    pub fn set_chat_menu_button(&self, menu_button: MenuButton) -> Call<'_, E, SetChatMenuButton> {
+    pub const fn set_chat_menu_button(&self, menu_button: MenuButton) -> Call<'_, E, SetChatMenuButton> {
         self.prepare(SetChatMenuButton { menu_button })
     }
 
@@ -331,7 +376,11 @@ impl Limiter {
         let overall = now.max(self.overall);
         self.overall = overall + TimeDelta::milliseconds(1000 / 30);
         let at = overall.max(self.chats.get(&chat).copied().unwrap_or(now));
-        let per_chat = if chat.0 < 0 { TimeDelta::seconds(3) } else { TimeDelta::seconds(1) };
+        let per_chat = if chat.0 < 0 {
+            TimeDelta::seconds(3)
+        } else {
+            TimeDelta::seconds(1)
+        };
         self.chats.insert(chat, at + per_chat);
         at
     }
@@ -343,7 +392,7 @@ pub struct Call<'a, E: Env, M> {
 }
 
 impl<'a, E: Env, M: Method + 'a> IntoFuture for Call<'a, E, M> {
-    type Output = Result<M::Response, Error>;
+    type Output = Result<M::Response, TelegramError>;
     type IntoFuture = Pin<Box<dyn Future<Output = Self::Output> + Send + 'a>>;
 
     fn into_future(self) -> Self::IntoFuture {
@@ -354,15 +403,15 @@ impl<'a, E: Env, M: Method + 'a> IntoFuture for Call<'a, E, M> {
 #[derive(Debug, Default, Serialize)]
 pub struct SendOptions {
     #[serde(skip_serializing_if = "ReplyParameters::is_unset")]
-    reply_parameters: ReplyParameters,
+    pub reply_parameters: ReplyParameters,
     #[serde(skip_serializing_if = "Option::is_none")]
-    disable_notification: Option<bool>,
+    pub disable_notification: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reply_markup: Option<ReplyMarkup>,
 }
 
 #[derive(Debug, Default, Serialize)]
-struct ReplyParameters {
+pub struct ReplyParameters {
     message_id: Option<MessageId>,
     #[serde(skip_serializing_if = "Option::is_none")]
     allow_sending_without_reply: Option<bool>,
@@ -413,9 +462,9 @@ pub struct LinkPreviewOptions {
 pub struct SendMessage {
     pub chat_id: ChatId,
     pub text: String,
-    parse_mode: &'static str,
+    pub parse_mode: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    link_preview_options: Option<LinkPreviewOptions>,
+    pub link_preview_options: Option<LinkPreviewOptions>,
     #[serde(flatten)]
     pub options: SendOptions,
 }
@@ -446,9 +495,9 @@ impl<E: Env> Call<'_, E, SendMessage> {
 #[derive(Debug, Serialize)]
 pub struct SendMessageDraft {
     pub chat_id: ChatId,
-    draft_id: i64,
+    pub draft_id: i64,
     pub text: String,
-    parse_mode: &'static str,
+    pub parse_mode: &'static str,
 }
 
 impl Method for SendMessageDraft {
@@ -469,10 +518,10 @@ pub struct SendDocument {
     #[serde(skip)]
     pub document: InputFile,
     #[serde(skip_serializing_if = "Option::is_none")]
-    caption: Option<String>,
-    parse_mode: &'static str,
+    pub caption: Option<String>,
+    pub parse_mode: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    disable_content_type_detection: Option<bool>,
+    pub disable_content_type_detection: Option<bool>,
 }
 
 impl Method for SendDocument {
@@ -524,9 +573,9 @@ pub struct EditMessageText {
     pub chat_id: ChatId,
     pub message_id: MessageId,
     pub text: String,
-    parse_mode: &'static str,
+    pub parse_mode: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    link_preview_options: Option<LinkPreviewOptions>,
+    pub link_preview_options: Option<LinkPreviewOptions>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reply_markup: Option<InlineKeyboardMarkup>,
 }
@@ -566,9 +615,9 @@ impl Method for EditMessageReplyMarkup {
 pub struct AnswerCallbackQuery {
     pub callback_query_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    text: Option<String>,
+    pub text: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    show_alert: Option<bool>,
+    pub show_alert: Option<bool>,
 }
 
 impl Method for AnswerCallbackQuery {
@@ -601,13 +650,13 @@ pub struct AnswerInlineQuery {
     pub inline_query_id: String,
     pub results: Vec<InlineQueryResult>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    cache_time: Option<u32>,
+    pub cache_time: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    is_personal: Option<bool>,
+    pub is_personal: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    next_offset: Option<String>,
+    pub next_offset: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    button: Option<InlineQueryResultsButton>,
+    pub button: Option<InlineQueryResultsButton>,
 }
 
 impl Method for AnswerInlineQuery {
@@ -682,6 +731,7 @@ impl Method for GetUpdates {
 }
 
 #[derive(Debug, Serialize)]
+#[expect(clippy::empty_structs_with_brackets)] // serializes to {}, a unit struct to null
 pub struct DeleteWebhook {}
 
 impl Method for DeleteWebhook {
@@ -796,7 +846,7 @@ pub enum BotCommandScope {
 pub struct SetMyCommands {
     pub commands: Vec<BotCommand>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    scope: Option<BotCommandScope>,
+    pub scope: Option<BotCommandScope>,
 }
 
 impl Method for SetMyCommands {
@@ -806,7 +856,7 @@ impl Method for SetMyCommands {
 
 impl<E: Env> Call<'_, E, SetMyCommands> {
     #[must_use]
-    pub fn scope(mut self, scope: BotCommandScope) -> Self {
+    pub const fn scope(mut self, scope: BotCommandScope) -> Self {
         self.method.scope = Some(scope);
         self
     }

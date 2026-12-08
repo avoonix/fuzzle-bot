@@ -23,12 +23,22 @@ fn view_direct(votes: &Votes, model: &ModelVotes, user: UserId, min_votes: i64) 
         .into_iter()
         .filter(|tag| own(tag) != Some(-1))
         .collect();
-    view.extend(votes.iter().filter(|((_, voter), vote)| *voter == Some(user) && **vote == 1).map(|((tag, _), _)| tag.clone()));
+    view.extend(
+        votes
+            .iter()
+            .filter(|((_, voter), vote)| *voter == Some(user) && **vote == 1)
+            .map(|((tag, _), _)| tag.clone()),
+    );
     view
 }
 
 fn with_implied(tags: BTreeSet<String>, closure: &Closure) -> BTreeSet<String> {
-    let implied: Vec<String> = tags.iter().flat_map(|tag| closure.get(tag)).flatten().cloned().collect();
+    let implied: Vec<String> = tags
+        .iter()
+        .flat_map(|tag| closure.get(tag))
+        .flatten()
+        .cloned()
+        .collect();
     tags.into_iter().chain(implied).collect()
 }
 
@@ -36,11 +46,25 @@ pub fn public_tags(votes: &Votes, model: &ModelVotes, closure: &Closure, min_vot
     with_implied(public_direct(votes, model, min_votes), closure)
 }
 
-pub fn user_view(votes: &Votes, model: &ModelVotes, closure: &Closure, user: UserId, min_votes: i64) -> BTreeSet<String> {
+pub fn user_view(
+    votes: &Votes,
+    model: &ModelVotes,
+    closure: &Closure,
+    user: UserId,
+    min_votes: i64,
+) -> BTreeSet<String> {
     with_implied(view_direct(votes, model, user, min_votes), closure)
 }
 
-pub fn vote(votes: &mut Votes, model: &ModelVotes, closure: &Closure, user: UserId, min_votes: i64, tag: &str, add: bool) {
+pub fn vote(
+    votes: &mut Votes,
+    model: &ModelVotes,
+    closure: &Closure,
+    user: UserId,
+    min_votes: i64,
+    tag: &str,
+    add: bool,
+) {
     let key = |tag: &str| (tag.to_owned(), Some(user));
     let implies = |by: &String| by == tag || closure.get(by).is_some_and(|implied| implied.contains(tag));
     if add {
@@ -79,18 +103,24 @@ mod tests {
     use super::*;
 
     fn closure() -> Closure {
-        [("fox", vec!["canine", "mammal"]), ("wolf", vec!["canine", "mammal"]), ("canine", vec!["mammal"])]
-            .into_iter()
-            .map(|(tag, implied)| (tag.to_owned(), implied.into_iter().map(str::to_owned).collect()))
-            .collect()
+        [
+            ("fox", vec!["canine", "mammal"]),
+            ("wolf", vec!["canine", "mammal"]),
+            ("canine", vec!["mammal"]),
+        ]
+        .into_iter()
+        .map(|(tag, implied)| (tag.to_owned(), implied.into_iter().map(str::to_owned).collect()))
+        .collect()
     }
 
     fn votes(list: &[(&str, i64, i64)]) -> Votes {
-        list.iter().map(|(tag, user, vote)| ((tag.to_string(), Some(user_id(*user))), *vote)).collect()
+        list.iter()
+            .map(|(tag, user, vote)| ((tag.to_string(), Some(user_id(*user))), *vote))
+            .collect()
     }
 
     fn user_id(n: i64) -> UserId {
-        UserId::try_from(n).unwrap()
+        UserId::try_from(n).expect("valid user id")
     }
 
     fn set(tags: &[&str]) -> BTreeSet<String> {

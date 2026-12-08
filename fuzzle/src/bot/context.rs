@@ -2,7 +2,14 @@ use env::Env;
 use telegram::UserId;
 
 use super::{BotError, Telegram};
-use crate::{Config, background_tasks::{ TagManagerService, LiftService}, database::{Database, DialogState, User}, qdrant::VectorDatabase, services::Services, util::Required};
+use crate::{
+    Config,
+    background_tasks::{LiftService, TagManagerService},
+    database::{Database, DialogState, User},
+    qdrant::VectorDatabase,
+    services::Services,
+    util::Required,
+};
 use std::sync::Arc;
 
 #[derive(Clone)]
@@ -39,10 +46,7 @@ impl<E: Env> RequestContext<E> {
         self.user.dialog_state.clone().unwrap_or_default()
     }
     pub fn is_continuous_tag_state(&self) -> bool {
-            matches!(self.dialog_state(), DialogState::ContinuousTag { .. })
-    }
-    pub fn is_recommender_state(&self) -> bool {
-            matches!(self.dialog_state(), DialogState::StickerRecommender { .. })
+        matches!(self.dialog_state(), DialogState::ContinuousTag { .. })
     }
     pub async fn with_updated_user(&self) -> Result<Self, BotError> {
         let mut new_context = self.clone();

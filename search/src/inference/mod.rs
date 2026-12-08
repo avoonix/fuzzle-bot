@@ -67,7 +67,10 @@ impl<E: Env> Inference<E> {
 
     #[tracing::instrument(skip(self, image), fields(model = model.id), err(Debug))]
     pub async fn image(&self, model: &EmbeddingModel, image: Bytes) -> Result<Vec<f32>, InferenceError> {
-        let body = Body { content_type: "application/octet-stream".to_owned(), bytes: image };
+        let body = Body {
+            content_type: "application/octet-stream".to_owned(),
+            bytes: image,
+        };
         let response: ImageResponse = self.post(model, "image", body).await?;
         Ok(response.vector)
     }
@@ -80,10 +83,18 @@ impl<E: Env> Inference<E> {
     }
 
     pub async fn text(&self, model: &EmbeddingModel, text: String) -> Result<Vec<f32>, InferenceError> {
-        self.texts(model, &[text]).await?.pop().ok_or(InferenceError::Status(200))
+        self.texts(model, &[text])
+            .await?
+            .pop()
+            .ok_or(InferenceError::Status(200))
     }
 
-    async fn post<T: serde::de::DeserializeOwned>(&self, model: &EmbeddingModel, kind: &'static str, body: Body) -> Result<T, InferenceError> {
+    async fn post<T: serde::de::DeserializeOwned>(
+        &self,
+        model: &EmbeddingModel,
+        kind: &'static str,
+        body: Body,
+    ) -> Result<T, InferenceError> {
         let url = self.url.as_ref().ok_or(InferenceError::NotConfigured)?;
         let request = Request {
             headers: (self.trace_headers)(),
@@ -110,4 +121,3 @@ impl<E: Env> Inference<E> {
         result
     }
 }
-

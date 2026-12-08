@@ -1,21 +1,20 @@
-use std::{collections::HashMap, sync::Arc};
+use std::collections::HashMap;
 
 use crate::{
     background_tasks::TagManagerService,
     bot::InternalError,
     callback::CallbackData,
     database::{
-        ModerationTaskStatus, Sticker, StickerChange, Tag, TagCreator, UserSettings, UserStats,
-        UserStickerStat,
+        ModerationTaskStatus, Sticker, StickerChange, Tag, TagCreator, UserSettings, UserStats, UserStickerStat,
     },
     inline::{InlineQueryData, SetOperation, TagKind},
-    tags::{self, Category, Characters, all_count_tags, all_rating_tags, character_count, rating},
+    tags::{self, Category, all_count_tags, all_rating_tags, character_count, rating},
     util::{Emoji, StickerId, StickerSetId, format_relative_time},
 };
 use chrono::NaiveDateTime;
 use itertools::Itertools;
-use telegram::{InlineKeyboardButton, InlineKeyboardMarkup};
 use telegram::{ChatId, UserId};
+use telegram::{InlineKeyboardButton, InlineKeyboardMarkup};
 use url::Url;
 
 use super::PrivacyPolicy;
@@ -27,19 +26,19 @@ pub fn shown_suggestions(current_tags: &[String], suggested_tags: &[String]) -> 
     let count = current_tags.iter().any(|tag| character_count(tag).is_some());
     let rated = current_tags.iter().any(|tag| rating(tag).is_some());
     if !count || !rated {
-        return (if count { vec![] } else { all_count_tags() }).into_iter().chain(if rated { vec![] } else { all_rating_tags() }).collect();
+        return (if count { vec![] } else { all_count_tags() })
+            .into_iter()
+            .chain(if rated { vec![] } else { all_rating_tags() })
+            .collect();
     }
     suggested_tags
         .iter()
-        .filter(|tag| {
-            character_count(tag).is_none() && tags::rating(tag).is_none() && !current_tags.contains(tag)
-        })
+        .filter(|tag| character_count(tag).is_none() && tags::rating(tag).is_none() && !current_tags.contains(tag))
         .cloned()
         .collect()
 }
 
 impl Keyboard {
-    #[must_use]
     pub fn tagging(
         current_tags: &[String],
         public_tags: &[String],
@@ -58,42 +57,26 @@ impl Keyboard {
             .next();
         let rating = current_tags.iter().find_map(|tag| rating(tag));
 
-        let (_rating, count) = match (rating, count) {
-            (Some(rating), Some(count)) => {
-                // button_layout.push(vec![rating.to_string(), count.to_string()]);
-                (rating, count)
-            }
-            _ => {
-                button_layout.push(count.map_or_else(
-                    || {
-                        all_count_tags()
-                            .iter()
-                            .map(std::string::ToString::to_string)
-                            .collect()
-                    },
-                    |count| vec![count.to_string()],
-                ));
-                button_layout.push(rating.map_or_else(
-                    || {
-                        all_rating_tags()
-                            .iter()
-                            .map(std::string::ToString::to_string)
-                            .collect()
-                    },
-                    |rating| vec![rating.to_string()],
-                ));
-                return Ok(InlineKeyboardMarkup::new(add_sticker_main_menu(
+        if rating.is_none() || count.is_none() {
+            button_layout.push(count.map_or_else(
+                || all_count_tags().iter().map(std::string::ToString::to_string).collect(),
+                |count| vec![count.to_string()],
+            ));
+            button_layout.push(rating.map_or_else(
+                || all_rating_tags().iter().map(std::string::ToString::to_string).collect(),
+                |rating| vec![rating.to_string()],
+            ));
+            return Ok(InlineKeyboardMarkup::new(add_sticker_main_menu(
+                sticker_unique_id,
+                button_layout_to_keyboard_layout(
+                    button_layout,
+                    current_tags,
+                    public_tags,
                     sticker_unique_id,
-                    button_layout_to_keyboard_layout(
-                        button_layout,
-                        current_tags,
-                        public_tags,
-                        sticker_unique_id,
-                        tag_manager,
-                    )?,
-                )));
-            }
-        };
+                    tag_manager,
+                )?,
+            )));
+        }
 
         let present_tags = current_tags
             .iter()
@@ -127,11 +110,11 @@ impl Keyboard {
         //     button_layout.push(tags.collect());
         // }
         for tag in suggested_tags.into_iter() {
-            if let Some(last) = button_layout.last_mut() {
-                if can_insert_tag_in_column(last.as_slice(), &tag, 0) {
-                    last.push(tag);
-                    continue;
-                }
+            if let Some(last) = button_layout.last_mut()
+                && can_insert_tag_in_column(last.as_slice(), &tag, 0)
+            {
+                last.push(tag);
+                continue;
             }
 
             button_layout.push(vec![tag]);
@@ -139,23 +122,14 @@ impl Keyboard {
 
         let mut keyboard = add_sticker_main_menu(
             sticker_unique_id,
-            button_layout_to_keyboard_layout(
-                button_layout,
-                current_tags,
-                public_tags,
-                sticker_unique_id,
-                tag_manager,
-            )?,
+            button_layout_to_keyboard_layout(button_layout, current_tags, public_tags, sticker_unique_id, tag_manager)?,
         );
-        keyboard.push(vec![
-            InlineKeyboardButton::switch_inline_query_current_chat(
-                "Add more tags to this sticker",
-                InlineQueryData::empty_sticker_query(sticker_unique_id.clone()).to_string(),
-            ),
-        ]);
+        keyboard.push(vec![InlineKeyboardButton::switch_inline_query_current_chat(
+            "Add more tags to this sticker",
+            InlineQueryData::empty_sticker_query(sticker_unique_id.clone()).to_string(),
+        )]);
 
-        let show_lock_buttons =
-            tagging_locked || current_tags.contains(&"meta_sticker".to_string());
+        let show_lock_buttons = tagging_locked || current_tags.contains(&"meta_sticker".to_string());
 
         if show_lock_buttons {
             keyboard.push(vec![if tagging_locked {
@@ -197,36 +171,29 @@ impl Keyboard {
     pub fn blacklist(current_blacklist: &[String]) -> InlineKeyboardMarkup {
         let mut keyboard: Vec<Vec<InlineKeyboardButton>> = vec![];
 
-        keyboard.push(vec![InlineKeyboardButton::callback(
-            "🔙 Settings",
-            CallbackData::Settings,
-        )]);
+        keyboard.push(vec![InlineKeyboardButton::callback("🔙 Settings", CallbackData::Settings)]);
 
         for tag in current_blacklist {
             keyboard.push(vec![InlineKeyboardButton::callback(
                 format!("Remove \"{tag}\""),
-                CallbackData::RemoveBlacklistedTag(tag.to_string()),
+                CallbackData::RemoveBlacklistedTag(tag.clone()),
             )]);
         }
 
-        keyboard.push(vec![
-            InlineKeyboardButton::switch_inline_query_current_chat(
-                "Add tag",
-                InlineQueryData::blacklist_query(vec![]).to_string(),
-            ),
-        ]);
+        keyboard.push(vec![InlineKeyboardButton::switch_inline_query_current_chat(
+            "Add tag",
+            InlineQueryData::blacklist_query(vec![]).to_string(),
+        )]);
 
         InlineKeyboardMarkup::new(keyboard)
     }
 
     #[must_use]
     pub fn tag_creator_initial() -> InlineKeyboardMarkup {
-        InlineKeyboardMarkup::new(vec![vec![
-            InlineKeyboardButton::switch_inline_query_current_chat(
-                format!("Name input"),
-                InlineQueryData::tag_creator("".to_string(), TagKind::Main),
-            ),
-        ]])
+        InlineKeyboardMarkup::new(vec![vec![InlineKeyboardButton::switch_inline_query_current_chat(
+            "Name input".to_string(),
+            InlineQueryData::tag_creator("".to_string(), TagKind::Main),
+        )]])
     }
 
     fn moderation_task_common(
@@ -268,26 +235,20 @@ impl Keyboard {
     ) -> InlineKeyboardMarkup {
         // todo! add useful buttons to approve (+undo if already exists)
         InlineKeyboardMarkup::new(
-            vec![
+            [
                 vec![Self::moderation_task_common(status, creator_id, task_id)],
-                if let Some(user_username) = user_username {
+                user_username.map_or_else(std::vec::Vec::new, |user_username| {
                     vec![vec![InlineKeyboardButton::url(
                         format!("@{user_username}"),
-                        Url::parse(format!("https://t.me/{}", user_username).as_str())
-                            .expect("url to be valid"),
+                        Url::parse(format!("https://t.me/{}", user_username).as_str()).expect("url to be valid"),
                     )]]
-                } else {
-                    vec![]
-                },
-                if let Some(channel_username) = channel_username {
+                }),
+                channel_username.map_or_else(std::vec::Vec::new, |channel_username| {
                     vec![vec![InlineKeyboardButton::url(
                         format!("@{channel_username}"),
-                        Url::parse(format!("https://t.me/{}", channel_username).as_str())
-                            .expect("url to be valid"),
+                        Url::parse(format!("https://t.me/{}", channel_username).as_str()).expect("url to be valid"),
                     )]]
-                } else {
-                    vec![]
-                },
+                }),
                 vec![vec![
                     InlineKeyboardButton::callback(
                         "Approve Tag",
@@ -309,7 +270,6 @@ impl Keyboard {
         )
     }
 
-    #[must_use]
     pub fn report_sticker_set_task(
         status: ModerationTaskStatus,
         creator_id: UserId,
@@ -337,50 +297,14 @@ impl Keyboard {
     }
 
     #[must_use]
-    pub fn review_new_sets_task(
-        status: ModerationTaskStatus,
-        creator_id: UserId,
-        task_id: i64,
-        added_sets: &[StickerSetId],
-        indexed_sets: &[StickerSetId],
-    ) -> Result<InlineKeyboardMarkup, InternalError> {
-        let mut markup = InlineKeyboardMarkup::new(vec![Self::moderation_task_common(
-            status, creator_id, task_id,
-        )]);
-
-        for set_name in added_sets {
-            markup = markup.append_row(vec![
-                set_button(set_name)?,
-                if set_name.len() < 50 {
-                    if indexed_sets.contains(set_name) {
-                        InlineKeyboardButton::callback(
-                            format!("Ban {}", set_name),
-                            CallbackData::change_set_status(set_name.clone(), true, task_id),
-                        )
-                    } else {
-                        InlineKeyboardButton::callback(
-                            format!("Unban {}", set_name),
-                            CallbackData::change_set_status(set_name.clone(), false, task_id),
-                        )
-                    }
-                } else {
-                    set_button(set_name)? // TODO: set name too long, use ids?
-                },
-            ]);
-        }
-
-        Ok(markup)
-    }
-
-    #[must_use]
     pub fn tag_creator(state: &TagCreator) -> InlineKeyboardMarkup {
         let mut markup = InlineKeyboardMarkup::new(vec![vec![
             InlineKeyboardButton::switch_inline_query_current_chat(
-                format!("Change tag name"),
-                InlineQueryData::tag_creator(state.tag_id.to_string(), TagKind::Main),
+                "Change tag name".to_string(),
+                InlineQueryData::tag_creator(state.tag_id.clone(), TagKind::Main),
             ),
             InlineKeyboardButton::switch_inline_query_current_chat(
-                format!("Add alias"),
+                "Add alias".to_string(),
                 InlineQueryData::tag_creator("".to_string(), TagKind::Alias),
             ),
         ]]);
@@ -396,34 +320,29 @@ impl Keyboard {
                 CallbackData::RemoveLinkedUser,
             )]);
         } else {
-            markup = markup.append_row(vec![InlineKeyboardButton::callback(
-                "Link yourself",
-                CallbackData::LinkSelf,
-            )]);
+            markup = markup.append_row(vec![InlineKeyboardButton::callback("Link yourself", CallbackData::LinkSelf)]);
         }
         for alias in state.aliases.iter() {
             markup = markup.append_row(vec![InlineKeyboardButton::callback(
-                format!("Remove alias {}", &alias),
-                CallbackData::RemoveAlias(alias.to_string()),
+                format!("Remove alias {}", alias),
+                CallbackData::RemoveAlias(alias.clone()),
             )]);
         }
-        markup = markup.append_row([Category::Artist, Category::Character].into_iter().map(
-            |category| {
-                if state.category == Some(category) {
-                    InlineKeyboardButton::callback(
-                        format!("✅ {}", category.to_human_name()),
-                        CallbackData::SetCategory(None),
-                    )
-                } else {
-                    InlineKeyboardButton::callback(
-                        format!("{}", category.to_human_name()),
-                        CallbackData::SetCategory(Some(category)),
-                    )
-                }
-            },
-        ));
+        markup = markup.append_row([Category::Artist, Category::Character].into_iter().map(|category| {
+            if state.category == Some(category) {
+                InlineKeyboardButton::callback(
+                    format!("✅ {}", category.to_human_name()),
+                    CallbackData::SetCategory(None),
+                )
+            } else {
+                InlineKeyboardButton::callback(
+                    category.to_human_name().to_string(),
+                    CallbackData::SetCategory(Some(category)),
+                )
+            }
+        }));
         markup = markup.append_row(vec![InlineKeyboardButton::callback(
-            format!("Create tag {}", &state.tag_id),
+            format!("Create tag {}", state.tag_id),
             CallbackData::CreateTag,
         )]);
 
@@ -432,23 +351,17 @@ impl Keyboard {
 
     #[must_use]
     pub fn tag_creator_sticker(state: &TagCreator, sticker: &Sticker) -> InlineKeyboardMarkup {
-        InlineKeyboardMarkup::new(vec![vec![
-            if state.example_sticker_id.contains(&sticker.id) {
-                InlineKeyboardButton::callback(
-                    "✅ Use as example",
-                    CallbackData::ToggleExampleSticker {
-                        sticker_id: sticker.id.clone(),
-                    },
-                )
-            } else {
-                InlineKeyboardButton::callback(
-                    "Use as example",
-                    CallbackData::ToggleExampleSticker {
-                        sticker_id: sticker.id.clone(),
-                    },
-                )
-            },
-        ]])
+        InlineKeyboardMarkup::new(vec![vec![if state.example_sticker_id.contains(&sticker.id) {
+            InlineKeyboardButton::callback(
+                "✅ Use as example",
+                CallbackData::ToggleExampleSticker { sticker_id: sticker.id.clone() },
+            )
+        } else {
+            InlineKeyboardButton::callback(
+                "Use as example",
+                CallbackData::ToggleExampleSticker { sticker_id: sticker.id.clone() },
+            )
+        }]])
     }
 
     #[must_use]
@@ -496,12 +409,12 @@ impl Keyboard {
                     InlineQueryData::similar(sticker_id.clone()),
                 ),
                 InlineKeyboardButton::switch_inline_query_current_chat(
-                    format!("🪞 Sets"),
+                    "🪞 Sets".to_string(),
                     InlineQueryData::overlapping_sets(sticker_id.clone()),
                 ),
             ],
             vec![InlineKeyboardButton::switch_inline_query_current_chat(
-                format!("🪄 Recommend"),
+                "🪄 Recommend".to_string(),
                 InlineQueryData::recommendations(),
             )],
         ])
@@ -524,10 +437,10 @@ impl Keyboard {
             )],
         ];
 
-        for tag in add_tags.into_iter().chain(remove_tags) {
+        for tag in add_tags.iter().chain(remove_tags) {
             keyboard.push(vec![InlineKeyboardButton::callback(
                 format!("Remove \"{tag}\" from the list"),
-                CallbackData::RemoveContinuousTag(tag.to_string()),
+                CallbackData::RemoveContinuousTag(tag.clone()),
             )]);
         }
 
@@ -548,8 +461,7 @@ impl Keyboard {
         let keyboard: Vec<Vec<InlineKeyboardButton>> = vec![vec![
             InlineKeyboardButton::switch_inline_query_current_chat(
                 "Add more tags to the set",
-                InlineQueryData::set_operation(set_name.clone(), vec![], SetOperation::Tag)
-                    .to_string(),
+                InlineQueryData::set_operation(set_name.clone(), vec![], SetOperation::Tag).to_string(),
             ),
             InlineKeyboardButton::switch_inline_query_current_chat(
                 "Remove tags from the set",
@@ -579,10 +491,7 @@ impl Keyboard {
                 "What else can you do?",
                 CallbackData::FeatureOverview,
             )],
-            vec![InlineKeyboardButton::switch_inline_query(
-                "Use me in a chat",
-                "",
-            )],
+            vec![InlineKeyboardButton::switch_inline_query("Use me in a chat", "")],
         ];
 
         InlineKeyboardMarkup::new(keyboard)
@@ -590,12 +499,10 @@ impl Keyboard {
 
     #[must_use]
     pub fn emoji_article(emoji: &Emoji) -> InlineKeyboardMarkup {
-        InlineKeyboardMarkup::new(vec![vec![
-            InlineKeyboardButton::switch_inline_query_current_chat(
-                format!("List stickers (ignores blacklist)"),
-                InlineQueryData::search_emoji(vec![], vec![emoji.clone()]),
-            ),
-        ]])
+        InlineKeyboardMarkup::new(vec![vec![InlineKeyboardButton::switch_inline_query_current_chat(
+            "List stickers (ignores blacklist)".to_string(),
+            InlineQueryData::search_emoji(vec![], vec![emoji.clone()]),
+        )]])
     }
 
     #[must_use]
@@ -603,15 +510,15 @@ impl Keyboard {
         InlineKeyboardMarkup::new(vec![
             stat_tabs(StatTab::General),
             vec![InlineKeyboardButton::switch_inline_query_current_chat(
-                format!("All Sets"),
+                "All Sets".to_string(),
                 InlineQueryData::ListAllSets,
             )],
             vec![InlineKeyboardButton::switch_inline_query_current_chat(
-                format!("Stickers with most duplicates"),
+                "Stickers with most duplicates".to_string(),
                 InlineQueryData::most_duplicated_stickers(),
             )],
             vec![InlineKeyboardButton::switch_inline_query_current_chat(
-                format!("Most used emojis"),
+                "Most used emojis".to_string(),
                 InlineQueryData::most_used_emojis(),
             )],
         ])
@@ -642,12 +549,10 @@ impl Keyboard {
     pub fn latest_stickers(changes: Vec<StickerChange>) -> InlineKeyboardMarkup {
         let mut markup = InlineKeyboardMarkup::new(vec![stat_tabs(StatTab::LatestStickers)]);
         for change in changes {
-            markup = markup.append_row(vec![
-                InlineKeyboardButton::switch_inline_query_current_chat(
-                    format!("{}", change.sticker_set_id),
-                    InlineQueryData::set_stickers_by_date(change.sticker_id), // TODO: change placeholder
-                ),
-            ]);
+            markup = markup.append_row(vec![InlineKeyboardButton::switch_inline_query_current_chat(
+                format!("{}", change.sticker_set_id),
+                InlineQueryData::set_stickers_by_date(change.sticker_id), // TODO: change placeholder
+            )]);
         }
 
         markup
@@ -657,57 +562,38 @@ impl Keyboard {
     pub fn general_user_stats(stats: Vec<UserStickerStat>) -> InlineKeyboardMarkup {
         let mut markup = InlineKeyboardMarkup::new(vec![stat_tabs(StatTab::User)]);
         for stat in stats.chunks(2) {
-            markup = markup.append_row(stat.into_iter().map(|stat| {
+            markup = markup.append_row(stat.iter().map(|stat| {
                 let username = stat.username.clone().map_or_else(
                     || {
-                        stat.linked_tag.clone().map_or_else(
-                            || format!("Unknown User"),
-                            |linked_tag| format!("~{}", linked_tag),
-                        )
+                        stat.linked_tag
+                            .clone()
+                            .map_or_else(|| "Unknown User".to_string(), |linked_tag| format!("~{}", linked_tag))
                     },
                     |username| format!("@{username}"),
                 );
                 InlineKeyboardButton::switch_inline_query_current_chat(
                     format!("{username} ({} Sets)", stat.set_count), // TODO: some users are known - display those names?
-                    InlineQueryData::SetsByUserId {
-                        user_id: stat.user_id,
-                    },
+                    InlineQueryData::SetsByUserId { user_id: stat.user_id },
                 )
             }));
         }
 
-        markup.append_row(vec![
-            InlineKeyboardButton::switch_inline_query_current_chat(
-                "Show More",
-                InlineQueryData::TopOwners,
-            ),
-        ])
-    }
-
-    #[must_use]
-    pub fn dialog_exit() -> InlineKeyboardMarkup {
-        InlineKeyboardMarkup::new([[InlineKeyboardButton::callback(
-            "❌ Exit Mode",
-            CallbackData::ExitDialog,
-        )]])
+        markup.append_row(vec![InlineKeyboardButton::switch_inline_query_current_chat(
+            "Show More",
+            InlineQueryData::TopOwners,
+        )])
     }
 
     #[must_use]
     pub fn info() -> InlineKeyboardMarkup {
-        let mut keyboard = vec![vec![InlineKeyboardButton::callback(
-            "🔙 Start",
-            CallbackData::Start,
-        )]];
+        let mut keyboard = vec![vec![InlineKeyboardButton::callback("🔙 Start", CallbackData::Start)]];
         keyboard.extend(help_tabs(HelpTab::Other));
         InlineKeyboardMarkup::new(keyboard)
     }
 
     #[must_use]
     pub fn make_help_keyboard() -> InlineKeyboardMarkup {
-        let mut keyboard = vec![vec![InlineKeyboardButton::callback(
-            "🔙 Start",
-            CallbackData::Start,
-        )]];
+        let mut keyboard = vec![vec![InlineKeyboardButton::callback("🔙 Start", CallbackData::Start)]];
         keyboard.extend(help_tabs(HelpTab::Commands));
         InlineKeyboardMarkup::new(keyboard)
     }
@@ -726,19 +612,12 @@ impl Keyboard {
         };
 
         InlineKeyboardMarkup::new([
-            [InlineKeyboardButton::callback(
-                "🔙 Start",
-                CallbackData::Start,
-            )],
+            [InlineKeyboardButton::callback("🔙 Start", CallbackData::Start)],
             [order],
-            [InlineKeyboardButton::callback(
-                "Blacklist",
-                CallbackData::Blacklist,
-            )],
+            [InlineKeyboardButton::callback("Blacklist", CallbackData::Blacklist)],
         ])
     }
 
-    #[must_use]
     pub fn ui(domain_name: String) -> Result<InlineKeyboardMarkup, InternalError> {
         Ok(InlineKeyboardMarkup::new([[InlineKeyboardButton::login(
             "Open",
@@ -746,7 +625,6 @@ impl Keyboard {
         )]]))
     }
 
-    #[must_use]
     pub fn user_stats(user_id: UserId) -> Result<InlineKeyboardMarkup, InternalError> {
         Ok(InlineKeyboardMarkup::new([[InlineKeyboardButton::url(
             "Show User",
@@ -754,28 +632,19 @@ impl Keyboard {
         )]]))
     }
 
-    #[must_use]
     pub fn daily_report(
         tagging_stats: HashMap<Option<UserId>, UserStats>,
     ) -> Result<InlineKeyboardMarkup, InternalError> {
-        Ok(InlineKeyboardMarkup::new(
-            tagging_stats.into_iter().filter_map(
-                |(
-                    user_id,
-                    UserStats {
-                        added_tags,
-                        removed_tags,
-                    },
-                )| {
-                    user_id.map(|user_id| {
-                        vec![InlineKeyboardButton::callback(
-                            format!("{user_id}: +{added_tags} -{removed_tags}"),
-                            CallbackData::user_info(user_id),
-                        )]
-                    })
-                },
-            ),
-        ))
+        Ok(InlineKeyboardMarkup::new(tagging_stats.into_iter().filter_map(
+            |(user_id, UserStats { added_tags, removed_tags })| {
+                user_id.map(|user_id| {
+                    vec![InlineKeyboardButton::callback(
+                        format!("{user_id}: +{added_tags} -{removed_tags}"),
+                        CallbackData::user_info(user_id),
+                    )]
+                })
+            },
+        )))
     }
 
     #[must_use]
@@ -783,34 +652,31 @@ impl Keyboard {
         sticker_id: &StickerId,
         set_id: &StickerSetId,
         created_at: NaiveDateTime,
+        now: NaiveDateTime,
     ) -> InlineKeyboardMarkup {
-        let now = chrono::Utc::now().naive_utc();
-
         InlineKeyboardMarkup::new(vec![
             sticker_tabs(StickerTab::Set, sticker_id),
             vec![
                 InlineKeyboardButton::callback(
-                    format!("🗓️ Set added {}", format_relative_time(created_at)),
+                    format!("🗓️ Set added {}", format_relative_time(created_at, now)),
                     CallbackData::NoAction,
                 ),
                 InlineKeyboardButton::switch_inline_query_current_chat(
-                    format!("🚩 Report Set"),
-                    InlineQueryData::ReportSet {
-                        set_id: set_id.clone(),
-                    },
+                    "🚩 Report Set".to_string(),
+                    InlineQueryData::ReportSet { set_id: set_id.clone() },
                 ),
             ],
             vec![InlineKeyboardButton::switch_inline_query_current_chat(
-                format!("🪞 Set overlaps"),
+                "🪞 Set overlaps".to_string(),
                 InlineQueryData::overlapping_sets(sticker_id.clone()),
             )],
             vec![
                 InlineKeyboardButton::switch_inline_query_current_chat(
-                    format!("🏷️ All tags"),
+                    "🏷️ All tags".to_string(),
                     InlineQueryData::all_set_tags(sticker_id.clone()),
                 ),
                 InlineKeyboardButton::switch_inline_query_current_chat(
-                    format!("🗓️ All stickers by date added"),
+                    "🗓️ All stickers by date added".to_string(),
                     InlineQueryData::set_stickers_by_date(sticker_id.clone()),
                 ),
             ],
@@ -837,7 +703,7 @@ impl Keyboard {
             .into_iter()
             .map(|tag| {
                 let tag_search = InlineKeyboardButton::switch_inline_query_current_chat(
-                    format!("{} {}", tag.category.to_emoji(), &tag.id),
+                    format!("{} {}", tag.category.to_emoji(), tag.id),
                     InlineQueryData::search(vec![tag.id]),
                 );
                 let linked_channel = tag
@@ -845,7 +711,7 @@ impl Keyboard {
                     .map(|channel_id| {
                         channel_usernames
                             .iter()
-                            .find_map(|(id, username)| (*id == channel_id).then(|| username))
+                            .find_map(|(id, username)| (*id == channel_id).then_some(username))
                     })
                     .flatten();
 
@@ -854,8 +720,7 @@ impl Keyboard {
                         tag_search,
                         InlineKeyboardButton::url(
                             format!("@{linked_channel}"),
-                            Url::parse(format!("https://t.me/{}", linked_channel).as_str())
-                                .expect("url to be valid"),
+                            Url::parse(format!("https://t.me/{}", linked_channel).as_str()).expect("url to be valid"),
                         ),
                     ]
                 } else {
@@ -869,33 +734,25 @@ impl Keyboard {
                 vec![
                     InlineKeyboardButton::url(
                         format!("@{owner_username}"),
-                        Url::parse(format!("https://t.me/{}", owner_username).as_str())
-                            .expect("url to be valid"),
+                        Url::parse(format!("https://t.me/{}", owner_username).as_str()).expect("url to be valid"),
                     ),
                     InlineKeyboardButton::callback(
                         "🏷️ Create Tag",
-                        CallbackData::CreateTagForUser {
-                            user_id: sticker_pack_owner_user_id,
-                        },
+                        CallbackData::CreateTagForUser { user_id: sticker_pack_owner_user_id },
                     ),
                 ]
             }
             (None, Some(sticker_pack_owner_user_id)) => {
                 vec![
                     InlineKeyboardButton::url(
-                        format!("Show user if known (Android)"),
-                        Url::parse(
-                            format!("tg://openmessage?user_id={}", sticker_pack_owner_user_id)
-                                .as_str(),
-                        )
-                        .expect("url to be valid"),
+                        "Show user if known (Android)".to_string(),
+                        Url::parse(format!("tg://openmessage?user_id={}", sticker_pack_owner_user_id).as_str())
+                            .expect("url to be valid"),
                     ),
                     InlineKeyboardButton::url(
-                        format!("Show user if known (iOS)"),
-                        Url::parse(
-                            format!("https://t.me/@id{}", sticker_pack_owner_user_id).as_str(),
-                        )
-                        .expect("url to be valid"),
+                        "Show user if known (iOS)".to_string(),
+                        Url::parse(format!("https://t.me/@id{}", sticker_pack_owner_user_id).as_str())
+                            .expect("url to be valid"),
                     ),
                 ]
             }
@@ -906,14 +763,12 @@ impl Keyboard {
                 )]
             }
         };
-        vec![
+        [
             if let Some(sticker_pack_owner_user_id) = sticker_pack_owner_user_id {
                 vec![
                     vec![InlineKeyboardButton::switch_inline_query_current_chat(
                         format!("{} sets owned by this user", set_count), // TODO: some users are known - display those names?
-                        InlineQueryData::SetsByUserId {
-                            user_id: sticker_pack_owner_user_id,
-                        },
+                        InlineQueryData::SetsByUserId { user_id: sticker_pack_owner_user_id },
                     )],
                     open_owner_button,
                 ]
@@ -935,15 +790,9 @@ impl Keyboard {
         channel_usernames: Vec<(ChatId, String)>,
     ) -> InlineKeyboardMarkup {
         InlineKeyboardMarkup::new(
-            vec![
+            [
                 vec![sticker_tabs(StickerTab::Owner, sticker_id)],
-                Self::owner(
-                    sticker_pack_owner_user_id,
-                    set_count,
-                    owner_username,
-                    owner_tags,
-                    channel_usernames,
-                ),
+                Self::owner(sticker_pack_owner_user_id, set_count, owner_username, owner_tags, channel_usernames),
             ]
             .concat(),
         )
@@ -973,45 +822,32 @@ impl Keyboard {
         created_at: NaiveDateTime,
         is_favorite: bool,
         emoji: Option<Emoji>,
+        now: NaiveDateTime,
     ) -> InlineKeyboardMarkup {
-        let now = chrono::Utc::now().naive_utc();
-        let set_text = if set_count == 1 {
-            "set contains"
-        } else {
-            "sets contain"
-        };
+        let set_text = if set_count == 1 { "set contains" } else { "sets contain" };
 
         InlineKeyboardMarkup::new(
-            vec![
+            [
                 vec![
                     sticker_tabs(StickerTab::Sticker, sticker_id),
                     vec![InlineKeyboardButton::callback(
-                        format!("🗓️ Sticker added {}", format_relative_time(created_at)),
+                        format!("🗓️ Sticker added {}", format_relative_time(created_at, now)),
                         CallbackData::NoAction,
                     )],
                     vec![
                         favorite_button(is_favorite, sticker_id),
                         InlineKeyboardButton::callback(
-                            format!("📥 Download file"),
-                            CallbackData::DownloadSticker {
-                                sticker_id: sticker_id.clone(),
-                            },
+                            "📥 Download file".to_string(),
+                            CallbackData::DownloadSticker { sticker_id: sticker_id.clone() },
                         ),
                     ],
                 ],
-                if let Some(emoji) = emoji {
-                    vec![vec![
-                        InlineKeyboardButton::switch_inline_query_current_chat(
-                            format!(
-                                "{} Stickers with this emoji",
-                                emoji.to_string_with_variant()
-                            ),
-                            InlineQueryData::search_emoji(vec![], vec![emoji]),
-                        ),
-                    ]]
-                } else {
-                    vec![]
-                },
+                emoji.map_or_else(std::vec::Vec::new, |emoji| {
+                    vec![vec![InlineKeyboardButton::switch_inline_query_current_chat(
+                        format!("{} Stickers with this emoji", emoji.to_string_with_variant()),
+                        InlineQueryData::search_emoji(vec![], vec![emoji]),
+                    )]]
+                }),
                 vec![
                     vec![InlineKeyboardButton::switch_inline_query_current_chat(
                         "🦄 Similar stickers v1 (⚠️ ignores blacklist)",
@@ -1044,10 +880,8 @@ impl Keyboard {
 
     pub fn continuous_tag_confirm(sticker_id: &StickerId) -> InlineKeyboardMarkup {
         InlineKeyboardMarkup::new([[InlineKeyboardButton::callback(
-            format!("Apply selected tags"),
-            CallbackData::ApplyTags {
-                sticker_id: sticker_id.clone(),
-            },
+            "Apply selected tags".to_string(),
+            CallbackData::ApplyTags { sticker_id: sticker_id.clone() },
         )]])
     }
 }
@@ -1076,28 +910,16 @@ fn sticker_tabs(active: StickerTab, sticker_id: &StickerId) -> Vec<InlineKeyboar
             StickerTab::Sticker,
             InlineKeyboardButton::callback(
                 "✨️ Sticker",
-                CallbackData::StickerExplorePage {
-                    sticker_id: sticker_id.clone(),
-                },
+                CallbackData::StickerExplorePage { sticker_id: sticker_id.clone() },
             ),
         ),
         (
             StickerTab::Set,
-            InlineKeyboardButton::callback(
-                "️🗂️ Set",
-                CallbackData::StickerSetPage {
-                    sticker_id: sticker_id.clone(),
-                },
-            ),
+            InlineKeyboardButton::callback("️🗂️ Set", CallbackData::StickerSetPage { sticker_id: sticker_id.clone() }),
         ),
         (
             StickerTab::Owner,
-            InlineKeyboardButton::callback(
-                "️👤 Owner",
-                CallbackData::OwnerPage {
-                    sticker_id: sticker_id.clone(),
-                },
-            ),
+            InlineKeyboardButton::callback("️👤 Owner", CallbackData::OwnerPage { sticker_id: sticker_id.clone() }),
         ),
     ];
 
@@ -1124,30 +946,12 @@ enum StatTab {
 
 fn stat_tabs(active: StatTab) -> Vec<InlineKeyboardButton> {
     let tabs = vec![
-        (
-            StatTab::General,
-            InlineKeyboardButton::callback("🌐", CallbackData::GeneralStats),
-        ),
-        (
-            StatTab::Personal,
-            InlineKeyboardButton::callback("👤", CallbackData::PersonalStats),
-        ),
-        (
-            StatTab::Popular,
-            InlineKeyboardButton::callback("🏷", CallbackData::PopularTags),
-        ),
-        (
-            StatTab::LatestSets,
-            InlineKeyboardButton::callback("🗂️", CallbackData::LatestSets),
-        ),
-        (
-            StatTab::LatestStickers,
-            InlineKeyboardButton::callback("✨️", CallbackData::LatestStickers),
-        ),
-        (
-            StatTab::User,
-            InlineKeyboardButton::callback("👥", CallbackData::UserStats),
-        ),
+        (StatTab::General, InlineKeyboardButton::callback("🌐", CallbackData::GeneralStats)),
+        (StatTab::Personal, InlineKeyboardButton::callback("👤", CallbackData::PersonalStats)),
+        (StatTab::Popular, InlineKeyboardButton::callback("🏷", CallbackData::PopularTags)),
+        (StatTab::LatestSets, InlineKeyboardButton::callback("🗂️", CallbackData::LatestSets)),
+        (StatTab::LatestStickers, InlineKeyboardButton::callback("✨️", CallbackData::LatestStickers)),
+        (StatTab::User, InlineKeyboardButton::callback("👥", CallbackData::UserStats)),
     ];
 
     tabs.into_iter()
@@ -1171,18 +975,8 @@ fn add_sticker_main_menu(
         .collect_vec()
 }
 
-fn user_button(user_id: UserId) -> InlineKeyboardButton {
-    InlineKeyboardButton::url(
-        format!("Show User {user_id}"),
-        Url::parse(format!("tg://user?id={user_id}").as_str()).expect("url to be valid"),
-    )
-}
-
 fn set_button(set_id: &StickerSetId) -> Result<InlineKeyboardButton, InternalError> {
-    Ok(InlineKeyboardButton::url(
-        "Open Set",
-        Url::parse(format!("https://t.me/addstickers/{set_id}").as_str())?,
-    ))
+    Ok(InlineKeyboardButton::url("Open Set", Url::parse(format!("https://t.me/addstickers/{set_id}").as_str())?))
 }
 
 fn button_layout_to_keyboard_layout(
@@ -1217,10 +1011,7 @@ fn tag_to_button(
         CallbackData::tag_sticker(sticker_unique_id.clone(), tag.to_string())
     };
     let text = if is_already_tagged {
-        let emoji = tag_manager
-            .get_category(tag)
-            .map(|c| c.to_emoji())
-            .unwrap_or("✅");
+        let emoji = tag_manager.get_category(tag).map(|c| c.to_emoji()).unwrap_or("✅");
         format!("{} {}", emoji, tag.to_owned())
     } else {
         tag.to_owned()
@@ -1257,14 +1048,8 @@ enum HelpTab {
 fn help_tabs(active: HelpTab) -> Vec<Vec<InlineKeyboardButton>> {
     // vertical tabs
     let tabs = vec![
-        (
-            HelpTab::Commands,
-            InlineKeyboardButton::callback("Commands", CallbackData::Help),
-        ),
-        (
-            HelpTab::Other,
-            InlineKeyboardButton::callback("Other Infos", CallbackData::Info),
-        ),
+        (HelpTab::Commands, InlineKeyboardButton::callback("Commands", CallbackData::Help)),
+        (HelpTab::Other, InlineKeyboardButton::callback("Other Infos", CallbackData::Info)),
     ];
 
     tabs.into_iter()
@@ -1287,12 +1072,7 @@ fn privacy_tabs(active: PrivacyPolicy) -> Vec<Vec<InlineKeyboardButton>> {
         PrivacyPolicy::DataUsage,
     ]
     .into_iter()
-    .map(|tab| {
-        (
-            tab,
-            InlineKeyboardButton::callback(tab.title(), CallbackData::Privacy(Some(tab))),
-        )
-    });
+    .map(|tab| (tab, InlineKeyboardButton::callback(tab.title(), CallbackData::Privacy(Some(tab)))));
 
     tabs.into_iter()
         .map(|(tab, button)| {
@@ -1317,8 +1097,5 @@ fn can_insert_tag_in_column(current: &[String], tag: &str, icon_width: usize) ->
         _ => 0,
     };
 
-    current
-        .iter()
-        .all(|tag| tag.len() + icon_width <= max_string_len)
-        && tag.len() + icon_width <= max_string_len
+    current.iter().all(|tag| tag.len() + icon_width <= max_string_len) && tag.len() + icon_width <= max_string_len
 }

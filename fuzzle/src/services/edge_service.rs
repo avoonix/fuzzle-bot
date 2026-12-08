@@ -50,7 +50,11 @@ impl<E: Env> EdgeService<E> {
             Order::LatestFirst => search::Order::Newest,
             Order::Random { seed } => search::Order::Random { seed: seed.into() },
         };
-        self.search(StickerQuery { order, ..self.query(&tags, &blacklist, emojis, limit, offset) }).await
+        self.search(StickerQuery {
+            order,
+            ..self.query(&tags, &blacklist, emojis, limit, offset)
+        })
+        .await
     }
 
     #[tracing::instrument(skip(self), err(Debug))]
@@ -66,10 +70,23 @@ impl<E: Env> EdgeService<E> {
         if !self.edge.blocking(true, |edge| Ok(edge.similar_ready()))? {
             return Ok(None);
         }
-        Ok(Some(self.search(StickerQuery { similar_to: Some(file_id.to_string()), ..self.query(&tags, &blacklist, emojis, limit, offset) }).await?))
+        Ok(Some(
+            self.search(StickerQuery {
+                similar_to: Some(file_id.to_string()),
+                ..self.query(&tags, &blacklist, emojis, limit, offset)
+            })
+            .await?,
+        ))
     }
 
-    fn query(&self, tags: &[String], blacklist: &[String], emojis: Vec<String>, limit: usize, offset: usize) -> StickerQuery {
+    fn query(
+        &self,
+        tags: &[String],
+        blacklist: &[String],
+        emojis: Vec<String>,
+        limit: usize,
+        offset: usize,
+    ) -> StickerQuery {
         StickerQuery {
             tags: tags.iter().map(|tag| self.implied_by(tag)).collect(),
             blacklist: blacklist.iter().flat_map(|tag| self.implied_by(tag)).unique().collect(),
@@ -87,16 +104,27 @@ impl<E: Env> EdgeService<E> {
     }
 
     fn implied_by(&self, tag: &str) -> Vec<String> {
-        self.tag_manager.get_inverse_implications(tag).unwrap_or_default().into_iter().chain([tag.to_owned()]).collect()
+        self.tag_manager
+            .get_inverse_implications(tag)
+            .unwrap_or_default()
+            .into_iter()
+            .chain([tag.to_owned()])
+            .collect()
     }
 
     pub async fn step(&self) -> Result<bool, InternalError> {
         let now = self.now();
-        let jobs = self.database.next_jobs(&[JobKind::EdgePoint], &[""], now, POINT_BATCH).await?;
+        let jobs = self
+            .database
+            .next_jobs(&[JobKind::EdgePoint], &[""], &[], now, POINT_BATCH)
+            .await?;
         if jobs.is_empty() {
             return self.backfill_payloads(now).await;
         }
-        match self.write_points(jobs.iter().map(|job| job.target.clone()).collect()).await {
+        match self
+            .write_points(jobs.iter().map(|job| job.target.clone()).collect())
+            .await
+        {
             Ok(()) => {
                 for job in &jobs {
                     self.database.finish_job(job).await?;
@@ -105,7 +133,9 @@ impl<E: Env> EdgeService<E> {
             Err(error) => {
                 tracing::warn!(%error, "Edge point writes failed, retrying later");
                 for job in &jobs {
-                    self.database.retry_job(job.id, job.attempts + 1, now + retry_delay(job.attempts + 1)).await?;
+                    self.database
+                        .retry_job(job.id, job.attempts + 1, now + retry_delay(job.attempts + 1))
+                        .await?;
                 }
             }
         }
@@ -150,10 +180,14 @@ impl<E: Env> EdgeService<E> {
         metrics::histogram!("fuzzle_edge_optimize_duration_seconds").record(start.elapsed().as_secs_f64());
         metrics::gauge!("fuzzle_edge_optimized_at_seconds").set(self.env.clock().now().timestamp() as f64);
         for collection in Collection::ALL {
-            let counts = self.edge.run(Default::default(), move |edge| edge.counts(collection)).await?;
+            let counts = self
+                .edge
+                .run(Default::default(), move |edge| edge.counts(collection))
+                .await?;
             let name = collection.name();
             metrics::gauge!("fuzzle_edge_points", "collection" => name).set(counts.points as f64);
-            metrics::gauge!("fuzzle_edge_points_without_vector", "collection" => name).set(counts.without_vector as f64);
+            metrics::gauge!("fuzzle_edge_points_without_vector", "collection" => name)
+                .set(counts.without_vector as f64);
             for (model, count) in counts.with_vector {
                 metrics::gauge!("fuzzle_edge_vectors", "collection" => name, "model" => model).set(count as f64);
             }

@@ -1,8 +1,11 @@
 use chrono::NaiveDateTime;
 use itertools::Itertools;
 
-use crate::{bot::InternalError, database::{Database, Sticker, StickerSet}, util::{StickerSetId, format_relative_time}};
-
+use crate::{
+    bot::InternalError,
+    database::{Database, Sticker, StickerSet},
+    util::{StickerSetId, format_relative_time},
+};
 
 #[derive(Clone)]
 pub struct StickerService {
@@ -10,23 +13,24 @@ pub struct StickerService {
 }
 
 impl StickerService {
-    pub fn new(database: Database) -> Self {
+    pub const fn new(database: Database) -> Self {
         Self { database }
     }
 
     pub async fn get_sticker_set_timeline(
         &self,
         set_id: &StickerSetId,
+        now: NaiveDateTime,
     ) -> Result<Vec<(String, Vec<Sticker>)>, InternalError> {
         let stickers = self.database.get_all_stickers_in_set(set_id).await?;
 
-    let groups = stickers
+        let groups = stickers
         .into_iter()
         .sorted_by_key(|s| s.created_at) // TODO: should we use the sticker_file created_at here?
         .rev()
-        .chunk_by(|s| format_relative_time(s.created_at))
+        .chunk_by(|s| format_relative_time(s.created_at, now))
         .into_iter()
-        .map(|(relative_time, stickers)| (format!("{}", relative_time), stickers.collect_vec()))
+        .map(|(relative_time, stickers)| (relative_time, stickers.collect_vec()))
         .collect_vec();
 
         Ok(groups)
@@ -48,7 +52,7 @@ impl StickerService {
             .rev()
             .chunk_by(|s| format!("{}", s.created_at.format("%B %-d, %Y ~%l %P")))
             .into_iter()
-            .map(|(relative_time, stickers)| (format!("{}", relative_time), stickers.collect_vec()))
+            .map(|(relative_time, stickers)| (relative_time, stickers.collect_vec()))
             .collect_vec();
 
         Ok(Some((after, groups)))
@@ -70,7 +74,7 @@ impl StickerService {
             .rev()
             .chunk_by(|s| format!("{}", s.created_at.format("%B %-d, %Y")))
             .into_iter()
-            .map(|(relative_time, sets)| (format!("{}", relative_time), sets.collect_vec()))
+            .map(|(relative_time, sets)| (relative_time, sets.collect_vec()))
             .collect_vec();
 
         Ok(Some((after, groups)))

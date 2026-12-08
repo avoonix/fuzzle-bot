@@ -1,5 +1,3 @@
-use rand::RngExt;
-
 #[derive(Copy, Clone, Debug)]
 pub struct QueryPage {
     page_size: usize,
@@ -8,12 +6,8 @@ pub struct QueryPage {
 }
 
 impl QueryPage {
-    pub fn from_query_offset(
-        query_offset: &str,
-        page_size: usize,
-    ) -> Result<Self, anyhow::Error> {
+    pub fn from_query_offset(query_offset: &str, page_size: usize, rng: &impl env::Rng) -> Result<Self, anyhow::Error> {
         let mut value = query_offset.split(';');
-        let mut rng = rand::rng();
 
         match (value.next(), value.next()) {
             (Some(offset), Some(seed)) => Ok(Self {
@@ -24,7 +18,7 @@ impl QueryPage {
             _ => Ok(Self {
                 page_size,
                 current_offset: 0,
-                seed: rng.random(),
+                seed: (rng.next_u64() >> 33) as i32,
             }),
         }
     }
@@ -37,19 +31,19 @@ impl QueryPage {
         }
     }
 
-    pub fn skip(&self) -> usize {
+    pub const fn skip(&self) -> usize {
         self.current_offset
     }
 
-    pub fn page_size(&self) -> usize {
+    pub const fn page_size(&self) -> usize {
         self.page_size
     }
-    
-    pub fn seed(&self) -> i32 {
+
+    pub const fn seed(&self) -> i32 {
         self.seed
     }
 
-    pub fn is_first_page(&self) -> bool {
+    pub const fn is_first_page(&self) -> bool {
         self.current_offset == 0
     }
 }

@@ -1,19 +1,15 @@
-use diesel::{
-    backend::Backend, deserialize::FromSqlRow, expression::AsExpression, prelude::*, serialize::{self, IsNull}, sqlite::Sqlite
-};
-use enum_primitive_derive::Primitive;
-use num_traits::{FromPrimitive, ToPrimitive};
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use std::{
-    fmt::Debug,
-    ops::{Deref, DerefMut},
-};
+use diesel::prelude::*;
+use std::fmt::Debug;
 
 use telegram::{ChatId, TelegramFileId, UserId};
 
-use crate::{database::BanReason, tags::Category, util::{StickerFileId, StickerId, StickerSetId}};
+use crate::{
+    database::BanReason,
+    tags::Category,
+    util::{StickerFileId, StickerId, StickerSetId},
+};
 
-use super::{schema, DatabaseError, DialogState, ModerationTaskDetails, ModerationTaskStatus, StickerType, StringVec, UserSettings};
+use super::{DialogState, ModerationTaskDetails, ModerationTaskStatus, StickerType, StringVec, UserSettings, schema};
 
 #[derive(Queryable, Selectable)]
 #[diesel(table_name = schema::sticker_file)]
@@ -82,16 +78,6 @@ pub struct Sticker {
     pub telegram_file_identifier: TelegramFileId,
     pub sticker_file_id: StickerFileId,
     pub emoji: Option<String>, // TODO: custom `Emoji` type?
-    pub created_at: chrono::NaiveDateTime,
-}
-
-#[derive(Queryable, Selectable, Debug, Clone)]
-#[diesel(table_name = schema::sticker_file_tag)]
-#[diesel(check_for_backend(diesel::sqlite::Sqlite))]
-#[diesel(primary_key(sticker_file_id, tag))]
-pub struct StickerFileTag {
-    pub sticker_file_id: StickerFileId,
-    pub tag: String,
     pub created_at: chrono::NaiveDateTime,
 }
 

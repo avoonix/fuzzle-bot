@@ -29,7 +29,13 @@ struct Header<M> {
 }
 
 pub fn write_model<M: Serialize>(mlp: &Mlp, meta: &M) -> Result<Vec<u8>, FileError> {
-    let header = Header { format: FORMAT, inputs: mlp.inputs, hidden: mlp.hidden, outputs: mlp.outputs, meta };
+    let header = Header {
+        format: FORMAT,
+        inputs: mlp.inputs,
+        hidden: mlp.hidden,
+        outputs: mlp.outputs,
+        meta,
+    };
     let mut bytes = serde_json::to_vec(&header)?;
     bytes.push(b'\n');
     for part in [&mlp.shift, &mlp.scale, &mlp.w1, &mlp.b1, &mlp.w2, &mlp.b2] {
@@ -54,5 +60,18 @@ pub fn read_model<M: DeserializeOwned>(bytes: &[u8]) -> Result<(Mlp, M), FileErr
     let mut values = weights.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c));
     let mut take = |n: usize| values.by_ref().take(n).collect::<Vec<f32>>();
     let [shift, scale, w1, b1, w2, b2] = sizes.map(&mut take);
-    Ok((Mlp { inputs, hidden, outputs, shift, scale, w1, b1, w2, b2 }, header.meta))
+    Ok((
+        Mlp {
+            inputs,
+            hidden,
+            outputs,
+            shift,
+            scale,
+            w1,
+            b1,
+            w2,
+            b2,
+        },
+        header.meta,
+    ))
 }

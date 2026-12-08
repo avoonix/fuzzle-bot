@@ -1,11 +1,14 @@
+#![expect(clippy::same_name_method)]
+
 use std::collections::HashSet;
 
 use actix_web::{
-    cookie::{time::Duration, Cookie, SameSite},
-    error::{ErrorInternalServerError, ErrorNotFound, ErrorUnauthorized},
+    HttpResponse, Responder,
+    cookie::{Cookie, SameSite, time::Duration},
+    error::ErrorUnauthorized,
     get,
     http::header,
-    web, HttpRequest, HttpResponse, Responder,
+    web,
 };
 use actix_web_lab::{
     extract::{Path, Query},
@@ -14,10 +17,12 @@ use actix_web_lab::{
 use itertools::Itertools;
 
 use crate::{
-    sticker::{
-        create_sticker_thumbnail, fetch_sticker_file,
+    sticker::{create_sticker_thumbnail, fetch_sticker_file},
+    util::{Required, StickerId, StickerSetId},
+    web::{
+        server::WebAppInitData,
+        shared::{AppState, HOUR, thumbnail_cache_control_header},
     },
-    util::{Required, StickerId, StickerSetId}, web::{server::WebAppInitData, shared::{AppState, HOUR, thumbnail_cache_control_header}},
 };
 use web::Data;
 
@@ -38,9 +43,7 @@ async fn sticker_files(
         .get_sticker_file_by_sticker_id(&sticker_id)
         .await?
         .required()?;
-    let file_id = file
-        .thumbnail_file_id
-        .required()?;
+    let file_id = file.thumbnail_file_id.required()?;
     let (buf, _) = fetch_sticker_file(file_id, &data.services.bot_api).await?;
     Ok(HttpResponse::Ok()
         .insert_header(thumbnail_cache_control_header())
@@ -61,15 +64,9 @@ async fn sticker_set_thumbnail(
     let stickers = data.database.get_all_stickers_in_set(&set_id).await?;
     let files = data
         .database
-        .get_sticker_files_by_ids(
-            stickers
-                .into_iter()
-                .map(|s| s.sticker_file_id)
-                .collect_vec()
-                .as_ref(),
-        )
+        .get_sticker_files_by_ids(stickers.into_iter().map(|s| s.sticker_file_id).collect_vec().as_ref())
         .await?;
-    let buf = create_sticker_thumbnail(files, 400, &data.services.bot_api, data.config.clone()).await?;
+    let buf = create_sticker_thumbnail(files, 400, &data.services.bot_api).await?;
     Ok(HttpResponse::Ok()
         .insert_header(thumbnail_cache_control_header())
         .insert_header(header::ContentType::png())
@@ -91,7 +88,7 @@ async fn sticker_comparison_thumbnail(
         .filter(|s| file_hashes.contains(s))
         .collect_vec();
     let files = data.database.get_sticker_files_by_ids(&common).await?;
-    let buf = create_sticker_thumbnail(files, 400, &data.services.bot_api, data.config.clone()).await?;
+    let buf = create_sticker_thumbnail(files, 400, &data.services.bot_api).await?;
     Ok(HttpResponse::Ok()
         .insert_header(thumbnail_cache_control_header())
         .insert_header(header::ContentType::png())
@@ -100,15 +97,15 @@ async fn sticker_comparison_thumbnail(
 
 fn assets_cache_control_header() -> CacheControl {
     CacheControl(if cfg!(debug_assertions) {
+        vec![CacheDirective::NoStore]
+    } else {
         vec![
-            CacheDirective::NoStore,
+            CacheDirective::Public,
+            CacheDirective::StaleWhileRevalidate,
+            CacheDirective::StaleIfError,
+            CacheDirective::MaxAge(1 * HOUR),
         ]
-    } else { vec![
-        CacheDirective::Public,
-        CacheDirective::StaleWhileRevalidate,
-        CacheDirective::StaleIfError,
-        CacheDirective::MaxAge(1 * HOUR),
-    ]})
+    })
 }
 
 #[get("logout")]
@@ -121,12 +118,8 @@ async fn logout(user: AuthenticatedUser) -> impl Responder {
 }
 
 #[get("login")]
-#[tracing::instrument(skip(data, request))]
-async fn login(
-    Query(info): Query<AuthData>,
-    data: Data<AppState>,
-    request: HttpRequest,
-) -> actix_web::Result<impl Responder> {
+#[tracing::instrument(skip(data))]
+async fn login(Query(info): Query<AuthData>, data: Data<AppState>) -> actix_web::Result<impl Responder> {
     if !info.check(data.config.telegram_bot_token.clone()) {
         return Err(ErrorUnauthorized("invalid auth data"));
     }
@@ -144,16 +137,18 @@ async fn login(
 }
 
 #[get("login-webapp")]
-#[tracing::instrument(skip(data, request))]
+#[tracing::instrument(skip(data))]
 async fn login_webapp(
     init_data: web::Query<WebAppInitData>,
     data: web::Data<AppState>,
-    request: HttpRequest,
 ) -> actix_web::Result<impl Responder> {
     if !init_data.check(data.config.telegram_bot_token.clone()) {
         return Err(ErrorUnauthorized("invalid web app data"));
     }
-    let auth_data = init_data.0.clone().into_auth_data(data.config.telegram_bot_token.clone())?;
+    let auth_data = init_data
+        .0
+        .clone()
+        .into_auth_data(data.config.telegram_bot_token.clone())?;
     let cookie = Cookie::build(AUTH_COOKIE_NAME, serde_json::to_string(&auth_data)?)
         .max_age(Duration::DAY * 30)
         .same_site(SameSite::Lax)
@@ -168,7 +163,6 @@ async fn login_webapp(
         .finish())
 }
 
-use actix_web::{App, HttpServer};
 use mime_guess::from_path;
 use rust_embed::Embed;
 

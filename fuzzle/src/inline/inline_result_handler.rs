@@ -3,7 +3,7 @@ use telegram::ChosenInlineResult;
 use tracing::Instrument;
 
 use crate::{
-    bot::{BotError, InternalError, RequestContext, report_internal_error},
+    bot::{InternalError, RequestContext, report_internal_error},
     fmetrics::TracedMessage,
 };
 
@@ -13,7 +13,7 @@ use super::result_id::InlineQueryResultId;
 pub async fn inline_result_handler_wrapper<E: Env>(
     q: ChosenInlineResult,
     request_context: TracedMessage<RequestContext<E>>,
-) -> Result<(), ()> {
+) {
     let span = tracing::info_span!(
         parent: &request_context.span,
         "inline_result_handler",
@@ -23,7 +23,6 @@ pub async fn inline_result_handler_wrapper<E: Env>(
             Ok(_) => {}
             Err(error) => report_internal_error(&error),
         }
-        Ok(())
     }
     .instrument(span)
     .await
@@ -42,10 +41,10 @@ pub async fn inline_result_handler<E: Env>(
                 .add_recently_used_sticker(request_context.user.id, &sticker_unique_id)
                 .await?;
         }
-        InlineQueryResultId::Tag(tag) => {}
-        InlineQueryResultId::Emoji(emoji) => {}
-        InlineQueryResultId::User(user_id) => {}
-        InlineQueryResultId::Other(description) => {}
+        InlineQueryResultId::Tag(_) => {}
+        InlineQueryResultId::Emoji(_) => {}
+        InlineQueryResultId::User(_) => {}
+        InlineQueryResultId::Other(_) => {}
     }
 
     Ok(())

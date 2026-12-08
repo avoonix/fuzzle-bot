@@ -11,7 +11,7 @@ pub const EXPORTS_URL: &str = "https://e621.net/db_exports.json";
 const USER_AGENT: &str = concat!("fuzzle-bot/", env!("CARGO_PKG_VERSION"));
 
 #[derive(Debug, thiserror::Error)]
-pub enum Error {
+pub enum E621Error {
     #[error(transparent)]
     Transport(#[from] TransportError),
     #[error("{url} answered with status {status}")]
@@ -58,15 +58,15 @@ pub const TAGS: &str = "tags";
 pub const ALIASES: &str = "tag_aliases";
 pub const IMPLICATIONS: &str = "tag_implications";
 
-pub fn find_export(exports: &[DbExport], name: &'static str) -> Result<DbExport, Error> {
+pub fn find_export(exports: &[DbExport], name: &'static str) -> Result<DbExport, E621Error> {
     exports
         .iter()
         .find(|e| e.name == name)
         .cloned()
-        .ok_or(Error::MissingExport(name))
+        .ok_or(E621Error::MissingExport(name))
 }
 
-pub fn parse_csv_gz<T: DeserializeOwned>(gz: &[u8]) -> Result<Vec<T>, Error> {
+pub fn parse_csv_gz<T: DeserializeOwned>(gz: &[u8]) -> Result<Vec<T>, E621Error> {
     let mut reader = csv::Reader::from_reader(GzDecoder::new(gz));
     reader.headers()?;
     Ok(reader.into_deserialize().collect::<Result<_, _>>()?)
@@ -81,15 +81,15 @@ impl<E: Env> E621Client<E> {
         Self { env }
     }
 
-    pub async fn exports(&self) -> Result<Vec<DbExport>, Error> {
+    pub async fn exports(&self) -> Result<Vec<DbExport>, E621Error> {
         Ok(serde_json::from_slice(&self.get(EXPORTS_URL).await?)?)
     }
 
-    pub async fn download(&self, export: &DbExport) -> Result<Bytes, Error> {
+    pub async fn download(&self, export: &DbExport) -> Result<Bytes, E621Error> {
         self.get(&export.url).await
     }
 
-    async fn get(&self, url: &str) -> Result<Bytes, Error> {
+    async fn get(&self, url: &str) -> Result<Bytes, E621Error> {
         let response = self
             .env
             .transport()
@@ -99,7 +99,7 @@ impl<E: Env> E621Client<E> {
             })
             .await?;
         if !(200..300).contains(&response.status) {
-            return Err(Error::Status {
+            return Err(E621Error::Status {
                 url: url.to_owned(),
                 status: response.status,
             });

@@ -1,16 +1,10 @@
-use env::Env;
 use crate::background_tasks::send_daily_report;
-use crate::bot::{BotError, TelegramExt, InternalError, RequestContext};
-use crate::database::{export_database, BanReason, Database, StickerIdStickerFileId};
+use crate::bot::{BotError, RequestContext, TelegramExt};
+use crate::database::BanReason;
 use crate::message::Keyboard;
-use crate::services::{ Services};
 use crate::text::Markdown;
-use crate::util::{Required, StickerSetId};
-
-use flate2::read::GzEncoder;
-use flate2::Compression;
-use tracing::info;
-use std::io::prelude::*;
+use crate::util::StickerSetId;
+use env::Env;
 
 use telegram::Message;
 
@@ -44,41 +38,56 @@ impl AdminCommand {
     }
 
     #[tracing::instrument(skip(self, msg, request_context))]
-    pub async fn execute<E: Env>(
-        self,
-        msg: Message,
-        request_context: RequestContext<E>,
-    ) -> Result<(), BotError> {
+    pub async fn execute<E: Env>(self, msg: Message, request_context: RequestContext<E>) -> Result<(), BotError> {
         match self {
             Self::UnbanSet { set_name } => {
                 let set_name = StickerSetId::from(set_name.trim());
                 if set_name.is_empty() {
-                    request_context.telegram.send_markdown(msg.chat.id, Markdown::escaped("missing set name"))
+                    request_context
+                        .telegram
+                        .send_markdown(msg.chat.id, Markdown::escaped("missing set name"))
                         .await?;
                 } else {
                     request_context.services.import.unban_sticker_set(&set_name).await?;
-                    request_context.telegram.send_markdown(msg.chat.id, Markdown::escaped("unbanned set"))
+                    request_context
+                        .telegram
+                        .send_markdown(msg.chat.id, Markdown::escaped("unbanned set"))
                         .await?;
                 }
             }
             Self::BanSet { set_name } => {
                 let set_name = StickerSetId::from(set_name.trim());
                 if set_name.is_empty() {
-                    request_context.telegram.send_markdown(msg.chat.id, Markdown::escaped("missing set name"))
+                    request_context
+                        .telegram
+                        .send_markdown(msg.chat.id, Markdown::escaped("missing set name"))
                         .await?;
                 } else {
-                    request_context.services.import.ban_sticker_set(&set_name, BanReason::Manual).await?;
-                    request_context.telegram.send_markdown(msg.chat.id, Markdown::escaped("banned set"))
+                    request_context
+                        .services
+                        .import
+                        .ban_sticker_set(&set_name, BanReason::Manual)
+                        .await?;
+                    request_context
+                        .telegram
+                        .send_markdown(msg.chat.id, Markdown::escaped("banned set"))
                         .await?;
                 }
             }
             Self::Ui => {
-                request_context.telegram.send_markdown(msg.chat.id, Markdown::escaped("Log in with this button"))
+                request_context
+                    .telegram
+                    .send_markdown(msg.chat.id, Markdown::escaped("Log in with this button"))
                     .reply_markup(Keyboard::ui(request_context.config.domain_name.clone())?)
                     .await?;
             }
             Self::Tasks => {
-                send_daily_report(request_context.database, &request_context.telegram, request_context.config.get_admin_user_id()).await?;
+                send_daily_report(
+                    request_context.database,
+                    &request_context.telegram,
+                    request_context.config.get_admin_user_id(),
+                )
+                .await?;
             }
         }
 

@@ -30,8 +30,7 @@ impl EmojiTagLift {
             if count < MIN_COUNT {
                 continue;
             }
-            let lift = count as f64 * total
-                / (emoji_totals[&emoji] as f64 * tag_totals[&tag] as f64);
+            let lift = count as f64 * total / (emoji_totals[&emoji] as f64 * tag_totals[&tag] as f64);
             tags_for_emoji
                 .entry(emoji.clone())
                 .or_default()

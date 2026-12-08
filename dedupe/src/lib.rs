@@ -27,7 +27,12 @@ pub fn same_image(a: &DynamicImage, b: &DynamicImage) -> Result<bool, Unexpected
     let visible: Vec<bool> = a[3].iter().zip(&b[3]).map(|(x, y)| x.max(*y) > 0.0).collect();
     Ok((0..4).all(|c| {
         let d: Vec<f32> = a[c].iter().zip(&b[c]).map(|(x, y)| x - y).collect();
-        let mut v: Vec<f32> = blur(&d, w, h).into_iter().zip(&visible).filter(|(_, v)| **v).map(|(x, _)| x.abs()).collect();
+        let mut v: Vec<f32> = blur(&d, w, h)
+            .into_iter()
+            .zip(&visible)
+            .filter(|(_, v)| **v)
+            .map(|(x, _)| x.abs())
+            .collect();
         if v.is_empty() {
             return true;
         }
@@ -43,19 +48,22 @@ fn planes(img: &DynamicImage) -> [Vec<f32>; 4] {
     let img = img.to_rgba8();
     let mut p: [Vec<f32>; 4] = Default::default();
     for px in img.pixels() {
-        let a = px.0[3] as f32 / 255.0;
-        let (r, g, b) = (px.0[0] as f32 * a, px.0[1] as f32 * a, px.0[2] as f32 * a);
-        p[0].push(0.299 * r + 0.587 * g + 0.114 * b);
-        p[1].push(-0.1687 * r - 0.3313 * g + 0.5 * b);
-        p[2].push(0.5 * r - 0.4187 * g - 0.0813 * b);
-        p[3].push(px.0[3] as f32);
+        let a = f32::from(px.0[3]) / 255.0;
+        let (r, g, b) = (f32::from(px.0[0]) * a, f32::from(px.0[1]) * a, f32::from(px.0[2]) * a);
+        p[0].push(0.114f32.mul_add(b, 0.587f32.mul_add(g, 0.299 * r)));
+        p[1].push(0.5f32.mul_add(b, 0.3313f32.mul_add(-g, -0.1687 * r)));
+        p[2].push(0.0813f32.mul_add(-b, 0.4187f32.mul_add(-g, 0.5 * r)));
+        p[3].push(f32::from(px.0[3]));
     }
     p
 }
 
 fn blur(v: &[f32], w: usize, h: usize) -> Vec<f32> {
+    #[expect(clippy::cast_possible_truncation)]
     let r = (3.0 * SIGMA).ceil() as isize;
-    let k: Vec<f32> = (-r..=r).map(|i| (-(i * i) as f32 / (2.0 * SIGMA * SIGMA)).exp()).collect();
+    let k: Vec<f32> = (-r..=r)
+        .map(|i| (-(i * i) as f32 / (2.0 * SIGMA * SIGMA)).exp())
+        .collect();
     let sum: f32 = k.iter().sum();
     let k: Vec<f32> = k.iter().map(|x| x / sum).collect();
     let pass = |v: &[f32], horizontal: bool| {
@@ -66,11 +74,11 @@ fn blur(v: &[f32], w: usize, h: usize) -> Vec<f32> {
                     .iter()
                     .enumerate()
                     .map(|(j, kj)| {
-                        let o = j as isize - r;
+                        let o = j.cast_signed() - r;
                         let (xx, yy) = if horizontal {
-                            ((x as isize + o).clamp(0, w as isize - 1) as usize, y)
+                            (x.saturating_add_signed(o).min(w - 1), y)
                         } else {
-                            (x, (y as isize + o).clamp(0, h as isize - 1) as usize)
+                            (x, y.saturating_add_signed(o).min(h - 1))
                         };
                         kj * v[yy * w + xx]
                     })
@@ -160,16 +168,14 @@ mod tests {
             successful: 0,
             not_successful_pairs: vec![],
         };
-        for (a, b) in images.iter().tuple_combinations() {
-            if same_image(&a.1, &b.1).expect(TEST_CODE_TO_WORK) == expected_result
-            {
+        for [a, b] in images.iter().array_combinations() {
+            if same_image(&a.1, &b.1).expect(TEST_CODE_TO_WORK) == expected_result {
                 stats.successful += 1;
             } else {
                 stats.not_successful += 1;
-                stats.not_successful_pairs.push((
-                    a.0.to_string_lossy().to_string(),
-                    b.0.to_string_lossy().to_string(),
-                ));
+                stats
+                    .not_successful_pairs
+                    .push((a.0.to_string_lossy().to_string(), b.0.to_string_lossy().to_string()));
             }
         }
         stats
@@ -178,31 +184,18 @@ mod tests {
     #[test]
     fn detects_different_stickers() {
         let stats = test_case_iter("different", false);
-        println!(
-            "different stickers that were detected as different (correct): {}",
-            stats.successful
-        );
-        println!(
-            "different stickers that were detected as same (incorrect): {}",
-            stats.not_successful
-        );
-        println!("incorrect pairs: {:?}", stats.not_successful_pairs);
-        assert_eq!(stats.not_successful, 0);
+        assert_eq!(stats.not_successful, 0, "pairs detected as same: {:?}", stats.not_successful_pairs);
     }
 
     #[test]
     fn detects_same_stickers() {
         let stats = test_case_iter("same", true);
-        println!(
-            "same stickers that were detected as same (correct): {}",
-            stats.successful
+        assert!(
+            stats.successful >= 394,
+            "{} detected as same, pairs detected as different: {:?}",
+            stats.successful,
+            stats.not_successful_pairs
         );
-        println!(
-            "same stickers that were detected as different (incorrect): {}",
-            stats.not_successful
-        );
-        println!("incorrect pairs: {:?}", stats.not_successful_pairs);
-        assert!(stats.successful >= 394);
         // ideally, this would be 0, but we'll need to do something more sophisticated for that ._.
         // assert_eq!(stats.not_successful, 0);
     }
@@ -210,8 +203,8 @@ mod tests {
     #[test]
     fn requires_512_px_on_the_longer_side() {
         let img = |w, h| DynamicImage::new_rgba8(w, h);
-        assert!(same_image(&img(320, 320), &img(320, 320)).is_err());
-        assert!(same_image(&img(512, 300), &img(512, 300)).unwrap());
-        assert!(!same_image(&img(512, 300), &img(300, 512)).unwrap());
+        same_image(&img(320, 320), &img(320, 320)).expect_err("too small");
+        assert!(same_image(&img(512, 300), &img(512, 300)).expect("comparable"));
+        assert!(!same_image(&img(512, 300), &img(300, 512)).expect("comparable"));
     }
 }

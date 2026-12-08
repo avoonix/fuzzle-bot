@@ -53,11 +53,7 @@ pub struct LoginUrl {
 
 impl InlineKeyboardButton {
     fn new(text: impl Into<String>, kind: InlineKeyboardButtonKind) -> Self {
-        Self {
-            text: text.into(),
-            kind,
-            style: None,
-        }
+        Self { text: text.into(), kind, style: None }
     }
 
     pub fn callback(text: impl Into<String>, data: impl Into<String>) -> Self {
@@ -172,7 +168,10 @@ pub struct KeyboardButtonRequestUsers {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum InlineQueryResult {
     Article(InlineQueryResultArticle),
-    Sticker { id: String, sticker_file_id: TelegramFileId },
+    Sticker {
+        id: String,
+        sticker_file_id: TelegramFileId,
+    },
 }
 
 impl InlineQueryResult {
@@ -264,7 +263,8 @@ pub struct Sticker {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thumbnail: Option<PhotoSize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub emoji: Option<String>,    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emoji: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub set_name: Option<String>,
 }
 

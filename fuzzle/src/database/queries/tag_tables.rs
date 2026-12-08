@@ -1,12 +1,14 @@
 use std::collections::{HashMap, HashSet};
 
-use chrono::NaiveDateTime;
 use crate::database::BatchExecute;
-use diesel::prelude::*;
-use crate::database::sql_query;
-use diesel::sql_types::Text;
 use crate::database::PublicRule;
-use crate::database::schema::{bot_state, e621_alias, e621_implication, e621_tag, sticker_file_tag_vote, tag, tag_alias, tag_closure};
+use crate::database::schema::{
+    bot_state, e621_alias, e621_implication, e621_tag, sticker_file_tag_vote, tag, tag_alias, tag_closure,
+};
+use crate::database::sql_query;
+use chrono::NaiveDateTime;
+use diesel::prelude::*;
+use diesel::sql_types::Text;
 use itertools::Itertools;
 use num_traits::FromPrimitive;
 
@@ -15,7 +17,6 @@ use crate::tags::Category;
 use super::{Database, DatabaseError};
 
 pub const OWN_TAG: i64 = 0;
-pub const E621_TAG: i64 = 1;
 
 const MIN_RESOLVE_SCORE: f64 = 0.7;
 
@@ -61,7 +62,9 @@ impl Database {
     #[tracing::instrument(skip(self), err(Debug))]
     pub async fn set_e621_checked(&self, checked_at: NaiveDateTime) -> Result<(), DatabaseError> {
         self.exec(move |conn| {
-            diesel::update(bot_state::table).set(bot_state::e621_checked_at.eq(checked_at)).execute(conn)?;
+            diesel::update(bot_state::table)
+                .set(bot_state::e621_checked_at.eq(checked_at))
+                .execute(conn)?;
             Ok(())
         })
         .await
@@ -123,7 +126,7 @@ impl Database {
              SELECT j.value, t.id, 0 FROM tag t JOIN json_each(t.aliases) j
              WHERE t.source = 0 AND t.aliases IS NOT NULL ORDER BY t.id;
              INSERT OR IGNORE INTO tag_alias (alias, tag, source) SELECT alias, tag, 1 FROM e621_alias;
-             DELETE FROM tag_alias WHERE alias IN (SELECT id FROM tag);"
+             DELETE FROM tag_alias WHERE alias IN (SELECT id FROM tag);",
         )?;
 
         conn.batch_execute(
@@ -140,7 +143,7 @@ impl Database {
                      UNION SELECT tag, tag FROM edge UNION SELECT implied, implied FROM edge
                      UNION SELECT c.tag, e.implied FROM closure c JOIN edge e ON e.tag = c.implied
                  )
-             INSERT INTO tag_closure (tag, implied) SELECT tag, implied FROM closure;"
+             INSERT INTO tag_closure (tag, implied) SELECT tag, implied FROM closure;",
         )?;
 
         let renamed: Vec<String> = sticker_file_tag_vote::table
@@ -198,10 +201,16 @@ impl Database {
                 .load(conn)?;
             let mut snapshot = TagSnapshot::default();
             for (id, category) in categories {
-                snapshot.categories.insert(id, Category::from_i64(category).unwrap_or_default());
+                snapshot
+                    .categories
+                    .insert(id, Category::from_i64(category).unwrap_or_default());
             }
             for (tag, implied) in closure {
-                snapshot.implied_by.entry(implied.clone()).or_default().push(tag.clone());
+                snapshot
+                    .implied_by
+                    .entry(implied.clone())
+                    .or_default()
+                    .push(tag.clone());
                 snapshot.implications.entry(tag).or_default().push(implied);
             }
             Ok(snapshot)
@@ -216,7 +225,13 @@ impl Database {
             return Ok(vec![]);
         }
         let (prefix, trigram) = self.scored_matches(&query).await?;
-        Ok(prefix.into_iter().chain(trigram).map(|(tag, _)| tag).unique().take(limit).collect())
+        Ok(prefix
+            .into_iter()
+            .chain(trigram)
+            .map(|(tag, _)| tag)
+            .unique()
+            .take(limit)
+            .collect())
     }
 
     #[tracing::instrument(skip(self), err(Debug))]
@@ -234,7 +249,9 @@ impl Database {
             (Some(p), Some(t)) => Some(if p.1 > t.1 { p } else { t }),
             (p, t) => p.or(t),
         };
-        Ok(best.filter(|(_, score)| *score >= MIN_RESOLVE_SCORE).map(|(tag, _)| tag))
+        Ok(best
+            .filter(|(_, score)| *score >= MIN_RESOLVE_SCORE)
+            .map(|(tag, _)| tag))
     }
 
     #[tracing::instrument(skip(self), err(Debug))]
@@ -284,7 +301,11 @@ impl Database {
             }})
             .await?;
         let length = |s: &str| s.chars().count() as f64;
-        let prefix = rows.0.into_iter().map(|r| (r.a, length(query) / length(&r.b))).collect();
+        let prefix = rows
+            .0
+            .into_iter()
+            .map(|r| (r.a, length(query) / length(&r.b)))
+            .collect();
         let wanted = padded_trigrams(query);
         let trigram = rows
             .1
@@ -302,7 +323,12 @@ impl Database {
 }
 
 fn padded_trigrams(text: &str) -> HashSet<String> {
-    format!("__{text}__").chars().collect_vec().windows(3).map(|w| w.iter().collect()).collect()
+    format!("__{text}__")
+        .chars()
+        .collect_vec()
+        .windows(3)
+        .map(|w| w.iter().collect())
+        .collect()
 }
 
 fn escape_glob(text: &str) -> String {
@@ -313,4 +339,3 @@ fn escape_glob(text: &str) -> String {
         })
         .collect()
 }
-

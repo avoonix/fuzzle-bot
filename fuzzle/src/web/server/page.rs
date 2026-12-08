@@ -1,26 +1,17 @@
-use actix_web::web::{route, Form};
-use actix_web::web::{Data, Query};
-use actix_web::{
-    get, post, App, HttpRequest, HttpResponse, HttpServer, Responder, Result as ActixResult,
-};
+#![expect(clippy::future_not_send)]
+
+use actix_web::web::Data;
+use actix_web::web::Form;
+use actix_web::{HttpRequest, Responder, Result as ActixResult, get, post};
 use actix_web_lab::extract::Path;
-use chrono::{DateTime, NaiveDateTime};
+use chrono::DateTime;
 use itertools::Itertools;
-use maud::{html, Markup, PreEscaped, DOCTYPE};
-use nom::combinator::eof;
-use nom::sequence::terminated;
-use nom::Finish;
+use maud::{DOCTYPE, Markup, PreEscaped, html};
 use serde::Deserialize;
 
 use crate::background_tasks::TagManagerService;
-use crate::bot::{InternalError, UserError};
-use crate::database::{Database, Order, Sticker, StickerSet};
-use crate::inline::{
-    get_last_input_match_list_and_other_input_closest_matches, parse_comma_separated_tags,
-};
-use crate::services::Services;
-use crate::sticker::resolve_file_hashes_to_sticker_ids_and_clean_up_unreferenced_files;
-use crate::util::{Emoji, Required, StickerId, StickerSetId, format_relative_time, parse_first_emoji};
+use crate::database::{Order, Sticker, StickerSet};
+use crate::util::{Emoji, Required, StickerId, StickerSetId, parse_first_emoji};
 use crate::web::shared::AppState;
 
 use super::OptionalAuthenticatedUser;
@@ -30,7 +21,7 @@ pub async fn index(
     req: HttpRequest,
     data: Data<AppState>,
 
-    OptionalAuthenticatedUser { auth_data }: OptionalAuthenticatedUser,
+    OptionalAuthenticatedUser { auth_data: _ }: OptionalAuthenticatedUser,
 ) -> ActixResult<Markup> {
     let host = format!("{}", req.uri());
     let title = "fuzzle bot";
@@ -93,7 +84,7 @@ pub async fn index(
                         (emoji_list_item(&emoji.0, Some(format!("{}", emoji.1))))
                     }
         }
-            
+
             (link_btn("/tags".to_string(), "All Tags".to_string()))
             (link_btn("/emojis".to_string(), "All Emojis".to_string()))
 
@@ -102,11 +93,7 @@ pub async fn index(
     Ok(page(&host, title, desc, lang, content))
 }
 
-pub fn tag_list_item(
-    tag_manager: &TagManagerService,
-    tag: &str,
-    counter: Option<String>,
-) -> Markup {
+pub fn tag_list_item(tag_manager: &TagManagerService, tag: &str, counter: Option<String>) -> Markup {
     html! {
         a class="tag" style={"--foreground: "(tag_manager.get_category(tag).unwrap_or_default().to_color_name())";"} href={ "/tag/" (tag) } {
             (tag)
@@ -146,19 +133,10 @@ pub fn emoji_list_item(emoji: &Emoji, counter: Option<String>) -> Markup {
 }
 
 #[post("/search-tags")]
-pub async fn search_tags(
-    user_input: Form<SearchTagsForm>,
-    data: Data<AppState>,
-) -> ActixResult<Markup> {
+pub async fn search_tags(user_input: Form<SearchTagsForm>, data: Data<AppState>) -> ActixResult<Markup> {
     let suggested_tags = data
         .tag_manager
-        .find_tags(
-            &user_input
-                .name
-                .split(" ")
-                .map(|s| s.to_string())
-                .collect_vec(),
-        )
+        .find_tags(&user_input.name.split(" ").map(|s| s.to_string()).collect_vec())
         .await?
         .into_iter()
         .take(20)
@@ -210,11 +188,7 @@ async fn sticker_set(
     data: Data<AppState>,
     req: HttpRequest,
 ) -> actix_web::Result<impl Responder> {
-    let set = data
-        .database
-        .get_sticker_set_by_id(&set_id)
-        .await?
-        .required()?;
+    let set = data.database.get_sticker_set_by_id(&set_id).await?.required()?;
     set.last_fetched.required()?; // TODO: better error
     let stickers = data.database.get_all_stickers_in_set(&set_id).await?;
     let overlapping_sets = data
@@ -228,10 +202,7 @@ async fn sticker_set(
         .database
         .get_owned_sticker_sets(set.created_by_user_id.required()?, 20, 0)
         .await?;
-    let tags = data
-        .database
-        .get_all_sticker_set_tag_counts(&set_id)
-        .await?;
+    let tags = data.database.get_all_sticker_set_tag_counts(&set_id).await?;
 
     let host = format!("{}", req.uri());
     let title = "fuzzle bot";
@@ -310,11 +281,7 @@ async fn sticker_page(
         .get_sticker_set_by_sticker_id(&sticker_id)
         .await?
         .required()?;
-    let sticker = data
-        .database
-        .get_sticker_by_id(&sticker_id)
-        .await?
-        .required()?;
+    let sticker = data.database.get_sticker_by_id(&sticker_id).await?.required()?;
     let other_sets = data
         .database
         .get_sets_containing_file(&sticker.sticker_file_id)
@@ -336,7 +303,11 @@ async fn sticker_page(
     };
 
     let similar_embedding = {
-        let (matches, _) = data.services.similarity.find_similar_stickers(sticker_id.clone(), 20, 0).await?;
+        let (matches, _) = data
+            .services
+            .similarity
+            .find_similar_stickers(sticker_id.clone(), 20, 0)
+            .await?;
         let stickers = data.services.similarity.matches_to_stickers(matches).await?;
         stickers.into_iter().map(|(s, _)| s).collect_vec()
     };
@@ -359,7 +330,7 @@ async fn sticker_page(
                 "Tags: "
                 div class="tag-container" {
                     @for tag in &tags {
-                        (tag_list_item(&data.tag_manager, &tag, None))
+                        (tag_list_item(&data.tag_manager, tag, None))
                     }
                 }
                 h1 {
@@ -470,12 +441,6 @@ pub async fn not_found() -> impl Responder {
 // }
 
 #[derive(Deserialize)]
-struct TagForm {
-    query: String,
-    sticker_id: StickerId,
-}
-
-#[derive(Deserialize)]
 struct SearchTagsForm {
     name: String,
 }
@@ -526,9 +491,9 @@ pub fn page(host: &str, title: &str, desc: &str, lang: &str, content: Markup) ->
 mod strings {
 
     pub static DESCRIPTION: &str = "description";
-    pub static NOT_FOUND_COMMENT: &str = "<!-- IE needs 512+ bytes: https://docs.microsoft.com/archive/blogs/ieinternals/friendly-http-error-pages -->";
-    pub static NOT_FOUND_MESSAGE: &str =
-        "Sorry, but the page you were trying to view does not exist.";
+    pub static NOT_FOUND_COMMENT: &str =
+        "<!-- IE needs 512+ bytes: https://docs.microsoft.com/archive/blogs/ieinternals/friendly-http-error-pages -->";
+    pub static NOT_FOUND_MESSAGE: &str = "Sorry, but the page you were trying to view does not exist.";
     pub static NOT_FOUND_STYLE: &str = "
             * {
                 line-height: 1.2;
@@ -579,87 +544,6 @@ mod strings {
     pub static VIEWPORT: &str = "viewport";
     pub static VIEWPORT_CONTENT: &str = "width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=0";
     pub static WEBSITE: &str = "website";
-    pub static WEBAPP_LOGIN_SCRIPT: &str = r#"
-var locationHash = '';
-try {
-    locationHash = location.hash.toString();
-} catch (e) {}
-
-var initParams = urlParseHashParams(locationHash);
-sessionStorageSet('initParams', initParams);
-
-submitTelegramLogin(initParams.tgWebAppData);
-
- function submitTelegramLogin(initData) {
-            
-            if (!initData) {
-                console.error('No initData available - are you running this outside of a Telegram Web App?');
-                return;
-            }
-
-            // Create the URL with the initData as a query parameter
-            const loginUrl = `/login-webapp?${initData}`;
-            
-            // Redirect to the login endpoint
-            window.location.href = loginUrl;
-        }
-
-function urlParseHashParams(locationHash) {
-    locationHash = locationHash.replace(/^#/, '');
-    var params = {};
-    if (!locationHash.length) {
-      return params;
-    }
-    if (locationHash.indexOf('=') < 0 && locationHash.indexOf('?') < 0) {
-      params._path = urlSafeDecode(locationHash);
-      return params;
-    }
-    var qIndex = locationHash.indexOf('?');
-    if (qIndex >= 0) {
-      var pathParam = locationHash.substr(0, qIndex);
-      params._path = urlSafeDecode(pathParam);
-      locationHash = locationHash.substr(qIndex + 1);
-    }
-    var query_params = urlParseQueryString(locationHash);
-    for (var k in query_params) {
-      params[k] = query_params[k];
-    }
-    return params;
-  }
-
-  function urlParseQueryString(queryString) {
-    var params = {};
-    if (!queryString.length) {
-      return params;
-    }
-    var queryStringParams = queryString.split('&');
-    var i, param, paramName, paramValue;
-    for (i = 0; i < queryStringParams.length; i++) {
-      param = queryStringParams[i].split('=');
-      paramName = urlSafeDecode(param[0]);
-      paramValue = param[1] == null ? null : urlSafeDecode(param[1]);
-      params[paramName] = paramValue;
-    }
-    return params;
-  }
-
-function urlSafeDecode(urlencoded) {
-    try {
-      urlencoded = urlencoded.replace(/\+/g, '%20');
-      return decodeURIComponent(urlencoded);
-    } catch (e) {
-      return urlencoded;
-    }
-  }
-    function sessionStorageSet(key, value) {
-    try {
-      window.sessionStorage.setItem('__uwu__' + key, JSON.stringify(value));
-      window.localStorage.setItem('__uwu__' + key, JSON.stringify(value));
-      return true;
-    } catch(e) {}
-    return false;
-  }
-    "#;
 }
 
 #[get("/tag/{tagId}")]
@@ -676,8 +560,7 @@ async fn tag_page(
         .await?; // TODO: use default blacklist
     let emojis = data
         .lift_service
-        .suggest_emojis_for_tag(tag_id.clone())
-        .await?
+        .suggest_emojis_for_tag(tag_id.clone())?
         .into_iter()
         .take(10)
         .collect_vec();
@@ -730,8 +613,7 @@ async fn emoji_page(
         .await?;
     let tags = data
         .lift_service
-        .suggest_tags_for_emoji(emoji.clone())
-        .await?
+        .suggest_tags_for_emoji(emoji.clone())?
         .into_iter()
         .take(10)
         .collect_vec();
@@ -783,13 +665,15 @@ async fn sticker_set_timeline_page(
     data: Data<AppState>,
     req: HttpRequest,
 ) -> actix_web::Result<impl Responder> {
-        let set = data // TODO: set is not required
-            .database
-            .get_sticker_set_by_id(&set_id)
-            .await?
-            .required()?;
-    let groups = data.services.sticker
-        .get_sticker_set_timeline(&set_id)
+    let set = data // TODO: set is not required
+        .database
+        .get_sticker_set_by_id(&set_id)
+        .await?
+        .required()?;
+    let groups = data
+        .services
+        .sticker
+        .get_sticker_set_timeline(&set_id, chrono::Utc::now().naive_utc())
         .await?;
     let r = groups
         .into_iter()
@@ -830,11 +714,7 @@ pub struct TimelineItem {
     pub content: Markup,
 }
 
-pub fn timeline(
-    items: &[TimelineItem],
-    wrap_with_div: bool,
-    last_header: Option<Markup>,
-) -> Markup {
+pub fn timeline(items: &[TimelineItem], wrap_with_div: bool, last_header: Option<Markup>) -> Markup {
     let timeline_items = html! {
     @for timeline_item in items {
                        div class="timeline-section" {
@@ -906,26 +786,23 @@ pub fn infinite_scroll_trigger(url: impl Into<String>, swap_target: impl Into<St
 }
 
 #[get("/timeline/stickers")]
-async fn sticker_timeline_page(
-    data: Data<AppState>,
-    req: HttpRequest,
-) -> actix_web::Result<impl Responder> {
+async fn sticker_timeline_page(data: Data<AppState>, req: HttpRequest) -> actix_web::Result<impl Responder> {
     let host = format!("{}", req.uri());
     let title = "fuzzle bot";
     let desc = "Hi there";
     let lang = "en";
 
-    let Some((after, groups)) = data.services.sticker
+    let Some((after, groups)) = data
+        .services
+        .sticker
         .get_all_sticker_timeline(100, chrono::Utc::now().naive_utc())
-        .await? else {
-            return Ok(page(&host, title, desc, lang, html! {"End"}))
-        };
+        .await?
+    else {
+        return Ok(page(&host, title, desc, lang, html! {"End"}));
+    };
     let r = groups
         .into_iter()
-        .map(|(header, stickers)| TimelineItem {
-            header,
-            content: sticker_grid(stickers),
-        })
+        .map(|(header, stickers)| TimelineItem { header, content: sticker_grid(stickers) })
         .collect_vec();
 
     let content = html! {
@@ -944,21 +821,15 @@ async fn sticker_timeline_page(
 async fn sticker_timeline_page_fragment(
     Path(after): Path<i64>,
     data: Data<AppState>,
-    req: HttpRequest,
 ) -> actix_web::Result<impl Responder> {
     let after = DateTime::from_timestamp(after, 0).required()?.naive_utc();
     // TODO: fragments should be served with noindex header
-    let Some((after, groups)) = data.services.sticker
-        .get_all_sticker_timeline(100, after)
-        .await? else {
-            return Ok(html! {"End"})
-        };
+    let Some((after, groups)) = data.services.sticker.get_all_sticker_timeline(100, after).await? else {
+        return Ok(html! {"End"});
+    };
     let r = groups
         .into_iter()
-        .map(|(header, stickers)| TimelineItem {
-            header,
-            content: sticker_grid(stickers),
-        })
+        .map(|(header, stickers)| TimelineItem { header, content: sticker_grid(stickers) })
         .collect_vec();
 
     Ok(timeline(
@@ -1002,11 +873,7 @@ async fn emojis_page(data: Data<AppState>, req: HttpRequest) -> actix_web::Resul
 }
 
 #[get("/fragment/emojis/{page}")]
-async fn emojis_page_fragment(
-    Path(page): Path<i64>,
-    data: Data<AppState>,
-    req: HttpRequest,
-) -> actix_web::Result<impl Responder> {
+async fn emojis_page_fragment(Path(page): Path<i64>, data: Data<AppState>) -> actix_web::Result<impl Responder> {
     let offset = page * 300; // TODO: higher limit, constant
     let emojis = data.database.get_most_used_emojis(300, offset).await?;
     if emojis.is_empty() {
@@ -1025,13 +892,15 @@ async fn emojis_page_fragment(
 }
 
 #[get("/timeline/sets")]
-async fn set_timeline_page(
-    data: Data<AppState>,
-    req: HttpRequest,
-) -> actix_web::Result<impl Responder> {
-    let Some((after, groups)) = data.services.sticker
+async fn set_timeline_page(data: Data<AppState>, req: HttpRequest) -> actix_web::Result<impl Responder> {
+    let Some((after, groups)) = data
+        .services
+        .sticker
         .get_all_sticker_set_timeline(100, chrono::Utc::now().naive_utc())
-        .await? else { return Ok(html!{"End"})};
+        .await?
+    else {
+        return Ok(html! {"End"});
+    };
     let r = groups
         .into_iter()
         .map(|(header, stickers)| TimelineItem {
@@ -1058,16 +927,12 @@ async fn set_timeline_page(
 }
 
 #[get("/fragment/timeline/sets/{after}")]
-async fn set_timeline_page_fragment(
-    Path(after): Path<i64>,
-    data: Data<AppState>,
-    req: HttpRequest,
-) -> actix_web::Result<impl Responder> {
+async fn set_timeline_page_fragment(Path(after): Path<i64>, data: Data<AppState>) -> actix_web::Result<impl Responder> {
     let after = DateTime::from_timestamp(after, 0).required()?.naive_utc();
     // TODO: fragments should be served with noindex header
-    let Some((after, groups)) = data.services.sticker
-        .get_all_sticker_set_timeline(100, after)
-        .await? else {return Ok(html!{"End"})};
+    let Some((after, groups)) = data.services.sticker.get_all_sticker_set_timeline(100, after).await? else {
+        return Ok(html! {"End"});
+    };
     let r = groups
         .into_iter()
         .map(|(header, stickers)| TimelineItem {
@@ -1117,11 +982,7 @@ async fn tags_page(data: Data<AppState>, req: HttpRequest) -> actix_web::Result<
 }
 
 #[get("/fragment/tags/{page}")]
-async fn tags_page_fragment(
-    Path(page): Path<i64>,
-    data: Data<AppState>,
-    req: HttpRequest,
-) -> actix_web::Result<impl Responder> {
+async fn tags_page_fragment(Path(page): Path<i64>, data: Data<AppState>) -> actix_web::Result<impl Responder> {
     let offset = page * 100; // TODO: higher limit, constant
     let tags = data.database.get_popular_tags(300, offset).await?;
     if tags.is_empty() {

@@ -1,27 +1,21 @@
-use telegram::UserId;
-use diesel::delete;
+use crate::database::sql_query;
 use diesel::dsl::count_star;
-use diesel::dsl::exists;
-use diesel::dsl::not;
-use crate::database::sql;
 use diesel::insert_into;
 use diesel::prelude::*;
-use crate::database::sql_query;
 use diesel::sql_types::BigInt;
 use diesel::sql_types::Text;
 use itertools::Itertools;
 use std::collections::HashMap;
+use telegram::UserId;
 
+use crate::database::BatchExecute;
 use crate::database::model::PopularTag;
-use crate::database::UserStats;
+use crate::tags::votes::{self, Closure, Votes};
 use crate::util::Emoji;
 use crate::util::StickerFileId;
 use crate::util::StickerSetId;
-use crate::tags::votes::{self, Closure, Votes};
-use crate::database::BatchExecute;
 use diesel::sql_types::Nullable;
 
-use super::sticker::max;
 use super::DatabaseError;
 use super::tag_model;
 use crate::database::PublicRule;
@@ -86,17 +80,34 @@ impl Database {
     }
 
     #[tracing::instrument(skip(self), err(Debug))]
-    pub async fn set_own_vote(&self, file: StickerFileId, tag: String, user: UserId, vote: Option<i64>) -> Result<(), DatabaseError> {
+    pub async fn set_own_vote(
+        &self,
+        file: StickerFileId,
+        tag: String,
+        user: UserId,
+        vote: Option<i64>,
+    ) -> Result<(), DatabaseError> {
         let rule = self.rule.clone();
         self.exec(move |conn| {
             conn.immediate_transaction(|conn| {
-                diesel::delete(sticker_file_tag_vote::table.filter(
-                    sticker_file_tag_vote::sticker_file_id.eq(&file).and(sticker_file_tag_vote::tag.eq(&tag)).and(sticker_file_tag_vote::user_id.eq(user)).and(sticker_file_tag_vote::is_model.eq(false)),
-                ))
+                diesel::delete(
+                    sticker_file_tag_vote::table.filter(
+                        sticker_file_tag_vote::sticker_file_id
+                            .eq(&file)
+                            .and(sticker_file_tag_vote::tag.eq(&tag))
+                            .and(sticker_file_tag_vote::user_id.eq(user))
+                            .and(sticker_file_tag_vote::is_model.eq(false)),
+                    ),
+                )
                 .execute(conn)?;
                 if let Some(vote) = vote {
                     insert_into(sticker_file_tag_vote::table)
-                        .values((sticker_file_tag_vote::sticker_file_id.eq(&file), sticker_file_tag_vote::tag.eq(&tag), sticker_file_tag_vote::user_id.eq(user), sticker_file_tag_vote::vote.eq(vote)))
+                        .values((
+                            sticker_file_tag_vote::sticker_file_id.eq(&file),
+                            sticker_file_tag_vote::tag.eq(&tag),
+                            sticker_file_tag_vote::user_id.eq(user),
+                            sticker_file_tag_vote::vote.eq(vote),
+                        ))
                         .execute(conn)?;
                 }
                 refresh_public_tags(conn, &[file.to_string()], &rule)
@@ -110,7 +121,12 @@ impl Database {
     pub async fn own_votes(&self, file: StickerFileId, user: UserId) -> Result<HashMap<String, i64>, DatabaseError> {
         self.exec(move |conn| {
             Ok(sticker_file_tag_vote::table
-                .filter(sticker_file_tag_vote::sticker_file_id.eq(&file).and(sticker_file_tag_vote::user_id.eq(user)).and(sticker_file_tag_vote::is_model.eq(false)))
+                .filter(
+                    sticker_file_tag_vote::sticker_file_id
+                        .eq(&file)
+                        .and(sticker_file_tag_vote::user_id.eq(user))
+                        .and(sticker_file_tag_vote::is_model.eq(false)),
+                )
                 .select((sticker_file_tag_vote::tag, sticker_file_tag_vote::vote))
                 .load(conn)?
                 .into_iter()
@@ -153,7 +169,9 @@ impl Database {
             let votes = load_votes(conn, &file)?;
             let model = tag_model::load_model_votes(conn, &file, &rule)?;
             let closure = load_closure(conn, votes.keys().map(|(tag, _)| tag).chain(model.keys()))?;
-            Ok(votes::user_view(&votes, &model, &closure, user, rule.min_votes).into_iter().collect())
+            Ok(votes::user_view(&votes, &model, &closure, user, rule.min_votes)
+                .into_iter()
+                .collect())
         })
         .await
     }
@@ -207,28 +225,25 @@ impl Database {
 
     #[tracing::instrument(skip(self), err(Debug))]
     pub async fn get_popular_tags(&self, limit: i64, offset: i64) -> Result<Vec<PopularTag>, DatabaseError> {
-        self
-            .exec(move |conn| {
-                let tags = sticker_file_tag::table
-                    .group_by((sticker_file_tag::tag))
-                    .select((sticker_file_tag::tag, count_star()))
-                    .order(count_star().desc())
-                    .limit(limit)
-                    .offset(offset)
-                    .load(conn)?;
+        self.exec(move |conn| {
+            let tags = sticker_file_tag::table
+                .group_by(sticker_file_tag::tag)
+                .select((sticker_file_tag::tag, count_star()))
+                .order(count_star().desc())
+                .limit(limit)
+                .offset(offset)
+                .load(conn)?;
 
-                Ok(tags
-                    .into_iter()
-                    .map(|(name, count)| PopularTag { name, count })
-                    .collect_vec())
-            })
-            .await
+            Ok(tags
+                .into_iter()
+                .map(|(name, count)| PopularTag { name, count })
+                .collect_vec())
+        })
+        .await
     }
 
     #[tracing::instrument(skip(self), err(Debug))]
-    pub async fn get_all_tag_emoji_pairs(
-        &self,
-    ) -> Result<Vec<(Emoji, String, i64)>, DatabaseError> {
+    pub async fn get_all_tag_emoji_pairs(&self) -> Result<Vec<(Emoji, String, i64)>, DatabaseError> {
         self.exec(move |conn| {
             let rows: Vec<EmojiTagCount> = sql_query(concat!(
                 "SELECT st.emoji AS emoji, t.tag AS tag, count(*) AS count FROM (",
@@ -291,11 +306,24 @@ struct TagName {
     tag: String,
 }
 
-pub(super) fn tag_names(conn: &mut SqliteConnection, query: &'static str, bind: String) -> Result<Vec<String>, DatabaseError> {
-    Ok(sql_query(query).bind::<Text, _>(bind).load::<TagName>(conn)?.into_iter().map(|row| row.tag).collect())
+pub(super) fn tag_names(
+    conn: &mut SqliteConnection,
+    query: &'static str,
+    bind: String,
+) -> Result<Vec<String>, DatabaseError> {
+    Ok(sql_query(query)
+        .bind::<Text, _>(bind)
+        .load::<TagName>(conn)?
+        .into_iter()
+        .map(|row| row.tag)
+        .collect())
 }
 
-pub(super) fn tag_counts(conn: &mut SqliteConnection, query: &'static str, bind: String) -> Result<Vec<(String, i64)>, DatabaseError> {
+pub(super) fn tag_counts(
+    conn: &mut SqliteConnection,
+    query: &'static str,
+    bind: String,
+) -> Result<Vec<(String, i64)>, DatabaseError> {
     Ok(sql_query(query)
         .bind::<Text, _>(bind)
         .load::<TagCount>(conn)?
@@ -306,7 +334,11 @@ pub(super) fn tag_counts(conn: &mut SqliteConnection, query: &'static str, bind:
 
 pub(super) fn load_votes(conn: &mut SqliteConnection, file: &StickerFileId) -> QueryResult<Votes> {
     Ok(sticker_file_tag_vote::table
-        .filter(sticker_file_tag_vote::sticker_file_id.eq(file).and(sticker_file_tag_vote::is_model.eq(false)))
+        .filter(
+            sticker_file_tag_vote::sticker_file_id
+                .eq(file)
+                .and(sticker_file_tag_vote::is_model.eq(false)),
+        )
         .select((sticker_file_tag_vote::tag, sticker_file_tag_vote::user_id, sticker_file_tag_vote::vote))
         .load::<(String, Option<UserId>, i64)>(conn)?
         .into_iter()
@@ -314,10 +346,17 @@ pub(super) fn load_votes(conn: &mut SqliteConnection, file: &StickerFileId) -> Q
         .collect())
 }
 
-pub(super) fn load_closure<'a>(conn: &mut SqliteConnection, tags: impl Iterator<Item = &'a String>) -> QueryResult<Closure> {
+pub(super) fn load_closure<'a>(
+    conn: &mut SqliteConnection,
+    tags: impl Iterator<Item = &'a String>,
+) -> QueryResult<Closure> {
     let mut closure = Closure::new();
     for (tag, implied) in tag_closure::table
-        .filter(tag_closure::tag.ne(tag_closure::implied).and(tag_closure::tag.eq_any(tags)))
+        .filter(
+            tag_closure::tag
+                .ne(tag_closure::implied)
+                .and(tag_closure::tag.eq_any(tags)),
+        )
         .load::<(String, String)>(conn)?
     {
         closure.entry(tag).or_default().insert(implied);
@@ -329,7 +368,9 @@ pub(super) fn refresh_public_tags(conn: &mut SqliteConnection, files: &[String],
     tag_model::rescore(conn, files, rule)?;
     conn.batch_execute("CREATE TEMP TABLE IF NOT EXISTS public_refresh (id TEXT PRIMARY KEY)")?;
     for file in files {
-        sql_query("INSERT OR IGNORE INTO public_refresh (id) VALUES (?1)").bind::<Text, _>(file).execute(conn)?;
+        sql_query("INSERT OR IGNORE INTO public_refresh (id) VALUES (?1)")
+            .bind::<Text, _>(file)
+            .execute(conn)?;
     }
     conn.batch_execute("CREATE TEMP TABLE IF NOT EXISTS public_desired (sticker_file_id TEXT NOT NULL, tag TEXT NOT NULL, PRIMARY KEY (sticker_file_id, tag))")?;
     sql_query(
@@ -350,5 +391,20 @@ pub(super) fn refresh_public_tags(conn: &mut SqliteConnection, files: &[String],
          INSERT OR IGNORE INTO sticker_file_tag (sticker_file_id, tag) SELECT sticker_file_id, tag FROM public_desired;
          DELETE FROM public_refresh;
          DELETE FROM public_desired;",
-    )
+    )?;
+    for file in files {
+        let want = votes::public_direct(
+            &load_votes(conn, &StickerFileId::from(file.clone()))?,
+            &tag_model::load_model_votes(conn, file, rule)?,
+            rule.min_votes,
+        );
+        let stored: std::collections::BTreeSet<String> = sticker_file_tag::table
+            .filter(sticker_file_tag::sticker_file_id.eq(file))
+            .select(sticker_file_tag::tag)
+            .load(conn)?
+            .into_iter()
+            .collect();
+        assert_eq!(stored, want, "{file}: the stored public tags differ from the votes");
+    }
+    Ok(())
 }

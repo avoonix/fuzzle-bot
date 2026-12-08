@@ -1,30 +1,26 @@
-use env::Env;
-use std::collections::HashSet;
+use env::{Clock as _, Env};
 use std::future::IntoFuture;
 use std::io::Read;
-use std::sync::Arc;
 
-use flate2::read::GzEncoder;
 use flate2::{Compression, GzBuilder};
 use itertools::Itertools;
 
 use telegram::{CallbackQuery, Message};
-use telegram::{InlineKeyboardMarkup, ReplyMarkup, UserId};
+use telegram::{InlineKeyboardMarkup, ReplyMarkup};
 
-use crate::background_tasks::{get_moderation_task_data, TagManagerService};
+use crate::background_tasks::{TagManagerService, get_moderation_task_data};
 use crate::bot::{
-    report_bot_error, report_internal_error, report_internal_error_result, BotError, TelegramExt,
-    InternalError, RequestContext, UserError, UserErrorSeverity,
+    BotError, InternalError, RequestContext, TelegramExt, UserError, UserErrorSeverity, report_bot_error,
+    report_internal_error_result,
 };
 use crate::callback::TagOperation;
 
-use crate::database::{BanReason, ContinuousTag, Database};
+use crate::database::{BanReason, ContinuousTag};
 use crate::database::{DialogState, TagCreator};
 use crate::fmetrics::TracedMessage;
-use crate::message::{send_readonly_message, set_tag_id, Keyboard};
-use crate::services::{ Services};
-use crate::sticker::{fetch_sticker_file, FileKind};
-use crate::tags::{suggest_tags, Category};
+use crate::message::{Keyboard, send_readonly_message, set_tag_id};
+use crate::sticker::{FileKind, fetch_sticker_file};
+use crate::tags::{Category, suggest_tags};
 use crate::text::{Markdown, Text};
 use crate::util::{Emoji, Required, StickerId, create_tag_id};
 
@@ -40,9 +36,7 @@ async fn change_sticker_locked_status<E: Env>(
     request_context: RequestContext<E>,
 ) -> Result<(), BotError> {
     if !request_context.can_tag_stickers() {
-        return Err(anyhow::anyhow!(
-            "user is not permitted to change locked status"
-        ))?;
+        Err(anyhow::anyhow!("user is not permitted to change locked status"))?;
     };
     let sticker = request_context
         .database
@@ -87,7 +81,9 @@ async fn handle_sticker_tag_action<E: Env>(
                     .database
                     .vote_on_files(vec![file.id.clone()], vec![tag.clone()], vec![], request_context.user.id)
                     .await?;
-                request_context.lift.request_recompute().await;
+                request_context
+                    .lift
+                    .request_recompute(request_context.telegram.env().clock().now());
                 notification = Some(if implications.is_empty() {
                     "Saved!".to_string()
                 } else {
@@ -122,10 +118,7 @@ async fn handle_sticker_tag_action<E: Env>(
                     if implications.is_empty() {
                         format!("Removed {tags}!")
                     } else {
-                        format!(
-                            "Removed {tags}! ({tag} implies {})",
-                            implications.join(", ")
-                        )
+                        format!("Removed {tags}! ({tag} implies {})", implications.join(", "))
                     }
                 },
             ));
@@ -157,7 +150,10 @@ pub async fn tagging_keyboard<E: Env>(
         .get_sticker_file_by_sticker_id(sticker_id)
         .await?
         .required()?;
-    let tags = request_context.database.get_user_tag_view(&file.id, request_context.user.id).await?;
+    let tags = request_context
+        .database
+        .get_user_tag_view(&file.id, request_context.user.id)
+        .await?;
     let public_tags = request_context.database.get_sticker_tags_by_file_id(&file.id).await?;
     let suggested_tags = suggest_tags(
         sticker_id,
@@ -165,10 +161,15 @@ pub async fn tagging_keyboard<E: Env>(
         request_context.database.clone(),
         request_context.lift.clone(),
         Some(request_context.vector_db.clone()),
-        request_context.services.model.suggestions(&file.id).await.unwrap_or_else(|error| {
-            tracing::warn!(%error, "no tag model suggestions");
-            None
-        }),
+        request_context
+            .services
+            .model
+            .suggestions(&file.id)
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "no tag model suggestions");
+                None
+            }),
     )
     .await?;
     Ok(Keyboard::tagging(
@@ -183,12 +184,9 @@ pub async fn tagging_keyboard<E: Env>(
 }
 
 #[tracing::instrument(skip(request_context, q))]
-pub async fn callback_handler_wrapper<E: Env>(
-    q: CallbackQuery,
-    request_context: TracedMessage<RequestContext<E>>,
-) -> Result<(), ()> {
+pub async fn callback_handler_wrapper<E: Env>(q: CallbackQuery, request_context: TracedMessage<RequestContext<E>>) {
     let span = tracing::info_span!(
-        parent: &request_context.span, 
+        parent: &request_context.span,
         "callback_handler",
     );
     async move {
@@ -199,8 +197,9 @@ pub async fn callback_handler_wrapper<E: Env>(
                 report_internal_error_result(show_error(q, request_context.message, error).await);
             }
         }
-        Ok(())
-    }.instrument(span).await
+    }
+    .instrument(span)
+    .await
 }
 
 #[tracing::instrument(skip(request_context, q), err(Debug))]
@@ -221,10 +220,7 @@ pub async fn show_error<E: Env>(
     Ok(())
 }
 
-async fn handle_readonly<E: Env>(
-    request_context: &RequestContext<E>,
-    q: &CallbackQuery,
-) -> Result<bool, BotError> {
+async fn handle_readonly<E: Env>(request_context: &RequestContext<E>, q: &CallbackQuery) -> Result<bool, BotError> {
     if !request_context.config.is_readonly {
         return Ok(false);
     }
@@ -235,18 +231,12 @@ async fn handle_readonly<E: Env>(
 }
 
 #[tracing::instrument(skip(request_context, q), err(Debug))]
-pub async fn callback_handler<E: Env>(
-    q: CallbackQuery,
-    request_context: RequestContext<E>,
-) -> Result<(), BotError> {
+pub async fn callback_handler<E: Env>(q: CallbackQuery, request_context: RequestContext<E>) -> Result<(), BotError> {
     let data: CallbackData = q.data.clone().unwrap_or_default().try_into()?;
     match data {
         CallbackData::ChangeModerationTaskStatus { status, task_id } => {
             if !request_context.is_admin() {
-                return Err(UserError::NoPermissionForAction(
-                    "changing moderation task status".to_string(),
-                )
-                .into());
+                return Err(UserError::NoPermissionForAction("changing moderation task status".to_string()).into());
             }
 
             let task = request_context
@@ -254,8 +244,12 @@ pub async fn callback_handler<E: Env>(
                 .change_moderation_task_status(task_id, status)
                 .await?;
 
-            let (text, keyboard) =
-                get_moderation_task_data(task, &request_context.database).await?;
+            let (text, keyboard) = get_moderation_task_data(
+                task,
+                &request_context.database,
+                request_context.telegram.env().clock().now().naive_utc(),
+            )
+            .await?;
             answer_callback_query(request_context, q, Some(text), Some(keyboard), None).await
         }
         CallbackData::Privacy(privacy) => {
@@ -273,11 +267,9 @@ pub async fn callback_handler<E: Env>(
                 return Ok(());
             }
 
-            let mut state = match request_context.dialog_state() {
+            let state = match request_context.dialog_state() {
                 DialogState::TagCreator(state) => state,
-                DialogState::ContinuousTag { .. }
-                | DialogState::Normal
-                | DialogState::StickerRecommender { .. } => {
+                DialogState::ContinuousTag { .. } | DialogState::Normal | DialogState::StickerRecommender { .. } => {
                     return Err(UserError::InvalidMode.into());
                 }
             };
@@ -301,7 +293,7 @@ pub async fn callback_handler<E: Env>(
                 )
                 .await?;
 
-            let request_context = exit_mode(request_context.clone(), false).await?;
+            exit_mode(request_context.clone(), false).await?;
 
             Ok(())
         }
@@ -334,9 +326,7 @@ pub async fn callback_handler<E: Env>(
 
             let mut state = match request_context.dialog_state() {
                 DialogState::TagCreator(state) => state,
-                DialogState::ContinuousTag { .. }
-                | DialogState::Normal
-                | DialogState::StickerRecommender { .. } => {
+                DialogState::ContinuousTag { .. } | DialogState::Normal | DialogState::StickerRecommender { .. } => {
                     return Err(UserError::InvalidMode.into());
                 }
             };
@@ -344,20 +334,10 @@ pub async fn callback_handler<E: Env>(
 
             request_context
                 .database
-                .update_dialog_state(
-                    request_context.user.id,
-                    &DialogState::TagCreator(state.clone()),
-                )
+                .update_dialog_state(request_context.user.id, &DialogState::TagCreator(state.clone()))
                 .await?;
 
-            answer_callback_query(
-                request_context.clone(),
-                q,
-                None,
-                Some(Keyboard::tag_creator(&state)),
-                None,
-            )
-            .await
+            answer_callback_query(request_context.clone(), q, None, Some(Keyboard::tag_creator(&state)), None).await
         }
         CallbackData::ToggleExampleSticker { sticker_id } => {
             if handle_readonly(&request_context, &q).await? {
@@ -366,9 +346,7 @@ pub async fn callback_handler<E: Env>(
 
             let mut state = match request_context.dialog_state() {
                 DialogState::TagCreator(state) => state,
-                DialogState::ContinuousTag { .. }
-                | DialogState::Normal
-                | DialogState::StickerRecommender { .. } => {
+                DialogState::ContinuousTag { .. } | DialogState::Normal | DialogState::StickerRecommender { .. } => {
                     return Err(UserError::InvalidMode.into());
                 }
             };
@@ -386,10 +364,7 @@ pub async fn callback_handler<E: Env>(
 
             request_context
                 .database
-                .update_dialog_state(
-                    request_context.user.id,
-                    &DialogState::TagCreator(state.clone()),
-                )
+                .update_dialog_state(request_context.user.id, &DialogState::TagCreator(state.clone()))
                 .await?;
             answer_callback_query(
                 request_context.clone(),
@@ -407,9 +382,7 @@ pub async fn callback_handler<E: Env>(
 
             let continuous_tag = match request_context.dialog_state() {
                 DialogState::ContinuousTag(ct) => ct,
-                DialogState::TagCreator(..)
-                | DialogState::Normal
-                | DialogState::StickerRecommender { .. } => {
+                DialogState::TagCreator(..) | DialogState::Normal | DialogState::StickerRecommender { .. } => {
                     return Err(UserError::InvalidMode.into());
                 }
             };
@@ -427,26 +400,21 @@ pub async fn callback_handler<E: Env>(
                     request_context.user.id,
                 )
                 .await?;
-            request_context.lift.request_recompute().await;
+            request_context
+                .lift
+                .request_recompute(request_context.telegram.env().clock().now());
 
             send_tagging_keyboard(request_context.clone(), None, &sticker_id, q).await
         }
-        CallbackData::ToggleRecommendSticker {
-            positive,
-            sticker_id,
-        } => {
-            let (mut positive_sticker_id, mut negative_sticker_id) =
-                match request_context.dialog_state() {
-                    DialogState::Normal
-                    | DialogState::ContinuousTag { .. }
-                    | DialogState::TagCreator { .. } => {
-                        return Err(UserError::InvalidMode.into());
-                    }
-                    DialogState::StickerRecommender {
-                        negative_sticker_id,
-                        positive_sticker_id,
-                    } => (positive_sticker_id, negative_sticker_id),
-                };
+        CallbackData::ToggleRecommendSticker { positive, sticker_id } => {
+            let (mut positive_sticker_id, mut negative_sticker_id) = match request_context.dialog_state() {
+                DialogState::Normal | DialogState::ContinuousTag { .. } | DialogState::TagCreator { .. } => {
+                    return Err(UserError::InvalidMode.into());
+                }
+                DialogState::StickerRecommender { negative_sticker_id, positive_sticker_id } => {
+                    (positive_sticker_id, negative_sticker_id)
+                }
+            };
             if positive {
                 if positive_sticker_id.contains(&sticker_id) {
                     positive_sticker_id.retain(|s| *s != sticker_id);
@@ -478,18 +446,13 @@ pub async fn callback_handler<E: Env>(
                 .database
                 .get_sticker_user(&sticker_id, request_context.user.id)
                 .await?;
-            let is_favorited = sticker_user.map_or(false, |su| su.is_favorite); // TODO: duplicated code
+            let is_favorited = sticker_user.is_some_and(|su| su.is_favorite); // TODO: duplicated code
 
             answer_callback_query(
                 request_context.clone(),
                 q,
                 None,
-                Some(Keyboard::recommender(
-                    &sticker_id,
-                    &positive_sticker_id,
-                    &negative_sticker_id,
-                    is_favorited,
-                )),
+                Some(Keyboard::recommender(&sticker_id, &positive_sticker_id, &negative_sticker_id, is_favorited)),
                 None,
             )
             .await
@@ -501,13 +464,10 @@ pub async fn callback_handler<E: Env>(
 
             change_sticker_locked_status(lock, &sticker_id, q, request_context).await
         }
-        CallbackData::Sticker {
-            sticker_id,
-            operation,
-        } => handle_sticker_tag_action(operation, sticker_id, q, request_context).await,
-        CallbackData::RemoveBlacklistedTag(tag) => {
-            remove_blacklist_tag(q, tag, request_context).await
+        CallbackData::Sticker { sticker_id, operation } => {
+            handle_sticker_tag_action(operation, sticker_id, q, request_context).await
         }
+        CallbackData::RemoveBlacklistedTag(tag) => remove_blacklist_tag(q, tag, request_context).await,
         CallbackData::RemoveContinuousTag(tag) => {
             if handle_readonly(&request_context, &q).await? {
                 return Ok(());
@@ -515,15 +475,9 @@ pub async fn callback_handler<E: Env>(
 
             remove_continuous_tag(q, tag, request_context).await
         }
-        CallbackData::ChangeSetBannedStatus {
-            set_name,
-            banned,
-            moderation_task_id,
-        } => {
+        CallbackData::ChangeSetBannedStatus { set_name, banned, moderation_task_id } => {
             if !request_context.is_admin() {
-                return Err(
-                    UserError::NoPermissionForAction("set banned status".to_string()).into(),
-                );
+                return Err(UserError::NoPermissionForAction("set banned status".to_string()).into());
             }
             let task = request_context
                 .database
@@ -531,13 +485,21 @@ pub async fn callback_handler<E: Env>(
                 .await?
                 .required()?;
             if banned {
-                request_context.services.import.ban_sticker_set(&set_name, BanReason::Manual).await?;
+                request_context
+                    .services
+                    .import
+                    .ban_sticker_set(&set_name, BanReason::Manual)
+                    .await?;
             } else {
                 request_context.services.import.unban_sticker_set(&set_name).await?;
             }
 
-            let (text, keyboard) =
-                get_moderation_task_data(task, &request_context.database).await?;
+            let (text, keyboard) = get_moderation_task_data(
+                task,
+                &request_context.database,
+                request_context.telegram.env().clock().now().naive_utc(),
+            )
+            .await?;
             answer_callback_query(request_context, q, Some(text), Some(keyboard), None).await
         }
         CallbackData::NoAction => {
@@ -564,32 +526,28 @@ pub async fn callback_handler<E: Env>(
             answer_callback_query(
                 request_context.clone(),
                 q,
-                Some(Text::get_settings_text(
-                    &request_context.user.settings.clone().unwrap_or_default(),
-                )),
-                Some(Keyboard::make_settings_keyboard(
-                    &request_context.user.settings.clone().unwrap_or_default(),
-                )),
+                Some(Text::get_settings_text(&request_context.user.settings.clone().unwrap_or_default())),
+                Some(Keyboard::make_settings_keyboard(&request_context.user.settings.clone().unwrap_or_default())),
                 None,
             )
             .await
         }
         CallbackData::LatestSets => {
-            let sets = request_context.database.get_n_latest_sets(20).await?;
+            let sets = request_context
+                .database
+                .get_latest_sticker_sets(20, request_context.telegram.env().clock().now().naive_utc())
+                .await?;
             answer_callback_query(
                 request_context.clone(),
                 q,
-                Some(Text::latest_sets(sets)),
+                Some(Text::latest_sets(sets, request_context.telegram.env().clock().now().naive_utc())),
                 Some(Keyboard::latest_sets()),
                 None,
             )
             .await
         }
         CallbackData::LatestStickers => {
-            let changes = request_context
-                .database
-                .get_n_latest_sticker_changes(20)
-                .await?;
+            let changes = request_context.database.get_n_latest_sticker_changes(20).await?;
             answer_callback_query(
                 request_context.clone(),
                 q,
@@ -600,10 +558,7 @@ pub async fn callback_handler<E: Env>(
             .await
         }
         CallbackData::UserStats => {
-            let stats = request_context
-                .database
-                .get_general_user_stats(10, 0)
-                .await?;
+            let stats = request_context.database.get_general_user_stats(10, 0).await?;
             let aggregated_stats = request_context.database.get_aggregated_user_stats().await?;
             answer_callback_query(
                 request_context.clone(),
@@ -648,12 +603,7 @@ pub async fn callback_handler<E: Env>(
 
             let tags = tags
                 .into_iter()
-                .filter_map(|tag| {
-                    request_context
-                        .tag_manager
-                        .get_category(&tag.name)
-                        .map(|c| (tag, c))
-                })
+                .filter_map(|tag| request_context.tag_manager.get_category(&tag.name).map(|c| (tag, c)))
                 .collect_vec();
             answer_callback_query(
                 request_context.clone(),
@@ -690,11 +640,7 @@ pub async fn callback_handler<E: Env>(
                 .get_sticker_by_id(&sticker_id)
                 .await?
                 .required()?;
-            let (buf, file) = fetch_sticker_file(
-                sticker.telegram_file_identifier,
-                &request_context.telegram,
-            )
-            .await?;
+            let (buf, file) = fetch_sticker_file(sticker.telegram_file_identifier, &request_context.telegram).await?;
 
             let file_path = file.file_path.unwrap_or_default();
             let (buf, path) = match FileKind::from(file_path.as_ref()) {
@@ -711,7 +657,11 @@ pub async fn callback_handler<E: Env>(
 
             request_context
                 .telegram
-                .send_document_markdown(request_context.user_id().private_chat(), telegram::InputFile { name: path, bytes: buf.into() }, None)
+                .send_document_markdown(
+                    request_context.user_id().private_chat(),
+                    telegram::InputFile { name: path, bytes: buf.into() },
+                    None,
+                )
                 .disable_content_type_detection()
                 .await?;
             Ok(())
@@ -724,10 +674,7 @@ pub async fn callback_handler<E: Env>(
                 .required()?;
             let owner = set.created_by_user_id;
             let set_count = if let Some(owner) = owner {
-                request_context
-                    .database
-                    .get_owned_sticker_set_count(owner)
-                    .await?
+                request_context.database.get_owned_sticker_set_count(owner).await?
             } else {
                 0
             };
@@ -741,22 +688,16 @@ pub async fn callback_handler<E: Env>(
             };
 
             let owner_tags = if let Some(owner) = owner {
-                request_context
-                    .database
-                    .get_all_tags_by_linked_user_id(owner)
-                    .await?
+                request_context.database.get_all_tags_by_linked_user_id(owner).await?
             } else {
                 vec![]
             };
-            let channel_usernames = if let Some(owner) = owner {
+            let channel_usernames = if owner.is_some() {
                 request_context
                     .database
                     .get_usernames(
                         crate::database::UsernameKind::Channel,
-                        owner_tags
-                            .iter()
-                            .filter_map(|tag| tag.linked_channel_id)
-                            .collect_vec(),
+                        owner_tags.iter().filter_map(|tag| tag.linked_channel_id).collect_vec(),
                     )
                     .await?
             } else {
@@ -793,29 +734,20 @@ pub async fn callback_handler<E: Env>(
                     &sticker_id,
                     &set.id,
                     set.created_at,
+                    request_context.telegram.env().clock().now().naive_utc(),
                 )),
                 None,
             )
             .await
         }
-        CallbackData::FavoriteSticker {
-            sticker_id,
-            operation,
-        } => {
+        CallbackData::FavoriteSticker { sticker_id, operation } => {
             let is_favorite = operation == super::FavoriteAction::Favorite;
             request_context
                 .database
-                .set_recently_used_sticker_favorite(
-                    request_context.user.id,
-                    &sticker_id,
-                    is_favorite,
-                )
+                .set_recently_used_sticker_favorite(request_context.user.id, &sticker_id, is_favorite)
                 .await?;
             match request_context.dialog_state() {
-                DialogState::StickerRecommender {
-                    positive_sticker_id,
-                    negative_sticker_id,
-                } => {
+                DialogState::StickerRecommender { positive_sticker_id, negative_sticker_id } => {
                     answer_callback_query(
                         request_context.clone(),
                         q,
@@ -833,9 +765,7 @@ pub async fn callback_handler<E: Env>(
                 _ => sticker_explore_page(sticker_id, request_context, q).await,
             }
         }
-        CallbackData::StickerExplorePage { sticker_id } => {
-            sticker_explore_page(sticker_id, request_context, q).await
-        }
+        CallbackData::StickerExplorePage { sticker_id } => sticker_explore_page(sticker_id, request_context, q).await,
         CallbackData::Blacklist => {
             answer_callback_query(
                 request_context.clone(),
@@ -858,14 +788,7 @@ pub async fn callback_handler<E: Env>(
             .await
         }
         CallbackData::Info => {
-            answer_callback_query(
-                request_context,
-                q,
-                Some(Text::infos()),
-                Some(Keyboard::info()),
-                None,
-            )
-            .await
+            answer_callback_query(request_context, q, Some(Text::infos()), Some(Keyboard::info()), None).await
         }
         CallbackData::UserInfo(user_id) => {
             if !request_context.is_admin() {
@@ -873,18 +796,12 @@ pub async fn callback_handler<E: Env>(
             }
             request_context.telegram.answer_callback_query(&q.id).await?;
 
-            let user_stats = request_context
-                .database
-                .get_user_stats(user_id)
-                .await?;
+            let user_stats = request_context.database.get_user_stats(user_id).await?;
             // TODO: allow each user to view their own stats
 
             request_context
                 .telegram
-                .send_markdown(
-                    request_context.user_id().private_chat(),
-                    Text::user_stats(user_stats, user_id),
-                )
+                .send_markdown(request_context.user_id().private_chat(), Text::user_stats(user_stats, user_id))
                 .reply_markup(Keyboard::user_stats(user_id)?)
                 .await?;
             Ok(())
@@ -912,28 +829,16 @@ pub async fn callback_handler<E: Env>(
 
             let mut state = match request_context.dialog_state() {
                 DialogState::TagCreator(state) => state,
-                DialogState::ContinuousTag { .. }
-                | DialogState::Normal
-                | DialogState::StickerRecommender { .. } => {
+                DialogState::ContinuousTag { .. } | DialogState::Normal | DialogState::StickerRecommender { .. } => {
                     return Err(UserError::InvalidMode.into());
                 }
             };
             state.linked_user = None;
             request_context
                 .database
-                .update_dialog_state(
-                    request_context.user.id,
-                    &DialogState::TagCreator(state.clone()),
-                )
+                .update_dialog_state(request_context.user.id, &DialogState::TagCreator(state.clone()))
                 .await?;
-            answer_callback_query(
-                request_context,
-                q,
-                None,
-                Some(Keyboard::tag_creator(&state)),
-                None,
-            )
-            .await
+            answer_callback_query(request_context, q, None, Some(Keyboard::tag_creator(&state)), None).await
         }
         CallbackData::LinkSelf => {
             if handle_readonly(&request_context, &q).await? {
@@ -942,9 +847,7 @@ pub async fn callback_handler<E: Env>(
 
             let mut state = match request_context.dialog_state() {
                 DialogState::TagCreator(state) => state,
-                DialogState::ContinuousTag { .. }
-                | DialogState::Normal
-                | DialogState::StickerRecommender { .. } => {
+                DialogState::ContinuousTag { .. } | DialogState::Normal | DialogState::StickerRecommender { .. } => {
                     return Err(UserError::InvalidMode.into());
                 }
             };
@@ -954,19 +857,9 @@ pub async fn callback_handler<E: Env>(
             state.linked_user = Some(request_context.user.id);
             request_context
                 .database
-                .update_dialog_state(
-                    request_context.user.id,
-                    &DialogState::TagCreator(state.clone()),
-                )
+                .update_dialog_state(request_context.user.id, &DialogState::TagCreator(state.clone()))
                 .await?;
-            answer_callback_query(
-                request_context,
-                q,
-                None,
-                Some(Keyboard::tag_creator(&state)),
-                None,
-            )
-            .await
+            answer_callback_query(request_context, q, None, Some(Keyboard::tag_creator(&state)), None).await
         }
         CallbackData::RemoveLinkedChannel => {
             if handle_readonly(&request_context, &q).await? {
@@ -976,28 +869,16 @@ pub async fn callback_handler<E: Env>(
             // TODO: method tag_creator_state() that returns Result<TagCreator, UserError>?
             let mut state = match request_context.dialog_state() {
                 DialogState::TagCreator(state) => state,
-                DialogState::ContinuousTag { .. }
-                | DialogState::Normal
-                | DialogState::StickerRecommender { .. } => {
+                DialogState::ContinuousTag { .. } | DialogState::Normal | DialogState::StickerRecommender { .. } => {
                     return Err(UserError::InvalidMode.into());
                 }
             };
             state.linked_channel = None; // TODO: this is the same as above, just one line changed
             request_context
                 .database
-                .update_dialog_state(
-                    request_context.user.id,
-                    &DialogState::TagCreator(state.clone()),
-                )
+                .update_dialog_state(request_context.user.id, &DialogState::TagCreator(state.clone()))
                 .await?;
-            answer_callback_query(
-                request_context,
-                q,
-                None,
-                Some(Keyboard::tag_creator(&state)),
-                None,
-            )
-            .await
+            answer_callback_query(request_context, q, None, Some(Keyboard::tag_creator(&state)), None).await
         }
         CallbackData::SetCategory(category) => {
             if handle_readonly(&request_context, &q).await? {
@@ -1006,33 +887,18 @@ pub async fn callback_handler<E: Env>(
 
             let mut state = match request_context.dialog_state() {
                 DialogState::TagCreator(state) => state,
-                DialogState::ContinuousTag { .. }
-                | DialogState::Normal
-                | DialogState::StickerRecommender { .. } => {
+                DialogState::ContinuousTag { .. } | DialogState::Normal | DialogState::StickerRecommender { .. } => {
                     return Err(UserError::InvalidMode.into());
                 }
             };
             state.category = category; // TODO: this is the same as above, just one line changed
             request_context
                 .database
-                .update_dialog_state(
-                    request_context.user.id,
-                    &DialogState::TagCreator(state.clone()),
-                )
+                .update_dialog_state(request_context.user.id, &DialogState::TagCreator(state.clone()))
                 .await?;
-            answer_callback_query(
-                request_context,
-                q,
-                None,
-                Some(Keyboard::tag_creator(&state)),
-                None,
-            )
-            .await
+            answer_callback_query(request_context, q, None, Some(Keyboard::tag_creator(&state)), None).await
         }
-        CallbackData::TagListAction {
-            moderation_task_id,
-            action,
-        } => {
+        CallbackData::TagListAction { moderation_task_id, action } => {
             if !request_context.is_admin() {
                 return Err(UserError::NoPermissionForAction("changing tags".to_string()).into());
             }
@@ -1049,7 +915,7 @@ pub async fn callback_handler<E: Env>(
                     linked_channel,
                     linked_user,
                     category,
-                    example_sticker_id,
+                    example_sticker_id: _,
                     aliases,
                     implications,
                 } => {
@@ -1075,21 +941,23 @@ pub async fn callback_handler<E: Env>(
 
                     request_context.tag_manager.reload().await?;
                 }
-                crate::database::ModerationTaskDetails::ReportStickerSet { .. }
-                | crate::database::ModerationTaskDetails::ReviewNewSets { .. } => {
+                crate::database::ModerationTaskDetails::ReportStickerSet { .. } => {
                     return Err(anyhow::anyhow!("invalid task type").into());
                 }
             }
 
-            let (text, keyboard) =
-                get_moderation_task_data(task, &request_context.database).await?;
+            let (text, keyboard) = get_moderation_task_data(
+                task,
+                &request_context.database,
+                request_context.telegram.env().clock().now().naive_utc(),
+            )
+            .await?;
             answer_callback_query(request_context, q, Some(text), Some(keyboard), None).await
         }
     }
 }
 
 #[tracing::instrument(skip(request_context), err(Debug))]
-#[must_use]
 pub async fn exit_mode<E: Env>(
     request_context: RequestContext<E>,
     notify_if_already_in_normal_mode: bool,
@@ -1098,10 +966,7 @@ pub async fn exit_mode<E: Env>(
         if notify_if_already_in_normal_mode {
             request_context
                 .telegram
-                .send_markdown(
-                    request_context.user_id().private_chat(),
-                    Markdown::escaped("I wasn't doing anything"),
-                )
+                .send_markdown(request_context.user_id().private_chat(), Markdown::escaped("I wasn't doing anything"))
                 .reply_markup(ReplyMarkup::kb_remove())
                 .await?;
         }
@@ -1113,10 +978,7 @@ pub async fn exit_mode<E: Env>(
             .await?;
         request_context
             .telegram
-            .send_markdown(
-                request_context.user_id().private_chat(),
-                Markdown::escaped("Back in normal mode"),
-            )
+            .send_markdown(request_context.user_id().private_chat(), Markdown::escaped("Back in normal mode"))
             .reply_markup(ReplyMarkup::kb_remove())
             .await?;
 
@@ -1151,40 +1013,33 @@ pub async fn sticker_explore_keyboard<E: Env>(
 ) -> Result<InlineKeyboardMarkup, InternalError> {
     let file = request_context
         .database
-        .get_sticker_file_by_sticker_id(&sticker_id)
+        .get_sticker_file_by_sticker_id(sticker_id)
         .await?
         .required()?;
     let sticker = request_context
         .database
-        .get_sticker_by_id(&sticker_id)
+        .get_sticker_by_id(sticker_id)
         .await?
         .required()?;
-    let set_count = request_context
-        .database
-        .get_sets_containing_file(&file.id)
-        .await?
-        .len();
+    let set_count = request_context.database.get_sets_containing_file(&file.id).await?.len();
     let sticker_user = request_context
         .database
-        .get_sticker_user(&sticker_id, request_context.user.id)
+        .get_sticker_user(sticker_id, request_context.user.id)
         .await?;
-    let is_favorited = sticker_user.map_or(false, |su| su.is_favorite);
+    let is_favorited = sticker_user.is_some_and(|su| su.is_favorite);
     Ok(Keyboard::sticker_explore_page(
-        &sticker_id,
+        sticker_id,
         set_count,
         file.created_at,
         is_favorited,
-        sticker
-            .emoji
-            .map(|emoji| Emoji::new_from_string_single(emoji)),
+        sticker.emoji.map(Emoji::new_from_string_single),
+        request_context.telegram.env().clock().now().naive_utc(),
     ))
 }
 
 fn create_sticker_name(path: String) -> String {
     path.rsplit_once(".")
-        .map_or("sticker.bin".to_string(), |(_, ext)| {
-            format!("sticker.{ext}")
-        })
+        .map_or_else(|| "sticker.bin".to_string(), |(_, ext)| format!("sticker.{ext}"))
 }
 
 fn tags_that_should_be_removed(
@@ -1195,7 +1050,7 @@ fn tags_that_should_be_removed(
     Ok(current
         .into_iter()
         .map(|t| (t.clone(), tag_manager.get_implications(&t)))
-        .filter(|(t, implications)| implications.clone().unwrap_or_default().contains(&tag))
+        .filter(|(_, implications)| implications.clone().unwrap_or_default().contains(&tag))
         .map(|(t, _)| t)
         .chain(std::iter::once(tag.clone()))
         .collect_vec())
@@ -1207,37 +1062,36 @@ async fn remove_continuous_tag<E: Env>(
     tag: String,
     request_context: RequestContext<E>,
 ) -> Result<(), BotError> {
-    let (add_tags, remove_tags, already_recommended_sticker_file_ids) =
-        match request_context.dialog_state() {
-            DialogState::ContinuousTag(continuous_tag) => {
-                let to_add = tags_that_should_be_removed(
-                    tag.clone(),
-                    continuous_tag.add_tags.clone(),
-                    request_context.tag_manager.clone(),
-                )?;
-                let to_remove = tags_that_should_be_removed(
-                    tag.clone(),
-                    continuous_tag.remove_tags.clone(),
-                    request_context.tag_manager.clone(),
-                )?;
-                (
-                    continuous_tag
-                        .add_tags
-                        .into_iter()
-                        .filter(|t| !to_add.contains(t))
-                        .collect_vec(),
-                    continuous_tag
-                        .remove_tags
-                        .into_iter()
-                        .filter(|t| !to_remove.contains(t))
-                        .collect_vec(),
-                    continuous_tag.already_recommended_sticker_file_ids,
-                )
-            }
-            _ => {
-                return Err(UserError::InvalidMode.into());
-            }
-        };
+    let (add_tags, remove_tags, already_recommended_sticker_file_ids) = match request_context.dialog_state() {
+        DialogState::ContinuousTag(continuous_tag) => {
+            let to_add = tags_that_should_be_removed(
+                tag.clone(),
+                continuous_tag.add_tags.clone(),
+                request_context.tag_manager.clone(),
+            )?;
+            let to_remove = tags_that_should_be_removed(
+                tag.clone(),
+                continuous_tag.remove_tags.clone(),
+                request_context.tag_manager.clone(),
+            )?;
+            (
+                continuous_tag
+                    .add_tags
+                    .into_iter()
+                    .filter(|t| !to_add.contains(t))
+                    .collect_vec(),
+                continuous_tag
+                    .remove_tags
+                    .into_iter()
+                    .filter(|t| !to_remove.contains(t))
+                    .collect_vec(),
+                continuous_tag.already_recommended_sticker_file_ids,
+            )
+        }
+        _ => {
+            return Err(UserError::InvalidMode.into());
+        }
+    };
     let new_dialog_state = DialogState::ContinuousTag(ContinuousTag {
         add_tags: add_tags.clone(),
         remove_tags: remove_tags.clone(),
@@ -1251,15 +1105,8 @@ async fn remove_continuous_tag<E: Env>(
     answer_callback_query(
         request_context,
         q,
-        Some(Text::get_continuous_tag_mode_text(
-            add_tags.as_slice(),
-            remove_tags.as_slice(),
-        )),
-        Some(Keyboard::make_continuous_tag_keyboard(
-            true,
-            add_tags.as_slice(),
-            remove_tags.as_slice(),
-        )),
+        Some(Text::get_continuous_tag_mode_text(add_tags.as_slice(), remove_tags.as_slice())),
+        Some(Keyboard::make_continuous_tag_keyboard(true, add_tags.as_slice(), remove_tags.as_slice())),
         None,
     )
     .await?;
@@ -1285,14 +1132,7 @@ async fn remove_blacklist_tag<E: Env>(
         .update_user_blacklist(request_context.user.id, blacklist.clone().into())
         .await?;
     let keyboard = Keyboard::blacklist(&blacklist);
-    answer_callback_query(
-        request_context,
-        q,
-        Some(Text::blacklist()),
-        Some(keyboard),
-        None,
-    )
-    .await?;
+    answer_callback_query(request_context, q, Some(Text::blacklist()), Some(keyboard), None).await?;
     Ok(())
 }
 
@@ -1306,28 +1146,28 @@ async fn answer_callback_query<E: Env>(
     notification: Option<String>,
 ) -> Result<(), BotError> {
     let bot = request_context.telegram;
-    if let Some(keyboard) = keyboard {
-        if let Some(Message { message_id: id, chat, sticker, .. }) = q.message {
-            if let Some(text) = text {
-                if sticker.is_some() {
-                    bot.edit_message_reply_markup(chat.id, id, keyboard)
-                        .into_future()
-                        .instrument(tracing::info_span!("telegram_bot_edit_message"))
-                        .await?;
-                } else {
-                    bot.edit_message_markdown(chat.id, id, text)
-                        .reply_markup(keyboard)
-                        .disable_link_preview()
-                        .into_future()
-                        .instrument(tracing::info_span!("telegram_bot_edit_message"))
-                        .await?;
-                }
-            } else {
+    if let Some(keyboard) = keyboard
+        && let Some(Message { message_id: id, chat, sticker, .. }) = q.message
+    {
+        if let Some(text) = text {
+            if sticker.is_some() {
                 bot.edit_message_reply_markup(chat.id, id, keyboard)
                     .into_future()
                     .instrument(tracing::info_span!("telegram_bot_edit_message"))
                     .await?;
+            } else {
+                bot.edit_message_markdown(chat.id, id, text)
+                    .reply_markup(keyboard)
+                    .disable_link_preview()
+                    .into_future()
+                    .instrument(tracing::info_span!("telegram_bot_edit_message"))
+                    .await?;
             }
+        } else {
+            bot.edit_message_reply_markup(chat.id, id, keyboard)
+                .into_future()
+                .instrument(tracing::info_span!("telegram_bot_edit_message"))
+                .await?;
         }
     }
 
@@ -1365,10 +1205,7 @@ async fn create_tag<E: Env>(state: &TagCreator, request_context: &RequestContext
         .into());
     }
     if state.aliases.contains(&state.tag_id) {
-        return Err(UserError::ValidationError(
-            "Aliases have to be distinct from the main tag".to_string(),
-        )
-        .into());
+        return Err(UserError::ValidationError("Aliases have to be distinct from the main tag".to_string()).into());
     }
     let category = match state.category {
         Some(Category::Artist) => {
@@ -1390,18 +1227,9 @@ async fn create_tag<E: Env>(state: &TagCreator, request_context: &RequestContext
             Category::Character
         }
         Some(category) => {
-            return Err(InternalError::Other(anyhow::anyhow!(
-                "invalid category {}",
-                category.to_human_name()
-            ))
-            .into())
+            return Err(InternalError::Other(anyhow::anyhow!("invalid category {}", category.to_human_name())).into());
         }
-        _ => {
-            return Err(UserError::ValidationError(
-                "Pick one of the categories: artist, character".to_string(),
-            )
-            .into())
-        }
+        _ => return Err(UserError::ValidationError("Pick one of the categories: artist, character".to_string()).into()),
     };
 
     match request_context
@@ -1420,8 +1248,8 @@ async fn create_tag<E: Env>(state: &TagCreator, request_context: &RequestContext
         )
         .await
     {
-        Err(crate::database::DatabaseError::UniqueConstraintViolated(message)) => {
-            return Err(UserError::AlreadyExists("tag".to_string()).into())
+        Err(crate::database::DatabaseError::UniqueConstraintViolated(_)) => {
+            return Err(UserError::AlreadyExists("tag".to_string()).into());
         }
         other => other?,
     }

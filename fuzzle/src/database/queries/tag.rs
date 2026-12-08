@@ -1,26 +1,13 @@
 use diesel::delete;
-use diesel::dsl::count_star;
-use diesel::dsl::exists;
-use diesel::dsl::not;
-use crate::database::sql;
 use diesel::insert_into;
 use diesel::prelude::*;
-use crate::database::sql_query;
-use diesel::sql_types::BigInt;
-use diesel::sql_types::Text;
-use itertools::Itertools;
-use std::collections::HashMap;
 use telegram::ChatId;
 use telegram::UserId;
 
-use crate::database::model::PopularTag;
 use crate::database::StringVec;
 use crate::database::Tag;
-use crate::database::UserStats;
 use crate::tags::Category;
-use crate::util::Emoji;
 
-use super::sticker::max;
 use super::DatabaseError;
 
 use super::Database;
@@ -32,45 +19,39 @@ impl Database {
     #[tracing::instrument(skip(self), err(Debug))]
     pub async fn get_tag_by_id(&self, tag_id: &str) -> Result<Option<Tag>, DatabaseError> {
         let tag_id = tag_id.to_string();
-        self
-            .exec(move |conn| {
-                Ok(tag::table
-                    .filter(tag::id.eq(tag_id))
-                    .filter(tag::source.eq(OWN_TAG))
-                    .select(Tag::as_select())
-                    .first(conn)
-                    .optional()?)
-            })
-            .await
+        self.exec(move |conn| {
+            Ok(tag::table
+                .filter(tag::id.eq(tag_id))
+                .filter(tag::source.eq(OWN_TAG))
+                .select(Tag::as_select())
+                .first(conn)
+                .optional()?)
+        })
+        .await
     }
 
     #[tracing::instrument(skip(self), err(Debug))]
-    pub async fn get_all_tags_by_linked_user_id(
-        &self,
-        user_id: UserId,
-    ) -> Result<Vec<Tag>, DatabaseError> {
-        self
-            .exec(move |conn| {
-                Ok(tag::table
-                    .filter(tag::linked_user_id.eq(user_id))
-                    .select(Tag::as_select())
-                    .load(conn)?)
-            })
-            .await
+    pub async fn get_all_tags_by_linked_user_id(&self, user_id: UserId) -> Result<Vec<Tag>, DatabaseError> {
+        self.exec(move |conn| {
+            Ok(tag::table
+                .filter(tag::linked_user_id.eq(user_id))
+                .select(Tag::as_select())
+                .load(conn)?)
+        })
+        .await
     }
 
     #[tracing::instrument(skip(self), err(Debug))]
     pub async fn delete_tag(&self, tag_id: &str) -> Result<(), DatabaseError> {
         let tag_id = tag_id.to_string();
         let rule = self.rule.clone();
-        self
-            .exec(move |conn| {
-                conn.immediate_transaction(|conn| {
-                    delete(tag::table.filter(tag::id.eq(tag_id)).filter(tag::source.eq(OWN_TAG))).execute(conn)?;
-                    Self::rebuild_tag_tables(conn, &rule)
-                })
+        self.exec(move |conn| {
+            conn.immediate_transaction(|conn| {
+                delete(tag::table.filter(tag::id.eq(tag_id)).filter(tag::source.eq(OWN_TAG))).execute(conn)?;
+                Self::rebuild_tag_tables(conn, &rule)
             })
-            .await
+        })
+        .await
     }
 
     #[tracing::instrument(skip(self), err(Debug))]
@@ -86,13 +67,11 @@ impl Database {
     ) -> Result<(), DatabaseError> {
         let tag_id = tag_id.to_string();
         let rule = self.rule.clone();
-        self
-            .exec(move |conn| {
-                let aliases = (!aliases.is_empty()).then(|| StringVec::from(aliases));
-                let implications =
-                    (!implications.is_empty()).then(|| StringVec::from(implications));
+        self.exec(move |conn| {
+            let aliases = (!aliases.is_empty()).then(|| StringVec::from(aliases));
+            let implications = (!implications.is_empty()).then(|| StringVec::from(implications));
 
-                conn.immediate_transaction(|conn| {
+            conn.immediate_transaction(|conn| {
                 insert_into(tag::table)
                     .values((
                         tag::id.eq(tag_id),
@@ -117,8 +96,8 @@ impl Database {
                     ))
                     .execute(conn)?;
                 Self::rebuild_tag_tables(conn, &rule)
-                })
             })
-            .await
+        })
+        .await
     }
 }

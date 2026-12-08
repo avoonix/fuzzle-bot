@@ -1,16 +1,16 @@
 use nom::branch::alt;
 use nom::bytes::complete::{tag, take_while1};
-use nom::character::complete::{alpha1, alphanumeric1, satisfy};
-use nom::combinator::{fail, recognize, success, opt};
+use nom::character::complete::{alphanumeric1, satisfy};
+use nom::combinator::{fail, opt, recognize, success};
 use nom::multi::{many1, many1_count, separated_list1};
-use nom::sequence::{preceded, tuple};
 use nom::{IResult, Parser};
 
-use super::{parse_first_emoji, Emoji};
+use super::{Emoji, parse_first_emoji};
 
 pub fn sticker_id_literal(input: &str) -> IResult<&str, &str> {
     let (input, result) = recognize(many1(alt((alphanumeric1, tag("-"), tag("_"))))).parse(input)?;
-    if result.len() >= 10 { // valid ids seem to have length 12-16; TODO: if you are sure there are no stickers with length < 12, set that as minimum
+    if result.len() >= 10 {
+        // valid ids seem to have length 12-16; TODO: if you are sure there are no stickers with length < 12, set that as minimum
         success(result).parse(input)
     } else {
         fail().parse(input)
@@ -21,16 +21,15 @@ pub fn tag_literal(input: &str) -> IResult<&str, &str> {
     recognize(many1_count(alt((
         alphanumeric1,
         take_while1(|char: char| {
-            matches!(
-                char,
-                '_' | '-' | '(' | ')' | '/' | '<' | '>' | '!' | '?' | '\'' | ':' | '.' | '^'
-            )
+            matches!(char, '_' | '-' | '(' | ')' | '/' | '<' | '>' | '!' | '?' | '\'' | ':' | '.' | '^')
         }), // may not contain `,` due to TagList + syntax for defining multiple tags
-    )))).parse(input)
+    ))))
+    .parse(input)
 }
 
 pub fn set_name_literal(input: &str) -> IResult<&str, &str> {
-    recognize( tuple((satisfy(|c| c.is_ascii_alphabetic()), opt(tag("_")), separated_list1(tag("_"), alphanumeric1)))).parse(input)
+    recognize((satisfy(|c| c.is_ascii_alphabetic()), opt(tag("_")), separated_list1(tag("_"), alphanumeric1)))
+        .parse(input)
 }
 
 pub fn parse_emoji(input: &str) -> IResult<&str, Emoji> {
@@ -43,7 +42,7 @@ mod tests {
     // use crate::tags::get_default_tag_manager;
 
     use super::*;
-    use anyhow::Result;
+
     use nom::Finish;
 
     #[tokio::test]
@@ -52,7 +51,7 @@ mod tests {
             assert_eq!(Ok(("", name)), set_name_literal(name).finish());
         }
         for name in ["_asdf_", "a__b", "1234a"] {
-            assert!(matches!(set_name_literal(name).finish(), Err(_)));
+            set_name_literal(name).finish().expect_err("invalid set name");
         }
         Ok(())
     }

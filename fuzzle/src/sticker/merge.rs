@@ -1,41 +1,14 @@
-use std::{collections::HashMap, io::Cursor};
-
 use dedupe::same_image;
-use image::{GenericImageView, Rgba, RgbaImage};
 use itertools::Itertools;
-use serde::{Deserialize, Serialize};
 
 use search::{Collection, EdgeIndex};
 
 use crate::{
     bot::{InternalError, Telegram},
+    database::{Database, StickerType},
     embedding_models,
-    database::{
-Database, StickerType
-    },
     util::{Required, StickerFileId, StickerId},
 };
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct StickerSetDto {
-    pub id: String,
-    pub title: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct StickerMergeInfos {
-    pub can_be_merged: bool,
-    pub embedding_similarity: f32,
-    pub sticker_a: StickerMergeInfo,
-    pub sticker_b: StickerMergeInfo,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct StickerMergeInfo {
-    pub days_known: i64,
-    pub instance_count: i64,
-    pub sticker_sets: Vec<StickerSetDto>,
-}
 
 use super::download::fetch_sticker_file;
 
@@ -50,7 +23,7 @@ async fn get_sticker_file<E: env::Env>(
     Ok(buf)
 }
 
-/// bump when `same_image` changes
+/// bump when `same_image` changes, so automerge judges the older pairs again
 const DEDUPE_VERSION: u32 = 1;
 
 #[must_use]
@@ -74,7 +47,9 @@ pub async fn automerge<E: env::Env>(
         return Ok(());
     }
     let model = &embedding_models::DUPLICATES;
-    let similar = edge.run(vec![], move |edge| edge.nearest_to(Collection::Stickers, model, vector, 11)).await?;
+    let similar = edge
+        .run(vec![], move |edge| edge.nearest_to(Collection::Stickers, model, vector, 11))
+        .await?;
     let method = dedupe_method();
     let already_considered = database
         .get_all_merge_candidate_file_ids(&sticker.sticker_file_id, &method)
@@ -103,8 +78,7 @@ pub async fn automerge<E: env::Env>(
             continue;
         };
         let sticker_id_b = sticker.sticker_id.clone();
-        let Some(sticker_b_file) = database.get_sticker_file_by_sticker_id(&sticker_id_b).await?
-        else {
+        let Some(sticker_b_file) = database.get_sticker_file_by_sticker_id(&sticker_id_b).await? else {
             continue;
         };
         if sticker_b_file.sticker_type != StickerType::Static || sticker_a_file.id == sticker_b_file.id {
@@ -112,26 +86,16 @@ pub async fn automerge<E: env::Env>(
         }
         let buf_b = get_sticker_file(database.clone(), telegram, &sticker_id_b).await?;
         let buf_a = buf_a.clone();
-        
 
-        let thread_span =
-            tracing::info_span!("spawn_blocking_within_threshold").or_current();
-        let within_thresholds = tokio::task::spawn_blocking(move || thread_span.in_scope(|| within_threshold(buf_a, buf_b))).await??;
-        
+        let thread_span = tracing::info_span!("spawn_blocking_within_threshold").or_current();
+        let within_thresholds =
+            env::blocking(move || thread_span.in_scope(|| within_threshold(buf_a, buf_b))).await??;
+
         if within_thresholds {
-            return determine_canonical_sticker_and_merge(
-                sticker_id.clone(),
-                sticker_id_b,
-                database,
-            )
-            .await;
+            return determine_canonical_sticker_and_merge(sticker_id.clone(), sticker_id_b, database).await;
         } else {
             database
-                .add_or_modify_potential_merge(
-                    &sticker_a_file.id,
-                    &sticker_b_file.id,
-                    &method,
-                )
+                .add_or_modify_potential_merge(&sticker_a_file.id, &sticker_b_file.id, &method)
                 .await?;
         }
     }
@@ -140,7 +104,6 @@ pub async fn automerge<E: env::Env>(
 
 #[tracing::instrument(skip(buf_a, buf_b), err(Debug))]
 fn within_threshold(buf_a: Vec<u8>, buf_b: Vec<u8>) -> anyhow::Result<bool> {
-    let cloned = buf_a.clone();
     let dynamic_image_a = image::load_from_memory(&buf_a)?;
     let dynamic_image_b = image::load_from_memory(&buf_b)?;
     Ok(same_image(&dynamic_image_a, &dynamic_image_b).unwrap_or_else(|e| {
@@ -163,12 +126,11 @@ pub async fn determine_canonical_sticker_and_merge(
         .get_sticker_file_by_sticker_id(&sticker_id_b)
         .await?
         .required()?;
-    let (canonical_file_id, duplicate_file_id) =
-        if sticker_file_a.created_at < sticker_file_b.created_at {
-            (&sticker_file_a.id, &sticker_file_b.id)
-        } else {
-            (&sticker_file_b.id, &sticker_file_a.id)
-        };
+    let (canonical_file_id, duplicate_file_id) = if sticker_file_a.created_at < sticker_file_b.created_at {
+        (&sticker_file_a.id, &sticker_file_b.id)
+    } else {
+        (&sticker_file_b.id, &sticker_file_a.id)
+    };
     database
         .merge_stickers(canonical_file_id, duplicate_file_id, None)
         .await?;

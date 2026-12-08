@@ -10,12 +10,14 @@ use std::{
 
 use qdrant_edge::{
     AnyVariants, Condition, CountRequest, CreateIndex, CreateVectorName, DeleteVectorName, Direction, Distance,
-    EdgeConfigBuilder, EdgeOptimizersConfig, EdgeShard, HnswIndexConfig, EdgeVectorParams, EdgeVectorParamsBuilder, FieldCondition, FieldIndexOperations, Filter,
-    HasIdCondition, HasVectorCondition, IntegerIndexParamsBuilder, IsEmptyCondition, JsonPath, KeywordIndexParamsBuilder, Match,
-    Memory, NamedQuery, OperationError, OrderBy, Payload, PayloadFieldSchema, PayloadOps, PayloadSchemaParams, PayloadSelector,
-    PayloadSelectorInclude, PointId, PointInsertOperations, PointOperations, PointStructPersisted, PointVectorsPersisted,
-    QuantizationConfig, QueryEnum, QueryRequest, Range, RetrieveRequest, ScoredPoint, ScoringQuery, ScrollRequest, SetPayloadOp, StartFrom, UpdateOperation, UpdateVectorsOp, VectorInternal, VectorNameConfig, VectorNameOperations,
-    ValueVariants, VectorOperations, VectorPersisted, VectorStructInternal, VectorStructPersisted, WithPayloadInterface, WithVector,
+    EdgeConfigBuilder, EdgeOptimizersConfig, EdgeShard, EdgeVectorParams, EdgeVectorParamsBuilder, FieldCondition,
+    FieldIndexOperations, Filter, HasIdCondition, HasVectorCondition, HnswIndexConfig, IntegerIndexParamsBuilder,
+    IsEmptyCondition, JsonPath, KeywordIndexParamsBuilder, Match, Memory, NamedQuery, OperationError, OrderBy, Payload,
+    PayloadFieldSchema, PayloadOps, PayloadSchemaParams, PayloadSelector, PayloadSelectorInclude, PointId,
+    PointInsertOperations, PointOperations, PointStructPersisted, PointVectorsPersisted, QuantizationConfig, QueryEnum,
+    QueryRequest, Range, RetrieveRequest, ScoredPoint, ScoringQuery, ScrollRequest, SetPayloadOp, StartFrom,
+    UpdateOperation, UpdateVectorsOp, ValueVariants, VectorInternal, VectorNameConfig, VectorNameOperations,
+    VectorOperations, VectorPersisted, VectorStructInternal, VectorStructPersisted, WithPayloadInterface, WithVector,
     external::ordered_float::OrderedFloat,
 };
 use serde_json::{Value, json};
@@ -30,6 +32,12 @@ pub struct EdgeError(String);
 
 impl From<OperationError> for EdgeError {
     fn from(error: OperationError) -> Self {
+        Self(error.to_string())
+    }
+}
+
+impl From<std::num::TryFromIntError> for EdgeError {
+    fn from(error: std::num::TryFromIntError) -> Self {
         Self(error.to_string())
     }
 }
@@ -125,13 +133,23 @@ impl Edge {
     pub fn open(dir: &Path) -> Result<Self, EdgeError> {
         let created = !dir.join(Collection::Stickers.name()).exists();
         let keyword = || PayloadSchemaParams::Keyword(KeywordIndexParamsBuilder::new().build());
-        let ordered = || PayloadSchemaParams::Integer(IntegerIndexParamsBuilder::new().lookup(false).range(true).build());
-        let boolean = || serde_json::from_value::<PayloadSchemaParams>(json!({ "type": "bool" })).unwrap_or_else(|_| unreachable!("a valid bool index"));
+        let ordered =
+            || PayloadSchemaParams::Integer(IntegerIndexParamsBuilder::new().lookup(false).range(true).build());
+        let boolean = || {
+            serde_json::from_value::<PayloadSchemaParams>(json!({ "type": "bool" }))
+                .unwrap_or_else(|_| unreachable!("a valid bool index"))
+        };
         let edge = Self {
             stickers: open_shard(
                 &dir.join(Collection::Stickers.name()),
                 true,
-                vec![("tags", keyword()), ("emojis", keyword()), (NEWEST_FIELD, ordered()), (R_FIELD, ordered()), ("hidden", boolean())],
+                vec![
+                    ("tags", keyword()),
+                    ("emojis", keyword()),
+                    (NEWEST_FIELD, ordered()),
+                    (R_FIELD, ordered()),
+                    ("hidden", boolean()),
+                ],
             )?,
             tags: open_shard(&dir.join(Collection::Tags.name()), false, vec![])?,
             banned: open_shard(&dir.join(Collection::Banned.name()), true, vec![])?,
@@ -176,12 +194,13 @@ impl Edge {
             if record.payload.is_some_and(|stored| Value::Object(stored.0) == payload) {
                 return Ok(());
             }
-            self.stickers.update(UpdateOperation::PayloadOperation(PayloadOps::OverwritePayload(SetPayloadOp {
-                payload: to_payload(payload),
-                points: Some(vec![id]),
-                filter: None,
-                key: None,
-            })))?;
+            self.stickers
+                .update(UpdateOperation::PayloadOperation(PayloadOps::OverwritePayload(SetPayloadOp {
+                    payload: to_payload(payload),
+                    points: Some(vec![id]),
+                    filter: None,
+                    key: None,
+                })))?;
             return Ok(());
         }
         upsert(&self.stickers, id, HashMap::new(), payload)
@@ -189,23 +208,34 @@ impl Edge {
 
     pub fn delete(&self, collection: Collection, name: &str) -> Result<(), EdgeError> {
         let _writes = self.writes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.shard(collection).update(UpdateOperation::PointOperation(PointOperations::DeletePoints {
-            ids: vec![point_id(collection, name)],
-        }))?;
+        self.shard(collection)
+            .update(UpdateOperation::PointOperation(PointOperations::DeletePoints {
+                ids: vec![point_id(collection, name)],
+            }))?;
         Ok(())
     }
 
-    pub fn write_vectors(&self, collection: Collection, name: &str, vectors: Vec<(&'static str, Vec<f32>)>) -> Result<(), EdgeError> {
+    pub fn write_vectors(
+        &self,
+        collection: Collection,
+        name: &str,
+        vectors: Vec<(&'static str, Vec<f32>)>,
+    ) -> Result<(), EdgeError> {
         let id = point_id(collection, name);
-        let vectors: HashMap<String, VectorPersisted> =
-            vectors.into_iter().map(|(model, vector)| (model.to_owned(), VectorPersisted::Dense(vector))).collect();
+        let vectors: HashMap<String, VectorPersisted> = vectors
+            .into_iter()
+            .map(|(model, vector)| (model.to_owned(), VectorPersisted::Dense(vector)))
+            .collect();
         let _writes = self.writes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let shard = self.shard(collection);
         if collection != Collection::Stickers && !self.exists(collection, id)? {
             return upsert(shard, id, vectors, json!({ collection.name_field(): name }));
         }
         shard.update(UpdateOperation::VectorOperation(VectorOperations::UpdateVectors(UpdateVectorsOp {
-            points: vec![PointVectorsPersisted { id, vector: VectorStructPersisted::Named(vectors) }],
+            points: vec![PointVectorsPersisted {
+                id,
+                vector: VectorStructPersisted::Named(vectors),
+            }],
             update_filter: None,
         })))?;
         Ok(())
@@ -220,7 +250,10 @@ impl Edge {
             must: Some(vec![has_id(point_id(collection, name)), has_vector(model.id)]),
             ..Filter::new()
         };
-        Ok(self.shard(collection).count(CountRequest { filter: Some(filter), exact: true })? == 1)
+        Ok(self
+            .shard(collection)
+            .count(CountRequest { filter: Some(filter), exact: true })?
+            == 1)
     }
 
     pub fn names(&self, collection: Collection, model: Option<&EmbeddingModel>) -> Result<HashSet<String>, EdgeError> {
@@ -238,7 +271,9 @@ impl Edge {
                 order_by: None,
             })?;
             names.extend(records.into_iter().filter_map(|record| {
-                record.payload.and_then(|payload| payload.0.get(field).and_then(Value::as_str).map(str::to_owned))
+                record
+                    .payload
+                    .and_then(|payload| payload.0.get(field).and_then(Value::as_str).map(str::to_owned))
             }));
             match next {
                 Some(next) => offset = Some(next),
@@ -247,7 +282,12 @@ impl Edge {
         }
     }
 
-    pub fn vectors(&self, collection: Collection, model: &EmbeddingModel, names: &[String]) -> Result<Vec<(String, Vec<f32>)>, EdgeError> {
+    pub fn vectors(
+        &self,
+        collection: Collection,
+        model: &EmbeddingModel,
+        names: &[String],
+    ) -> Result<Vec<(String, Vec<f32>)>, EdgeError> {
         let field = collection.name_field();
         let records = self.shard(collection).retrieve(RetrieveRequest {
             point_ids: names.iter().map(|name| point_id(collection, name)).collect(),
@@ -258,7 +298,9 @@ impl Edge {
             .into_iter()
             .filter_map(|record| {
                 let name = record.payload?.0.get(field)?.as_str()?.to_owned();
-                let VectorStructInternal::Named(mut vectors) = record.vector? else { return None };
+                let VectorStructInternal::Named(mut vectors) = record.vector? else {
+                    return None;
+                };
                 match vectors.remove(model.id)? {
                     VectorInternal::Dense(vector) => Some((name, vector)),
                     _ => None,
@@ -268,14 +310,26 @@ impl Edge {
     }
 
     /// the names nearest to the vector with their similarity, best first
-    pub fn nearest_to(&self, collection: Collection, model: &EmbeddingModel, vector: Vec<f32>, limit: usize) -> Result<Vec<(String, f32)>, EdgeError> {
+    pub fn nearest_to(
+        &self,
+        collection: Collection,
+        model: &EmbeddingModel,
+        vector: Vec<f32>,
+        limit: usize,
+    ) -> Result<Vec<(String, f32)>, EdgeError> {
         let field = collection.name_field();
         let points = self.shard(collection).query(QueryRequest {
-            query: Some(ScoringQuery::Vector(QueryEnum::Nearest(NamedQuery { query: VectorInternal::Dense(vector), using: Some(model.id.to_owned()) }))),
+            query: Some(ScoringQuery::Vector(QueryEnum::Nearest(NamedQuery {
+                query: VectorInternal::Dense(vector),
+                using: Some(model.id.to_owned()),
+            }))),
             with_payload: include(field),
             ..QueryRequest::new(limit)
         })?;
-        Ok(points.into_iter().filter_map(|point| Some((point.payload?.0.get(field)?.as_str()?.to_owned(), point.score))).collect())
+        Ok(points
+            .into_iter()
+            .filter_map(|point| Some((point.payload?.0.get(field)?.as_str()?.to_owned(), point.score)))
+            .collect())
     }
 
     pub fn sticker_payloads(&self) -> Result<Vec<StickerPayload>, EdgeError> {
@@ -293,7 +347,13 @@ impl Edge {
             for record in records {
                 let payload = record.payload.map(|p| Value::Object(p.0)).unwrap_or_default();
                 let strings = |key: &str| -> Vec<String> {
-                    payload[key].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect()
+                    payload[key]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
                 };
                 payloads.push(StickerPayload {
                     file_id: payload["file_id"].as_str().unwrap_or_default().to_owned(),
@@ -315,8 +375,12 @@ impl Edge {
     }
 
     pub fn refresh_similar_ready(&self) -> Result<(), EdgeError> {
-        let with_vector = self.stickers.count(CountRequest { filter: Some(Filter::new_must(has_vector(SIMILARITY_PREVIEW.id))), exact: true })?;
-        let ready = with_vector.saturating_sub(self.stickers.info()?.indexed_vectors_count) <= MAX_UNINDEXED_FOR_SIMILAR;
+        let with_vector = self.stickers.count(CountRequest {
+            filter: Some(Filter::new_must(has_vector(SIMILARITY_PREVIEW.id))),
+            exact: true,
+        })?;
+        let ready =
+            with_vector.saturating_sub(self.stickers.info()?.indexed_vectors_count) <= MAX_UNINDEXED_FOR_SIMILAR;
         self.similar_ready.store(ready, Ordering::Relaxed);
         Ok(())
     }
@@ -328,7 +392,10 @@ impl Edge {
         if !query.emojis.is_empty() {
             must.push(any("emojis", &query.emojis));
         }
-        let mut must_not = vec![Condition::Field(FieldCondition::new_match(path("hidden"), Match::new_value(ValueVariants::Bool(true))))];
+        let mut must_not = vec![Condition::Field(FieldCondition::new_match(
+            path("hidden"),
+            Match::new_value(ValueVariants::Bool(true)),
+        ))];
         if !query.blacklist.is_empty() {
             must_not.push(any("tags", &query.blacklist));
         }
@@ -342,18 +409,31 @@ impl Edge {
 
         let ids = match (&query.similar_to, query.order) {
             (Some(file_id), _) => self.nearest(filter, file_id, query.offset, query.limit)?,
-            (None, Order::Newest) => self.ordered(filter, NEWEST_FIELD, Direction::Desc, None, query.offset, query.limit)?,
+            (None, Order::Newest) => {
+                self.ordered(filter, NEWEST_FIELD, Direction::Desc, None, query.offset, query.limit)?
+            }
             (None, Order::Random { seed }) => {
                 let start = u64::from_le_bytes(seed_start(seed)) % R_RANGE;
-                let mut ids = self.ordered(filter.clone(), R_FIELD, Direction::Asc, Some(start), query.offset, query.limit)?;
+                let mut ids =
+                    self.ordered(filter.clone(), R_FIELD, Direction::Asc, Some(start), query.offset, query.limit)?;
                 if ids.len() < query.limit {
                     let first_part = if ids.is_empty() {
-                        self.stickers.count(CountRequest { filter: Some(with(&filter, range(Some(start), None))), exact: true })?
+                        self.stickers.count(CountRequest {
+                            filter: Some(with(&filter, range(Some(start), None))),
+                            exact: true,
+                        })?
                     } else {
                         query.offset + ids.len()
                     };
                     let offset = (query.offset + ids.len()).saturating_sub(first_part);
-                    ids.extend(self.ordered(with(&filter, range(None, Some(start))), R_FIELD, Direction::Asc, None, offset, query.limit - ids.len())?);
+                    ids.extend(self.ordered(
+                        with(&filter, range(None, Some(start))),
+                        R_FIELD,
+                        Direction::Asc,
+                        None,
+                        offset,
+                        query.limit - ids.len(),
+                    )?);
                 }
                 ids
             }
@@ -379,7 +459,11 @@ impl Edge {
         limit: usize,
     ) -> Result<Vec<String>, EdgeError> {
         let points = self.stickers.query(QueryRequest {
-            query: Some(ScoringQuery::OrderBy(OrderBy { key: path(key), direction: Some(direction), start_from: start_from.map(|v| StartFrom::Integer(v as i64)) })),
+            query: Some(ScoringQuery::OrderBy(OrderBy {
+                key: path(key),
+                direction: Some(direction),
+                start_from: start_from.map(i64::try_from).transpose()?.map(StartFrom::Integer),
+            })),
             filter: Some(filter),
             with_payload: include("file_id"),
             offset,
@@ -395,12 +479,18 @@ impl Edge {
             with_payload: Some(WithPayloadInterface::Bool(false)),
             with_vector: Some(WithVector::Selector(vec![model.to_owned()])),
         })?;
-        let Some(VectorStructInternal::Named(mut vectors)) = found.into_iter().next().and_then(|record| record.vector) else {
+        let Some(VectorStructInternal::Named(mut vectors)) = found.into_iter().next().and_then(|record| record.vector)
+        else {
             return Ok(vec![]);
         };
-        let Some(vector) = vectors.remove(model) else { return Ok(vec![]) };
+        let Some(vector) = vectors.remove(model) else {
+            return Ok(vec![]);
+        };
         let points = self.stickers.query(QueryRequest {
-            query: Some(ScoringQuery::Vector(QueryEnum::Nearest(NamedQuery { query: vector, using: Some(model.to_owned()) }))),
+            query: Some(ScoringQuery::Vector(QueryEnum::Nearest(NamedQuery {
+                query: vector,
+                using: Some(model.to_owned()),
+            }))),
             filter: Some(filter),
             with_payload: include("file_id"),
             offset,
@@ -417,8 +507,15 @@ impl Edge {
         for model in models::edge_models().filter(|model| names.iter().any(|n| n == model.id)) {
             with_vector.push((model.id, count(Some(Filter::new_must(has_vector(model.id))))?));
         }
-        let without = Filter { must_not: Some(names.iter().map(|name| has_vector(name)).collect()), ..Filter::new() };
-        Ok(CollectionCounts { points: count(None)?, with_vector, without_vector: count(Some(without))? })
+        let without = Filter {
+            must_not: Some(names.iter().map(|name| has_vector(name)).collect()),
+            ..Filter::new()
+        };
+        Ok(CollectionCounts {
+            points: count(None)?,
+            with_vector,
+            without_vector: count(Some(without))?,
+        })
     }
 
     pub fn optimize(&self) -> Result<(), EdgeError> {
@@ -431,7 +528,7 @@ impl Edge {
                     done => break done,
                 }
             };
-            result = result.and(optimized.and(shard.flush()));
+            result = result.and_then(|_| optimized.and_then(|_| shard.flush()));
         }
         Ok(result?)
     }
@@ -467,10 +564,7 @@ impl EdgeIndex {
     }
 
     pub fn blocking<T>(&self, unconfigured: T, f: impl FnOnce(&Edge) -> Result<T, EdgeError>) -> Result<T, EdgeError> {
-        match &self.0 {
-            Some(edge) => f(edge),
-            None => Ok(unconfigured),
-        }
+        self.0.as_ref().map_or_else(|| Ok(unconfigured), |edge| f(edge))
     }
 
     pub async fn run<T: Send + 'static>(
@@ -478,8 +572,12 @@ impl EdgeIndex {
         unconfigured: T,
         f: impl FnOnce(&Edge) -> Result<T, EdgeError> + Send + 'static,
     ) -> Result<T, EdgeError> {
-        let Some(edge) = self.0.clone() else { return Ok(unconfigured) };
-        tokio::task::spawn_blocking(move || f(&edge)).await.map_err(|e| EdgeError(e.to_string()))?
+        let Some(edge) = self.0.clone() else {
+            return Ok(unconfigured);
+        };
+        env::blocking(move || f(&edge))
+            .await
+            .map_err(|e| EdgeError(e.to_string()))?
     }
 }
 
@@ -488,9 +586,21 @@ fn open_shard(dir: &Path, on_disk: bool, indexes: Vec<(&str, PayloadSchemaParams
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
         _ => {}
     }
-    let optimizers = EdgeOptimizersConfig { default_segment_number: Some(16), ..Default::default() };
-    let hnsw = HnswIndexConfig { max_indexing_threads: 3, ..Default::default() };
-    let payload_in_ram = || EdgeConfigBuilder::new().payload_memory(Memory::Cached).optimizers(optimizers.clone()).hnsw_config(hnsw);
+    let single_threaded = env::single_threaded();
+    let optimizers = EdgeOptimizersConfig {
+        default_segment_number: Some(if single_threaded { 1 } else { 16 }),
+        ..Default::default()
+    };
+    let hnsw = HnswIndexConfig {
+        max_indexing_threads: if single_threaded { 1 } else { 3 },
+        ..Default::default()
+    };
+    let payload_in_ram = || {
+        EdgeConfigBuilder::new()
+            .payload_memory(Memory::Cached)
+            .optimizers(optimizers.clone())
+            .hnsw_config(hnsw)
+    };
     let shard = if dir.exists() {
         EdgeShard::load(dir, Some(payload_in_ram().build()))?
     } else {
@@ -502,7 +612,10 @@ fn open_shard(dir: &Path, on_disk: bool, indexes: Vec<(&str, PayloadSchemaParams
         EdgeShard::new(dir, config.build())?
     };
     let existing = shard.info()?.payload_schema;
-    for (key, schema) in indexes.into_iter().filter(|(key, _)| !existing.contains_key(&path(key))) {
+    for (key, schema) in indexes
+        .into_iter()
+        .filter(|(key, _)| !existing.contains_key(&path(key)))
+    {
         shard.update(UpdateOperation::FieldIndexOperation(FieldIndexOperations::CreateIndex(CreateIndex {
             field_name: path(key),
             field_schema: Some(PayloadFieldSchema::FieldParams(schema)),
@@ -510,17 +623,20 @@ fn open_shard(dir: &Path, on_disk: bool, indexes: Vec<(&str, PayloadSchemaParams
     }
     let existing: Vec<String> = shard.config().vectors.keys().cloned().collect();
     for model in models::edge_models().filter(|model| !existing.iter().any(|name| name == model.id)) {
-        let config: VectorNameConfig = serde_json::from_value(json!({ "dense": { "size": model.dimensions, "distance": "Cosine" } }))
-            .map_err(|e| EdgeError(e.to_string()))?;
-        shard.update(UpdateOperation::VectorNameOperation(VectorNameOperations::CreateVectorName(CreateVectorName {
-            vector_name: model.id.to_owned(),
-            config,
-        })))?;
+        let config: VectorNameConfig =
+            serde_json::from_value(json!({ "dense": { "size": model.dimensions, "distance": "Cosine" } }))
+                .map_err(|e| EdgeError(e.to_string()))?;
+        shard.update(UpdateOperation::VectorNameOperation(VectorNameOperations::CreateVectorName(
+            CreateVectorName { vector_name: model.id.to_owned(), config },
+        )))?;
     }
-    for name in existing.iter().filter(|name| !models::edge_models().any(|model| model.id == *name)) {
-        shard.update(UpdateOperation::VectorNameOperation(VectorNameOperations::DeleteVectorName(DeleteVectorName {
-            vector_name: name.clone(),
-        })))?;
+    for name in existing
+        .iter()
+        .filter(|name| !models::edge_models().any(|model| model.id == *name))
+    {
+        shard.update(UpdateOperation::VectorNameOperation(VectorNameOperations::DeleteVectorName(
+            DeleteVectorName { vector_name: name.clone() },
+        )))?;
     }
     Ok(shard)
 }
@@ -535,17 +651,30 @@ fn vector_params(model: &EmbeddingModel, on_disk: bool) -> EdgeVectorParams {
     params.memory(Memory::Cold).quantization_config(int8).build()
 }
 
-fn upsert(shard: &EdgeShard, id: PointId, vectors: HashMap<String, VectorPersisted>, payload: Value) -> Result<(), EdgeError> {
-    shard.update(UpdateOperation::PointOperation(PointOperations::UpsertPoints(PointInsertOperations::PointsList(vec![
-        PointStructPersisted { id, vector: VectorStructPersisted::Named(vectors), payload: Some(to_payload(payload)) },
-    ]))))?;
+fn upsert(
+    shard: &EdgeShard,
+    id: PointId,
+    vectors: HashMap<String, VectorPersisted>,
+    payload: Value,
+) -> Result<(), EdgeError> {
+    shard.update(UpdateOperation::PointOperation(PointOperations::UpsertPoints(PointInsertOperations::PointsList(
+        vec![PointStructPersisted {
+            id,
+            vector: VectorStructPersisted::Named(vectors),
+            payload: Some(to_payload(payload)),
+        }],
+    ))))?;
     Ok(())
 }
 
 fn file_ids(points: Vec<ScoredPoint>) -> Vec<String> {
     points
         .into_iter()
-        .filter_map(|point| point.payload.and_then(|p| p.0.get("file_id").and_then(Value::as_str).map(str::to_owned)))
+        .filter_map(|point| {
+            point
+                .payload
+                .and_then(|p| p.0.get("file_id").and_then(Value::as_str).map(str::to_owned))
+        })
         .collect()
 }
 
@@ -558,7 +687,8 @@ fn to_payload(value: Value) -> Payload {
 
 #[must_use]
 pub fn point_id(collection: Collection, name: &str) -> PointId {
-    let uuid = uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_URL, format!("fuzzle:{}:{name}", collection.point_kind()).as_bytes());
+    let uuid =
+        uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_URL, format!("fuzzle:{}:{name}", collection.point_kind()).as_bytes());
     PointId::Uuid(qdrant_edge::external::uuid::Uuid::from_bytes(uuid.into_bytes()))
 }
 
@@ -583,11 +713,15 @@ fn seed_start(seed: i64) -> [u8; 8] {
 }
 
 fn path(key: &str) -> JsonPath {
-    key.parse().unwrap_or_else(|_| unreachable!("static payload keys parse"))
+    key.parse()
+        .unwrap_or_else(|_| unreachable!("static payload keys parse"))
 }
 
 fn any(key: &str, values: &[String]) -> Condition {
-    Condition::Field(FieldCondition::new_match(path(key), Match::new_any(AnyVariants::Strings(values.iter().cloned().collect()))))
+    Condition::Field(FieldCondition::new_match(
+        path(key),
+        Match::new_any(AnyVariants::Strings(values.iter().cloned().collect())),
+    ))
 }
 
 fn has_vector(name: &str) -> Condition {
@@ -600,7 +734,15 @@ fn has_id(id: PointId) -> Condition {
 
 fn range(gte: Option<u64>, lt: Option<u64>) -> Condition {
     let float = |v: Option<u64>| v.map(|v| OrderedFloat(v as f64));
-    Condition::Field(FieldCondition::new_range(path(R_FIELD), Range { gte: float(gte), lt: float(lt), gt: None, lte: None }))
+    Condition::Field(FieldCondition::new_range(
+        path(R_FIELD),
+        Range {
+            gte: float(gte),
+            lt: float(lt),
+            gt: None,
+            lte: None,
+        },
+    ))
 }
 
 fn with(filter: &Filter, condition: Condition) -> Filter {

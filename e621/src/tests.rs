@@ -6,8 +6,8 @@ use crate::*;
 
 fn gz(text: &str) -> Vec<u8> {
     let mut encoder = GzEncoder::new(vec![], Compression::default());
-    encoder.write_all(text.as_bytes()).unwrap();
-    encoder.finish().unwrap()
+    encoder.write_all(text.as_bytes()).expect("gzip");
+    encoder.finish().expect("gzip")
 }
 
 const TAGS_CSV: &str = "id,name,category,post_count,created_at,updated_at,is_locked
@@ -37,9 +37,9 @@ const IMPLICATIONS_CSV: &str = "id,antecedent_name,consequent_name,created_at,st
 
 fn parsed() -> Tags {
     filter(
-        parse_csv_gz(&gz(TAGS_CSV)).unwrap(),
-        parse_csv_gz(&gz(ALIASES_CSV)).unwrap(),
-        parse_csv_gz(&gz(IMPLICATIONS_CSV)).unwrap(),
+        parse_csv_gz(&gz(TAGS_CSV)).expect("valid CSV"),
+        parse_csv_gz(&gz(ALIASES_CSV)).expect("valid CSV"),
+        parse_csv_gz(&gz(IMPLICATIONS_CSV)).expect("valid CSV"),
         &Cutoff {
             min_post_count: 300,
             min_post_count_character: 1000,
@@ -67,5 +67,5 @@ fn broken_csv_is_an_error() {
     for cut in [10, full.len() / 2, full.len() - 1] {
         assert!(parse_csv_gz::<TagRow>(&full[..cut]).is_err(), "cut at {cut}");
     }
-    assert!(parse_csv_gz::<TagRow>(&gz("id,name\n1,fox\n")).is_err());
+    parse_csv_gz::<TagRow>(&gz("id,name\n1,fox\n")).expect_err("invalid CSV");
 }

@@ -1,8 +1,8 @@
-use std::{collections::HashMap, sync::Arc};
+use std::collections::HashMap;
 
 use itertools::Itertools;
 
-use crate::{background_tasks::{TagManagerService}, bot::InternalError};
+use crate::background_tasks::TagManagerService;
 
 #[derive(Debug, Clone)]
 pub struct ScoredTagSuggestion<T = String> {
@@ -34,14 +34,12 @@ impl ScoredTagSuggestion {
     }
 
     #[must_use]
-    pub fn add_implications(suggestions: Vec<Self>, tag_manager: TagManagerService) ->Vec<Self> {
-        let mut map: HashMap<_, _> = suggestions
-            .clone()
-            .into_iter()
-            .map(|s| (s.tag, s.score))
-            .collect();
+    pub fn add_implications(suggestions: Vec<Self>, tag_manager: TagManagerService) -> Vec<Self> {
+        let mut map: HashMap<_, _> = suggestions.clone().into_iter().map(|s| (s.tag, s.score)).collect();
         for suggestion in suggestions {
-            let Some(implications) = tag_manager.get_implications(&suggestion.tag) else { continue; };
+            let Some(implications) = tag_manager.get_implications(&suggestion.tag) else {
+                continue;
+            };
             let implication_max_score = suggestion.score * 0.9;
             for implication in implications {
                 map.entry(implication)
@@ -49,6 +47,6 @@ impl ScoredTagSuggestion {
                     .or_insert(implication_max_score);
             }
         }
-        map.into_iter().map(|(tag, score)| ScoredTagSuggestion {score, tag}).collect_vec()
+        map.into_iter().map(|(tag, score)| Self { score, tag }).collect_vec()
     }
 }

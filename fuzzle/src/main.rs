@@ -1,12 +1,9 @@
-use std::collections::HashMap;
-
 use anyhow::Result;
 use futures::Future;
 use fuzzle_bot::{Config, UpdateListener, setup_observability};
-use tokio::fs::{read_to_string, write, File};
 
-use opentelemetry_sdk::trace::Tracer;
-use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 /// Rust's default thread stack size of 2MiB doesn't allow sufficient recursion depth.
 pub fn with_enough_stack<T>(fut: impl Future<Output = T> + Send) -> T {
@@ -40,10 +37,14 @@ pub async fn init() -> Result<()> {
         .set_default("held_out_set_share", 0.3)?
         .set_default("training_hour_utc", 3)?
         .set_default("classifier_hidden_size", 1024)?
+        .set_default("classifier_patience", 10)?
+        .set_default("classifier_max_epochs", 300)?
         .set_default("ban_precision", 0.99)?
         .set_default("visible_ban_recall", 0.98)?
         .set_default("hide_precision", 0.9)?
         .set_default("set_ban_share", 0.5)?
+        .set_default("set_early_ban_min_scored", 11)?
+        .set_default("set_early_ban_share", 0.85)?
         .set_default("db_pool_size", 8)?
         .set_default("telegram_api_url", "https://api.telegram.org")?
         .set_default(
@@ -62,19 +63,17 @@ pub async fn init() -> Result<()> {
 
     let config: Config = settings.try_deserialize()?;
 
-        let otlp_endpoint = std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT")
-        .unwrap_or_else(|_| "http://localhost:14317".to_string());
+    let otlp_endpoint =
+        std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT").unwrap_or_else(|_| "http://localhost:14317".to_string());
 
-    let pyroscope_url = std::env::var("PYROSCOPE_URL")
-        .unwrap_or_else(|_| "http://localhost:4040".to_string());
+    let pyroscope_url = std::env::var("PYROSCOPE_URL").unwrap_or_else(|_| "http://localhost:4040".to_string());
 
-    let service_name = std::env::var("OTEL_SERVICE_NAME")
-        .unwrap_or_else(|_| "fuzzle-bot".to_string());
+    let service_name = std::env::var("OTEL_SERVICE_NAME").unwrap_or_else(|_| "fuzzle-bot".to_string());
 
     let observability = setup_observability(otlp_endpoint, pyroscope_url, service_name).await?;
 
     serve_bot_command(config).await?;
-    
+
     drop(observability);
     Ok(())
 }

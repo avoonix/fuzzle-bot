@@ -218,6 +218,7 @@ diesel::table! {
         next_fetch_at -> Nullable<Timestamp>,
         fetch_interval_days -> Integer,
         telegram_pack_id -> Nullable<BigInt>,
+        sticker_count -> Nullable<Integer>,
     }
 }
 

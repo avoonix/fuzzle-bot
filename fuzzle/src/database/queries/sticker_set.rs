@@ -1,17 +1,10 @@
-use telegram::UserId;
-use base64::{engine::general_purpose, Engine};
 use chrono::NaiveDateTime;
-use diesel::{
-    debug_query, delete, dsl::{count, count_star, now}, insert_into, prelude::*, query_builder::{BoxedSqlQuery, SqlQuery}, sql_types::BigInt, sqlite::Sqlite, update, upsert::excluded
-};
-use itertools::Itertools;
-use tracing::warn;
+use diesel::{delete, dsl::count_star, insert_into, prelude::*, upsert::excluded};
+use telegram::UserId;
 
 use crate::{
-    database::{
-        BanReason, Order, Sticker, StickerChange, sql, sql_query, StickerIdStickerFileId, schema_model::{StickerFile, StickerSet}
-    },
-    util::{Emoji, StickerFileId, StickerId, StickerSetId},
+    database::{BanReason, Sticker, StickerChange, schema_model::StickerSet, sql_query},
+    util::{StickerFileId, StickerId, StickerSetId},
 };
 
 use super::DatabaseError;
@@ -36,26 +29,23 @@ impl Database {
     ) -> Result<(), DatabaseError> {
         let set_id = set_id.clone();
         let title = title.to_string();
-        self
-            .exec(move |conn| {
-                conn.immediate_transaction(|conn| {
-                    Self::check_removed(&set_id, conn)?;
-                    insert_into(sticker_set::table)
-                        .values((
-                            sticker_set::id.eq(set_id),
-                            sticker_set::title.eq(title),
-                            sticker_set::added_by_user_id.eq(added_by_user_id),
-                        ))
-                        .on_conflict(sticker_set::id)
-                        .do_update()
-                        .set((
-                            sticker_set::title.eq(excluded(sticker_set::title)),
-                        ))
-                        .execute(conn)?;
-                    Ok(())
-                })
+        self.exec(move |conn| {
+            conn.immediate_transaction(|conn| {
+                Self::check_removed(&set_id, conn)?;
+                insert_into(sticker_set::table)
+                    .values((
+                        sticker_set::id.eq(set_id),
+                        sticker_set::title.eq(title),
+                        sticker_set::added_by_user_id.eq(added_by_user_id),
+                    ))
+                    .on_conflict(sticker_set::id)
+                    .do_update()
+                    .set((sticker_set::title.eq(excluded(sticker_set::title)),))
+                    .execute(conn)?;
+                Ok(())
             })
-            .await
+        })
+        .await
     }
 
     #[tracing::instrument(skip(self), err(Debug))]
@@ -66,33 +56,36 @@ impl Database {
         added_by_user_id: Option<UserId>,
     ) -> Result<(), DatabaseError> {
         let set_id = set_id.clone();
-        self
-            .exec(move |conn| {
-                conn.immediate_transaction(|conn| {
-                    Self::check_removed(&set_id, conn)?;
-                    insert_into(sticker_set::table)
-                        .values((
-                            sticker_set::id.eq(set_id),
-                            sticker_set::created_by_user_id.eq(created_by_user_id),
-                            sticker_set::added_by_user_id.eq(added_by_user_id),
-                        ))
-                        .on_conflict(sticker_set::id)
-                        .do_update()
-                        .set((
-                            sticker_set::created_by_user_id.eq(created_by_user_id),
-                        ))
-                        .execute(conn)?;
-                    Ok(())
-                })
+        self.exec(move |conn| {
+            conn.immediate_transaction(|conn| {
+                Self::check_removed(&set_id, conn)?;
+                insert_into(sticker_set::table)
+                    .values((
+                        sticker_set::id.eq(set_id),
+                        sticker_set::created_by_user_id.eq(created_by_user_id),
+                        sticker_set::added_by_user_id.eq(added_by_user_id),
+                    ))
+                    .on_conflict(sticker_set::id)
+                    .do_update()
+                    .set((sticker_set::created_by_user_id.eq(created_by_user_id),))
+                    .execute(conn)?;
+                Ok(())
             })
-            .await
+        })
+        .await
     }
 
     #[tracing::instrument(skip(self), err(Debug))]
-    pub async fn set_telegram_pack_id(&self, set_id: &StickerSetId, telegram_pack_id: i64) -> Result<(), DatabaseError> {
+    pub async fn set_telegram_pack_id(
+        &self,
+        set_id: &StickerSetId,
+        telegram_pack_id: i64,
+    ) -> Result<(), DatabaseError> {
         let set_id = set_id.clone();
         self.exec(move |conn| {
-            diesel::update(sticker_set::table.find(set_id)).set(sticker_set::telegram_pack_id.eq(telegram_pack_id)).execute(conn)?;
+            diesel::update(sticker_set::table.find(set_id))
+                .set(sticker_set::telegram_pack_id.eq(telegram_pack_id))
+                .execute(conn)?;
             Ok(())
         })
         .await
@@ -107,28 +100,24 @@ impl Database {
         added_by_user_id: Option<UserId>,
     ) -> Result<(), DatabaseError> {
         let set_id = set_id.clone();
-        self
-            .exec(move |conn| {
-                conn.immediate_transaction(|conn| {
-                    Self::check_removed(&set_id, conn)?;
-                    insert_into(sticker_set::table)
-                        .values((
-                            sticker_set::id.eq(set_id),
-                            sticker_set::added_by_user_id.eq(added_by_user_id),
-                        ))
-                        .on_conflict(sticker_set::id)
-                        .do_nothing()
-                        .execute(conn)?;
-                    Ok(())
-                })
+        self.exec(move |conn| {
+            conn.immediate_transaction(|conn| {
+                Self::check_removed(&set_id, conn)?;
+                insert_into(sticker_set::table)
+                    .values((sticker_set::id.eq(set_id), sticker_set::added_by_user_id.eq(added_by_user_id)))
+                    .on_conflict(sticker_set::id)
+                    .do_nothing()
+                    .execute(conn)?;
+                Ok(())
             })
-            .await
+        })
+        .await
     }
 
     fn check_removed(set_id: &StickerSetId, conn: &mut SqliteConnection) -> Result<(), DatabaseError> {
         let removed: Option<String> = removed_set::table
             .filter(removed_set::id.eq(set_id))
-            .select((removed_set::id))
+            .select(removed_set::id)
             .first(conn)
             .optional()?;
         if removed.is_some() {
@@ -139,20 +128,16 @@ impl Database {
     }
 
     #[tracing::instrument(skip(self), err(Debug))]
-    pub async fn is_sticker_set_banned(
-        &self,
-        sticker_set_id: &StickerSetId,
-    ) -> Result<bool, DatabaseError> {
+    pub async fn is_sticker_set_banned(&self, sticker_set_id: &StickerSetId) -> Result<bool, DatabaseError> {
         let sticker_set_id = sticker_set_id.to_string();
-        self
-            .exec(move |conn| {
-                let res: i64 = removed_set::table
-                    .filter(removed_set::id.eq(sticker_set_id))
-                    .select(count_star())
-                    .get_result(conn)?;
-                Ok(res != 0)
-            })
-            .await
+        self.exec(move |conn| {
+            let res: i64 = removed_set::table
+                .filter(removed_set::id.eq(sticker_set_id))
+                .select(count_star())
+                .get_result(conn)?;
+            Ok(res != 0)
+        })
+        .await
     }
 
     #[tracing::instrument(skip(self), err(Debug))]
@@ -161,32 +146,32 @@ impl Database {
         sticker_id: &StickerId,
     ) -> Result<Option<StickerSet>, DatabaseError> {
         let sticker_id = sticker_id.to_string();
-        self
-            .exec(move |conn| {
-                Ok(sticker_set::table
-                    .filter(
-                        sticker_set::id.eq_any(
-                            sticker::table
+        self.exec(move |conn| {
+            Ok(sticker_set::table
+                .filter(
+                    sticker_set::id.eq_any(
+                        sticker::table
                                 .filter(sticker::id.eq(sticker_id)) // TODO: extract common subqueries to functions returning boxed queries
-                                .select((sticker::sticker_set_id)),
-                        ),
-                    )
-                    .select(StickerSet::as_select())
-                    .first(conn)
-                    .optional()?)
-            })
-            .await
+                                .select(sticker::sticker_set_id),
+                    ),
+                )
+                .select(StickerSet::as_select())
+                .first(conn)
+                .optional()?)
+        })
+        .await
     }
 
     #[tracing::instrument(skip(self), err(Debug))]
     pub async fn unban_set(&self, set_id: &StickerSetId) -> Result<Option<UserId>, DatabaseError> {
         let set_id = set_id.to_string();
-        self
-            .exec(move |conn| {
-                let original_adder: Option<UserId> = delete(removed_set::table.filter(removed_set::id.eq(set_id))).returning(removed_set::added_by_user_id).get_result(conn)?;
-                Ok(original_adder)
-            })
-            .await
+        self.exec(move |conn| {
+            let original_adder: Option<UserId> = delete(removed_set::table.filter(removed_set::id.eq(set_id)))
+                .returning(removed_set::added_by_user_id)
+                .get_result(conn)?;
+            Ok(original_adder)
+        })
+        .await
     }
 
     #[tracing::instrument(skip(self), err(Debug))]
@@ -198,67 +183,42 @@ impl Database {
         at: NaiveDateTime,
     ) -> Result<(), DatabaseError> {
         let set_id = set_id.to_string();
-        self
-            .exec(move |conn| {
-                insert_into(removed_set::table)
-                    .values((
-                        removed_set::id.eq(set_id),
-                        removed_set::added_by_user_id.eq(added_by_user_id),
-                        removed_set::reason.eq(reason),
-                        removed_set::removed_at.eq(at),
-                    ))
-                    .on_conflict_do_nothing()
-                    .execute(conn)?;
-                Ok(())
-            })
-            .await
+        self.exec(move |conn| {
+            insert_into(removed_set::table)
+                .values((
+                    removed_set::id.eq(set_id),
+                    removed_set::added_by_user_id.eq(added_by_user_id),
+                    removed_set::reason.eq(reason),
+                    removed_set::removed_at.eq(at),
+                ))
+                .on_conflict_do_nothing()
+                .execute(conn)?;
+            Ok(())
+        })
+        .await
     }
 
     #[tracing::instrument(skip(self), err(Debug))]
     pub async fn delete_sticker_set(&self, set_id: &StickerSetId) -> Result<(), DatabaseError> {
         let set_id = set_id.to_string();
-        self
-            .exec(move |conn| {
-                delete(sticker_set::table.filter(sticker_set::id.eq(set_id))).execute(conn)?;
-                Ok(())
-            })
-            .await
+        self.exec(move |conn| {
+            delete(sticker_set::table.filter(sticker_set::id.eq(set_id))).execute(conn)?;
+            Ok(())
+        })
+        .await
     }
 
     #[tracing::instrument(skip(self), err(Debug))]
-    #[deprecated = "use get_latest_sticker_sets instead"]
-    pub async fn get_n_latest_sets(&self, n: i64) -> Result<Vec<StickerSet>, DatabaseError> {
-        self
-            .exec(move |conn| {
-                let q = sticker_set::table
-                    .select(StickerSet::as_select())
-                    .filter(diesel::dsl::exists(
-                        sticker::table.filter(sticker::sticker_set_id.eq(sticker_set::id)),
-                    ))
-                    .order_by(sticker_set::created_at.desc())
-                    .limit(n);
-                dbg!(debug_query::<Sqlite, _>(&q).to_string());
-                Ok(q.load(conn)?)
-            })
-            .await
-    }
-
-    #[tracing::instrument(skip(self), err(Debug))]
-    pub async fn get_latest_stickers(
-        &self,
-        limit: i64,
-        before: NaiveDateTime,
-    ) -> Result<Vec<Sticker>, DatabaseError> {
-        self
-            .exec(move |conn| {
-                Ok(sticker::table
-                    .select(Sticker::as_select())
-                    .filter(sticker::created_at.lt(before))
-                    .order_by(sticker::created_at.desc())
-                    .limit(limit)
-                    .load(conn)?)
-            })
-            .await
+    pub async fn get_latest_stickers(&self, limit: i64, before: NaiveDateTime) -> Result<Vec<Sticker>, DatabaseError> {
+        self.exec(move |conn| {
+            Ok(sticker::table
+                .select(Sticker::as_select())
+                .filter(sticker::created_at.lt(before))
+                .order_by(sticker::created_at.desc())
+                .limit(limit)
+                .load(conn)?)
+        })
+        .await
     }
 
     #[tracing::instrument(skip(self), err(Debug))]
@@ -267,26 +227,20 @@ impl Database {
         limit: i64,
         before: NaiveDateTime,
     ) -> Result<Vec<StickerSet>, DatabaseError> {
-        self
-            .exec(move |conn| {
-                Ok(sticker_set::table
-                    .select(StickerSet::as_select())
-                    .filter(diesel::dsl::exists(
-                        sticker::table.filter(sticker::sticker_set_id.eq(sticker_set::id)),
-                    ))
-                    .filter(sticker_set::created_at.lt(before))
-                    .order_by(sticker_set::created_at.desc())
-                    .limit(limit)
-                    .load(conn)?)
-            })
-            .await
+        self.exec(move |conn| {
+            Ok(sticker_set::table
+                .select(StickerSet::as_select())
+                .filter(diesel::dsl::exists(sticker::table.filter(sticker::sticker_set_id.eq(sticker_set::id))))
+                .filter(sticker_set::created_at.lt(before))
+                .order_by(sticker_set::created_at.desc())
+                .limit(limit)
+                .load(conn)?)
+        })
+        .await
     }
 
     #[tracing::instrument(skip(self), err(Debug))]
-    pub async fn get_n_latest_sticker_changes(
-        &self,
-        n: i64,
-    ) -> Result<Vec<StickerChange>, DatabaseError> {
+    pub async fn get_n_latest_sticker_changes(&self, n: i64) -> Result<Vec<StickerChange>, DatabaseError> {
         self
             .exec(move |conn| {
         Ok(sql_query("select sticker.id AS sticker_id, sticker_set_id, count(case when julianday('now') - julianday(sticker_file.created_at) < 1 then true else null end) as today, count(case when julianday('now') - julianday(sticker_file.created_at) < 7 then true else null end) as this_week from sticker inner join sticker_file on sticker.sticker_file_id = sticker_file.id where julianday('now') - julianday(sticker_file.created_at) < 7 group by sticker_set_id order by max(sticker_file.created_at) desc limit 10;")
@@ -302,15 +256,14 @@ impl Database {
         user_id: UserId,
     ) -> Result<Vec<StickerSet>, DatabaseError> {
         let bot_username = bot_username.to_string();
-        self
-            .exec(move |conn| {
-                Ok(sticker_set::table
-                    .filter(sticker_set::created_by_user_id.eq(user_id))
-                    .filter(sticker_set::id.like(format!("%_by_{bot_username}")))
-                    .select(StickerSet::as_select())
-                    .load(conn)?)
-            })
-            .await
+        self.exec(move |conn| {
+            Ok(sticker_set::table
+                .filter(sticker_set::created_by_user_id.eq(user_id))
+                .filter(sticker_set::id.like(format!("%_by_{bot_username}")))
+                .select(StickerSet::as_select())
+                .load(conn)?)
+        })
+        .await
     }
 
     #[tracing::instrument(skip(self), err(Debug))]
@@ -320,47 +273,40 @@ impl Database {
         limit: i64,
         offset: i64,
     ) -> Result<Vec<StickerSet>, DatabaseError> {
-        self
-            .exec(move |conn| {
-                Ok(sticker_set::table
-                    .filter(sticker_set::created_by_user_id.eq(user_id))
-                    .select(StickerSet::as_select())
-                    .order_by(sticker_set::created_at.desc())
-                    .limit(limit)
-                    .offset(offset)
-                    .load(conn)?)
-            })
-            .await
+        self.exec(move |conn| {
+            Ok(sticker_set::table
+                .filter(sticker_set::created_by_user_id.eq(user_id))
+                .select(StickerSet::as_select())
+                .order_by(sticker_set::created_at.desc())
+                .limit(limit)
+                .offset(offset)
+                .load(conn)?)
+        })
+        .await
     }
 
     #[tracing::instrument(skip(self), err(Debug))]
-    pub async fn get_sticker_sets(
-        &self,
-        limit: i64,
-        offset: i64,
-    ) -> Result<Vec<StickerSet>, DatabaseError> {
-        self
-            .exec(move |conn| {
-                Ok(sticker_set::table
-                    .select(StickerSet::as_select())
-                    .order_by(sticker_set::id)
-                    .limit(limit)
-                    .offset(offset)
-                    .load(conn)?)
-            })
-            .await
+    pub async fn get_sticker_sets(&self, limit: i64, offset: i64) -> Result<Vec<StickerSet>, DatabaseError> {
+        self.exec(move |conn| {
+            Ok(sticker_set::table
+                .select(StickerSet::as_select())
+                .order_by(sticker_set::id)
+                .limit(limit)
+                .offset(offset)
+                .load(conn)?)
+        })
+        .await
     }
 
     #[tracing::instrument(skip(self), err(Debug))]
     pub async fn get_owned_sticker_set_count(&self, user_id: UserId) -> Result<i64, DatabaseError> {
-        self
-            .exec(move |conn| {
-                Ok(sticker_set::table
-                    .filter(sticker_set::created_by_user_id.eq(user_id))
-                    .select(count_star())
-                    .first(conn)?)
-            })
-            .await
+        self.exec(move |conn| {
+            Ok(sticker_set::table
+                .filter(sticker_set::created_by_user_id.eq(user_id))
+                .select(count_star())
+                .first(conn)?)
+        })
+        .await
     }
 
     /// returns id of sticker in the set
@@ -372,52 +318,60 @@ impl Database {
     ) -> Result<Option<String>, DatabaseError> {
         let set_id = set_id.to_string();
         let file_id = file_id.to_string();
-        self
-            .exec(move |conn| {
-                Ok(sticker::table
-                    .filter(sticker::sticker_set_id.eq(set_id))
-                    .filter(sticker::sticker_file_id.eq(file_id))
-                    .select((sticker::id))
-                    .first(conn)
-                    .optional()?)
-            })
-            .await
+        self.exec(move |conn| {
+            Ok(sticker::table
+                .filter(sticker::sticker_set_id.eq(set_id))
+                .filter(sticker::sticker_file_id.eq(file_id))
+                .select(sticker::id)
+                .first(conn)
+                .optional()?)
+        })
+        .await
     }
 
     #[tracing::instrument(skip(self), err(Debug))]
     /// only returns the known set ids
-    pub async fn get_set_ids_by_set_ids(
-        &self,
-        set_ids: &[StickerSetId],
-    ) -> Result<Vec<StickerSetId>, DatabaseError> {
+    pub async fn get_set_ids_by_set_ids(&self, set_ids: &[StickerSetId]) -> Result<Vec<StickerSetId>, DatabaseError> {
         let set_ids = set_ids.to_vec();
-        self
-            .exec(move |conn| {
-                Ok(sticker_set::table
-                    .filter(sticker_set::id.eq_any(set_ids))
-                    .select(sticker_set::id)
-                    .load(conn)?)
-            })
-            .await
+        self.exec(move |conn| {
+            Ok(sticker_set::table
+                .filter(sticker_set::id.eq_any(set_ids))
+                .select(sticker_set::id)
+                .load(conn)?)
+        })
+        .await
     }
 
     #[tracing::instrument(skip(self), err(Debug))]
     pub async fn removed_set_reason(&self, set_id: &StickerSetId) -> Result<Option<BanReason>, DatabaseError> {
         let set_id = set_id.to_string();
-        self.exec(move |conn| Ok(removed_set::table.find(set_id).select(removed_set::reason).first(conn).optional()?)).await
+        self.exec(move |conn| {
+            Ok(removed_set::table
+                .find(set_id)
+                .select(removed_set::reason)
+                .first(conn)
+                .optional()?)
+        })
+        .await
     }
 
     #[tracing::instrument(skip(self), err(Debug))]
     pub async fn get_banned_sticker_count_for_set_id(&self, set_id: &StickerSetId) -> Result<i64, DatabaseError> {
         let set_id = set_id.to_string();
-        self.exec(move |conn| Ok(banned_sticker::table.filter(banned_sticker::sticker_set_id.eq(set_id)).count().get_result(conn)?)).await
+        self.exec(move |conn| {
+            Ok(banned_sticker::table
+                .filter(banned_sticker::sticker_set_id.eq(set_id))
+                .count()
+                .get_result(conn)?)
+        })
+        .await
     }
 
     #[tracing::instrument(skip(self), err(Debug))]
     pub async fn get_discovery_offset(&self) -> Result<usize, DatabaseError> {
         self.exec(|conn| {
             let offset: i64 = bot_state::table.select(bot_state::discovery_offset).first(conn)?;
-            Ok(offset as usize)
+            Ok(usize::try_from(offset)?)
         })
         .await
     }
@@ -425,7 +379,9 @@ impl Database {
     #[tracing::instrument(skip(self), err(Debug))]
     pub async fn set_discovery_offset(&self, offset: usize) -> Result<(), DatabaseError> {
         self.exec(move |conn| {
-            diesel::update(bot_state::table).set(bot_state::discovery_offset.eq(offset as i64)).execute(conn)?;
+            diesel::update(bot_state::table)
+                .set(bot_state::discovery_offset.eq(i64::try_from(offset)?))
+                .execute(conn)?;
             Ok(())
         })
         .await

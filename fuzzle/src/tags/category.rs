@@ -1,8 +1,10 @@
-use diesel::{deserialize::FromSqlRow, expression::AsExpression, Queryable, Selectable};
+use diesel::{deserialize::FromSqlRow, expression::AsExpression};
 use enum_primitive_derive::Primitive;
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, PartialEq, Eq, Clone, Copy, Default, Hash, Serialize, Deserialize, Primitive, AsExpression, FromSqlRow)]
+#[derive(
+    Debug, PartialEq, Eq, Clone, Copy, Default, Hash, Serialize, Deserialize, Primitive, AsExpression, FromSqlRow,
+)]
 #[diesel(sql_type = diesel::sql_types::BigInt)]
 pub enum Category {
     #[default]

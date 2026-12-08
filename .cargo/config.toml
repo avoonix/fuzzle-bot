@@ -3,3 +3,10 @@ global-min-publish-age = "10 days"
 
 [env]
 RUST_MIN_STACK = "8388608"
+JEMALLOC_SYS_WITH_MALLOC_CONF = "prof:true,prof_active:true,lg_prof_sample:19"
+
+[target.'cfg(target_arch = "x86_64")']
+rustflags = ["-C", "target-cpu=x86-64-v3"]
+
+[target.'cfg(target_arch = "aarch64")']
+rustflags = ["-C", "target-cpu=neoverse-n1"]

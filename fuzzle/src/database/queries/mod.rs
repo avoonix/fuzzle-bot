@@ -14,35 +14,92 @@ mod triage;
 mod user;
 mod username;
 
-use std::any::Any;
+use std::sync::PoisonError;
 use std::{path::PathBuf, time::Duration};
 
-use deadpool_diesel::Runtime;
-use deadpool_diesel::sqlite::{Hook, HookError, Manager, Pool};
+use std::sync::Arc;
+
 use crate::database::{BatchExecute, sql_query};
-use futures::channel::mpsc::channel;
-use futures::future::join_all;
-use tokio::sync::mpsc::{Sender, UnboundedSender, unbounded_channel};
-use tracing::{error, log::LevelFilter};
+use deadpool::managed::{Metrics, Pool, PoolError, RecycleError, RecycleResult};
+use diesel::ConnectionError;
+use diesel::connection::{AnsiTransactionManager, TransactionManager as _};
 
 use crate::bot::InternalError;
 
-pub use tag_tables::{E621Checksums, TagSnapshot};
+pub use job::{Job, JobKind, MAX_ATTEMPTS, Priority, retry_delay};
 pub use tag_model::{PublicRule, TagInput, TagScorer};
-pub use moderation::ModerationLabel;
-pub use triage::{FeedRow, FoundSet, PreviewFile, TriageRow};
-pub use job::{Job, JobKind, Priority, MAX_ATTEMPTS, retry_delay};
+pub use tag_tables::{E621Checksums, TagSnapshot};
+pub use triage::{FeedRow, PreviewFile};
 
 use super::DatabaseError;
-use super::User;
 
 use diesel::prelude::*;
-use diesel::result::Error;
-use diesel_migrations::{embed_migrations, EmbeddedMigrations, MigrationHarness};
+use diesel_migrations::{EmbeddedMigrations, MigrationHarness, embed_migrations};
 
 const MIGRATIONS: EmbeddedMigrations = embed_migrations!("./migrations");
 
-pub type SqlitePool = deadpool_diesel::Pool<deadpool_diesel::Manager<diesel::SqliteConnection>>;
+pub type SqlitePool = Pool<SqliteManager>;
+
+pub struct SqliteManager {
+    url: String,
+    random: Option<Random>,
+}
+
+pub type Random = Arc<dyn Fn() -> u64 + Send + Sync>;
+
+diesel::define_sql_function! {
+    #[sql_name = "random"]
+    fn env_random() -> diesel::sql_types::BigInt;
+}
+
+impl deadpool::managed::Manager for SqliteManager {
+    type Type = Arc<std::sync::Mutex<SqliteConnection>>;
+    type Error = ConnectionError;
+
+    async fn create(&self) -> Result<Self::Type, ConnectionError> {
+        let (url, random) = (self.url.clone(), self.random.clone());
+        let conn = env::blocking(move || {
+            let mut conn = SqliteConnection::establish(&url)?;
+            if let Some(random) = random {
+                let random = std::panic::AssertUnwindSafe(random);
+                env_random_utils::register_nondeterministic_impl(&mut conn, move || random().cast_signed()).map_err(ConnectionError::CouldntSetupConfiguration)?;
+            }
+            conn.batch_execute(
+                "PRAGMA busy_timeout = 60000;
+                 PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA wal_autocheckpoint = 1000; PRAGMA wal_checkpoint(TRUNCATE);
+                 PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY;
+                 PRAGMA cache_size = -65536; PRAGMA mmap_size = 4294967296;
+                 PRAGMA optimize=0x10002;",
+            )
+            .map_err(ConnectionError::CouldntSetupConfiguration)?;
+            Ok::<_, ConnectionError>(conn)
+        })
+        .await
+        .map_err(|e| ConnectionError::BadConnection(e.to_string()))??;
+        Ok(Arc::new(std::sync::Mutex::new(conn)))
+    }
+
+    #[expect(clippy::significant_drop_tightening)]
+    async fn recycle(&self, conn: &mut Self::Type, metrics: &Metrics) -> RecycleResult<ConnectionError> {
+        let (conn, optimize) = (Arc::clone(conn), metrics.recycle_count % 1_000 == 0);
+        env::blocking(move || {
+            let mut conn = conn
+                .lock()
+                .ok()
+                .ok_or_else(|| RecycleError::message("a panic poisoned the connection"))?;
+            if AnsiTransactionManager::is_broken_transaction_manager(&mut *conn) {
+                return Err(RecycleError::message("the connection has a broken transaction"));
+            }
+            if optimize {
+                conn.batch_execute("PRAGMA optimize;")
+                    .map_err(|e| RecycleError::Backend(ConnectionError::CouldntSetupConfiguration(e)))?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| RecycleError::message(e.to_string()))?
+    }
+}
 
 #[derive(Clone)]
 pub struct Database {
@@ -52,65 +109,32 @@ pub struct Database {
 
 impl Database {
     #[tracing::instrument(name = "Database::new", err(Debug))]
-    pub async fn new(path: PathBuf, public_tag_min_votes: i64) -> Result::<Self, InternalError> {
-        Self::with_pool_size(path, public_tag_min_votes, 8).await
+    pub async fn new(path: PathBuf, public_tag_min_votes: i64) -> Result<Self, InternalError> {
+        Self::with_pool_size(path, public_tag_min_votes, 8, None).await
     }
 
-    #[tracing::instrument(name = "Database::with_pool_size", err(Debug))]
-    pub async fn with_pool_size(path: PathBuf, public_tag_min_votes: i64, pool_size: usize) -> Result::<Self, InternalError> {
-        let manager = Manager::new(path.to_str().unwrap(), Runtime::Tokio1);
-         let pool = Pool::builder(manager)
+    #[tracing::instrument(name = "Database::with_pool_size", skip(random), err(Debug))]
+    pub async fn with_pool_size(
+        path: PathBuf,
+        public_tag_min_votes: i64,
+        pool_size: usize,
+        random: Option<Random>,
+    ) -> Result<Self, InternalError> {
+        let pool = Pool::builder(SqliteManager {
+            url: path.to_str().expect("database path to be UTF-8").to_owned(),
+            random,
+        })
         .max_size(pool_size)
-        .pre_recycle(Hook::async_fn(|obj, metrics| {
-            Box::pin(async move {
-                if metrics.recycle_count % 1_000 == 0 {
-                    let res = obj.interact(|conn| conn.batch_execute("PRAGMA optimize;")).await;
-                match res {
-                    Ok(_) => Ok(()),
-                    // hopeless wrangling with error types here, idk how to get the diesel error
-                    // into a HookError
-                    Err(_err) => {
-                        print!("sqlite error!!!");
-                        Err(HookError::message("error configuring database connection"))
-                    }
-                }
-                } else {
-                    Ok(())
-                }
-            })
-        })) // TODO: add a hook that calls optimize before the connection is recycled
         .recycle_timeout(Some(Duration::from_hours(1)))
-        .post_create(Hook::async_fn(|obj, _| {
-            Box::pin(async move {
-                let res = obj
-                    .interact(|conn| {
-                       
-            conn.batch_execute("PRAGMA busy_timeout = 60000;").unwrap();
-            conn.batch_execute("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA wal_autocheckpoint = 1000; PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
-            conn.batch_execute("PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY;")
-                .unwrap();
-            conn.batch_execute("PRAGMA cache_size = -65536; PRAGMA mmap_size = 4294967296;").unwrap();
-            conn.batch_execute("PRAGMA optimize=0x10002;").unwrap();
-                    })
-                    .await;
-                match res {
-                    Ok(_) => Ok(()),
-                    // hopeless wrangling with error types here, idk how to get the diesel error
-                    // into a HookError
-                    Err(_err) => {
-                        print!("sqlite error!!!");
-                        Err(HookError::message("error configuring database connection"))
-                    }
-                }
-            })
-        }))
-        .runtime(Runtime::Tokio1)
+        .runtime(deadpool::Runtime::Tokio1)
         .build()
         .expect("pool to be valid");
 
-        let database = Self { pool, rule: PublicRule::new(public_tag_min_votes) };
+        let database = Self {
+            pool,
+            rule: PublicRule::new(public_tag_min_votes),
+        };
 
-        database.health_check().await?;
         database.run_migrations().await?;
 
         Ok(database)
@@ -120,30 +144,24 @@ impl Database {
     where
         F: FnOnce(&mut SqliteConnection) -> Result<T, E> + Send + 'static,
         T: Send + 'static,
-        E: From<deadpool::managed::PoolError<deadpool_diesel::Error>> 
-            + From<deadpool_diesel::InteractError> 
-            + Send + 'static,
+        E: From<PoolError<ConnectionError>> + From<tokio::task::JoinError> + Send + 'static,
     {
-        self.pool.get().await?.interact(operation).await?
-    }
-
-    #[tracing::instrument(skip(self), err(Debug))]
-    async fn health_check(&self) -> Result<(), DatabaseError> {
-        self.exec(|conn| {
-                // ensures that the math extensions are activated
-                let result = sql_query("SELECT sin(0)").execute(conn)?;
-                Ok(())
-            })
-            .await
+        let conn = self.pool.get().await?;
+        let span = tracing::Span::current();
+        env::blocking(move || {
+            let _span = span.enter();
+            operation(&mut conn.lock().unwrap_or_else(PoisonError::into_inner))
+        })
+        .await?
     }
 
     #[tracing::instrument(skip(self), err(Debug))]
     pub async fn vacuum(&self) -> Result<(), DatabaseError> {
         self.exec(|conn| {
-                let result = sql_query("VACUUM").execute(conn)?;
-                Ok(())
-            })
-            .await
+            sql_query("VACUUM").execute(conn)?;
+            Ok(())
+        })
+        .await
     }
 
     #[tracing::instrument(skip(self), err(Debug))]

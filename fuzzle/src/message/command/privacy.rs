@@ -10,13 +10,16 @@ pub enum PrivacyPolicy {
 }
 
 impl PrivacyPolicy {
-    pub fn text(&self) -> &'static str {
+    pub const fn text(&self) -> &'static str {
         match self {
-            PrivacyPolicy::Introduction => r#"*Terms of Service & Privacy Policy*
+            Self::Introduction => {
+                r#"*Terms of Service & Privacy Policy*
 
 FuzzleBot is a personal project\. As such, we try to protect your privacy to an extent reasonable for a personal project\.
-"#,
-            PrivacyPolicy::License => r#"*License*
+"#
+            }
+            Self::License => {
+                r#"*License*
 
 FuzzleBot, a Telegram bot for organizing furry sticker sets
 Copyright \(C\) 2024 Avoonix
@@ -33,8 +36,10 @@ GNU Affero General Public License for more details\.
 
 You should have received a copy of the GNU Affero General Public License
 along with this program\.  If not, see [gnu\.org/licenses](https://www.gnu.org/licenses/)\.
-"#,
-            PrivacyPolicy::DataCollection => r#"*Data Collection*
+"#
+            }
+            Self::DataCollection => {
+                r#"*Data Collection*
 
 The bot collects:
 
@@ -47,24 +52,27 @@ Other information shared with the bot directly, such as settings, blacklist, tag
 Other data, such as usage information to prevent misuse\.
 
 You can also inspect the [source code](https://github.com/avoonix/fuzzle-bot/blob/213692c7ec070f372175bd7bd8352ec884606171/fuzzle/src/database/schema.rs#L92) for details on which data is stored \(make sure to switch to the latest version\)\.
-"#,
-            PrivacyPolicy::DataUsage => r#"*Data Usage*
+"#
+            }
+            Self::DataUsage => {
+                r#"*Data Usage*
 
 The collected data is needed for the general operation of the bot \(such as finding stickers\) and user experience enhancement \(such as linking sticker packs to telegram users\)\.
 
 Additionally, we may temporarily store parts of messages for debugging purposes in memory \(not persisted to disk\)\.
 
 We do not share any information with advertisers\.
-"#,
+"#
+            }
         }
     }
 
-    pub fn title(&self) -> &'static str {
+    pub const fn title(&self) -> &'static str {
         match self {
-            PrivacyPolicy::Introduction => "Introduction",
-            PrivacyPolicy::License => "License",
-            PrivacyPolicy::DataCollection => "Data Collection",
-            PrivacyPolicy::DataUsage => "Data Usage",
+            Self::Introduction => "Introduction",
+            Self::License => "License",
+            Self::DataCollection => "Data Collection",
+            Self::DataUsage => "Data Usage",
         }
     }
 }

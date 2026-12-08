@@ -1,3 +1,4 @@
+use std::sync::PoisonError;
 use std::sync::{Arc, RwLock};
 
 use itertools::Itertools;
@@ -28,7 +29,7 @@ impl TagManagerService {
     #[tracing::instrument(skip(self), err(Debug))]
     pub async fn reload(&self) -> Result<(), DatabaseError> {
         let snapshot = self.database.load_tag_snapshot().await?;
-        *self.snapshot.write().unwrap() = snapshot;
+        *self.snapshot.write().unwrap_or_else(PoisonError::into_inner) = snapshot;
         Ok(())
     }
 
@@ -57,18 +58,28 @@ impl TagManagerService {
 
     #[must_use]
     pub fn get_inverse_implications(&self, tag: &str) -> Option<Vec<String>> {
-        self.snapshot.read().unwrap().implied_by.get(tag).cloned()
+        self.snapshot
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .implied_by
+            .get(tag)
+            .cloned()
     }
 
     #[must_use]
     pub fn get_category(&self, tag: &str) -> Option<Category> {
-        self.snapshot.read().unwrap().categories.get(tag).copied()
+        self.snapshot
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .categories
+            .get(tag)
+            .copied()
     }
 
     /// none = tag does not exist
     #[must_use]
     pub fn get_implications(&self, tag: &str) -> Option<Vec<String>> {
-        let snapshot = self.snapshot.read().unwrap();
+        let snapshot = self.snapshot.read().unwrap_or_else(PoisonError::into_inner);
         snapshot
             .implications
             .get(tag)

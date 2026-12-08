@@ -1,7 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use chrono::NaiveDateTime;
-use classifier::{FileError, Mlp, Options, Rng, Samples, average_precision, precision_threshold, read_model, standardization, train, write_model};
+use classifier::{
+    FileError, Mlp, Options, Rng, Samples, average_precision, precision_threshold, read_model, standardization, train,
+    write_model,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::database::TagInput;
@@ -47,8 +50,8 @@ pub struct TagModelMeta {
 pub struct TagModel {
     pub mlp: Mlp,
     pub meta: TagModelMeta,
-    tag_index: HashMap<String, usize>,
-    emoji_index: HashMap<String, usize>,
+    pub tag_index: HashMap<String, usize>,
+    pub emoji_index: HashMap<String, usize>,
 }
 
 pub struct TagFile<'a> {
@@ -64,7 +67,9 @@ pub struct Evaluation {
 }
 
 pub fn bucket(set: &str, salt: &str) -> f64 {
-    let hash = format!("{salt}:{set}").bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
+    let hash = format!("{salt}:{set}")
+        .bytes()
+        .fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
     (hash % 10_000) as f64 / 10_000.0
 }
 
@@ -73,13 +78,22 @@ pub fn is_held_out(input: &TagInput, share: f64) -> bool {
 }
 
 fn is_validation(input: &TagInput) -> bool {
-    !input.sets.is_empty() && input.sets.iter().all(|set| bucket(set, "validation") < VALIDATION_SHARE)
+    !input.sets.is_empty()
+        && input
+            .sets
+            .iter()
+            .all(|set| bucket(set, "validation") < VALIDATION_SHARE)
 }
 
 impl TagModel {
     pub fn new(mlp: Mlp, meta: TagModelMeta) -> Self {
         let tag_index = meta.tags.iter().enumerate().map(|(i, tag)| (tag.clone(), i)).collect();
-        let emoji_index = meta.emojis.iter().enumerate().map(|(i, emoji)| (emoji.clone(), i)).collect();
+        let emoji_index = meta
+            .emojis
+            .iter()
+            .enumerate()
+            .map(|(i, emoji)| (emoji.clone(), i))
+            .collect();
         Self { mlp, meta, tag_index, emoji_index }
     }
 
@@ -92,7 +106,12 @@ impl TagModel {
         write_model(&self.mlp, &self.meta)
     }
 
-    fn row<'a>(&self, vector: &[f32], tags: impl IntoIterator<Item = &'a String>, emojis: &BTreeSet<String>) -> Vec<f32> {
+    fn row<'a>(
+        &self,
+        vector: &[f32],
+        tags: impl IntoIterator<Item = &'a String>,
+        emojis: &BTreeSet<String>,
+    ) -> Vec<f32> {
         let (dims, tag_count) = (self.meta.dimensions, self.meta.tags.len());
         let mut x = vec![0.0; dims + tag_count + self.meta.emojis.len()];
         x[..dims].copy_from_slice(&vector[..dims]);
@@ -145,17 +164,27 @@ impl TagModel {
     }
 
     pub fn sure_no(&self, logits: &[f32]) -> BTreeSet<String> {
-        self.meta.tags.iter().zip(&self.meta.levels).zip(logits).filter(|((_, levels), logit)| levels.sure_no.is_some_and(|t| **logit <= t)).map(|((tag, _), _)| tag.clone()).collect()
+        self.meta
+            .tags
+            .iter()
+            .zip(&self.meta.levels)
+            .zip(logits)
+            .filter(|((_, levels), logit)| levels.sure_no.is_some_and(|t| **logit <= t))
+            .map(|((tag, _), _)| tag.clone())
+            .collect()
     }
 
     pub fn evaluate(&self, held_out: &[TagFile], targets: Targets) -> Evaluation {
         let n = self.meta.tags.len();
-        let (mut none, mut full, mut labels, mut skip) = (vec![vec![]; n], vec![vec![]; n], vec![vec![]; n], vec![vec![]; n]);
+        let (mut none, mut full, mut labels, mut skip) =
+            (vec![vec![]; n], vec![vec![]; n], vec![vec![]; n], vec![vec![]; n]);
         for file in held_out {
             let without = self.logits_without_tags(file.vector, &file.input.emojis);
             let with = self.logits(file.vector, &file.input.tags, &file.input.emojis);
             for (j, tag) in self.meta.tags.iter().enumerate() {
-                let Some(label) = label(file.input, tag, targets.min_yes_tags) else { continue };
+                let Some(label) = label(file.input, tag, targets.min_yes_tags) else {
+                    continue;
+                };
                 none[j].push(without[j]);
                 full[j].push(with[j]);
                 labels[j].push(label);
@@ -167,14 +196,30 @@ impl TagModel {
             if labels[j].iter().filter(|&&l| l).count() < MIN_HELD_OUT_POSITIVES {
                 continue;
             }
-            let kept = |values: &[f32]| values.iter().zip(&skip[j]).filter(|(_, s)| !**s).map(|(v, _)| *v).collect::<Vec<_>>();
-            let full_labels: Vec<bool> = labels[j].iter().zip(&skip[j]).filter(|(_, s)| !**s).map(|(l, _)| *l).collect();
+            let kept = |values: &[f32]| {
+                values
+                    .iter()
+                    .zip(&skip[j])
+                    .filter(|(_, s)| !**s)
+                    .map(|(v, _)| *v)
+                    .collect::<Vec<_>>()
+            };
+            let full_labels: Vec<bool> = labels[j]
+                .iter()
+                .zip(&skip[j])
+                .filter(|(_, s)| !**s)
+                .map(|(l, _)| *l)
+                .collect();
             let full_scores = kept(&full[j]);
             let ap = average_precision(&none[j], &labels[j]);
             aps_none.extend(ap);
             aps_full.extend(average_precision(&full_scores, &full_labels));
             let stricter = |target: f64| {
-                Some(precision_threshold(&none[j], &labels[j], target)?.max(precision_threshold(&full_scores, &full_labels, target)?))
+                Some(precision_threshold(&none[j], &labels[j], target)?.max(precision_threshold(
+                    &full_scores,
+                    &full_labels,
+                    target,
+                )?))
             };
             let negated = |scores: &[f32], labels: &[bool], target: f64| {
                 let scores: Vec<f32> = scores.iter().map(|s| -s).collect();
@@ -184,14 +229,20 @@ impl TagModel {
             levels[j] = Levels {
                 sure_yes: stricter(targets.sure_yes),
                 likely_yes: stricter(targets.likely_yes),
-                sure_no: negated(&none[j], &labels[j], targets.sure_no).zip(negated(&full_scores, &full_labels, targets.sure_no)).map(|(a, b)| a.min(b)),
+                sure_no: negated(&none[j], &labels[j], targets.sure_no)
+                    .zip(negated(&full_scores, &full_labels, targets.sure_no))
+                    .map(|(a, b)| a.min(b)),
                 average_precision: ap,
                 sure_yes_what_if: SURE_YES_TARGETS.map(stricter),
                 likely_yes_what_if: LIKELY_YES_TARGETS.map(stricter),
             };
         }
         let mean = |aps: &[f64]| (!aps.is_empty()).then(|| 100.0 * aps.iter().sum::<f64>() / aps.len() as f64);
-        Evaluation { map_no_tags: mean(&aps_none), map_full: mean(&aps_full), levels }
+        Evaluation {
+            map_no_tags: mean(&aps_none),
+            map_full: mean(&aps_full),
+            levels,
+        }
     }
 }
 
@@ -222,10 +273,20 @@ impl Training {
         let files = files
             .iter()
             .map(|file| {
-                let labels = model.meta.tags.iter().map(|tag| label(file.input, tag, min_yes_tags)).collect::<Vec<_>>();
+                let labels = model
+                    .meta
+                    .tags
+                    .iter()
+                    .map(|tag| label(file.input, tag, min_yes_tags))
+                    .collect::<Vec<_>>();
                 Prepared {
                     row: model.row(file.vector, [], &file.input.emojis),
-                    tags: file.input.tags.iter().filter_map(|tag| model.tag_index.get(tag).copied()).collect(),
+                    tags: file
+                        .input
+                        .tags
+                        .iter()
+                        .filter_map(|tag| model.tag_index.get(tag).copied())
+                        .collect(),
                     known: labels.iter().map(|label| f32::from(label.is_some())).collect(),
                     labels: labels.iter().map(|label| f32::from(*label == Some(true))).collect(),
                 }
@@ -244,7 +305,11 @@ impl Samples for Training {
         for (i, &row) in rows.iter().enumerate() {
             let file = &self.files[row];
             let (inputs, outputs) = (file.row.len(), file.labels.len());
-            let (x, y, mask) = (&mut x[i * inputs..(i + 1) * inputs], &mut y[i * outputs..(i + 1) * outputs], &mut mask[i * outputs..(i + 1) * outputs]);
+            let (x, y, mask) = (
+                &mut x[i * inputs..(i + 1) * inputs],
+                &mut y[i * outputs..(i + 1) * outputs],
+                &mut mask[i * outputs..(i + 1) * outputs],
+            );
             x.copy_from_slice(&file.row);
             y.copy_from_slice(&file.labels);
             mask.copy_from_slice(&file.known);
@@ -260,32 +325,55 @@ impl Samples for Training {
     }
 }
 
-pub fn train_tag_model(files: &[TagFile], held_out_share: f64, hidden: usize, targets: Targets, trained_at: NaiveDateTime) -> Option<TagModel> {
+pub fn train_tag_model(
+    files: &[TagFile],
+    held_out_share: f64,
+    options: &Options,
+    targets: Targets,
+    trained_at: NaiveDateTime,
+) -> Option<TagModel> {
     let dimensions = files.first()?.vector.len();
-    let (held_out, training): (Vec<&TagFile>, Vec<&TagFile>) = files.iter().partition(|file| is_held_out(file.input, held_out_share));
+    let (held_out, training): (Vec<&TagFile>, Vec<&TagFile>) =
+        files.iter().partition(|file| is_held_out(file.input, held_out_share));
     let frequent = |values: &mut dyn Iterator<Item = &String>| {
         let mut counts: BTreeMap<&String, usize> = BTreeMap::new();
         values.for_each(|value| *counts.entry(value).or_default() += 1);
-        counts.into_iter().filter(|(_, count)| *count >= MIN_FILES).map(|(value, _)| value.clone()).collect::<Vec<_>>()
+        counts
+            .into_iter()
+            .filter(|(_, count)| *count >= MIN_FILES)
+            .map(|(value, _)| value.clone())
+            .collect::<Vec<_>>()
     };
     let tags = frequent(&mut training.iter().flat_map(|file| &file.input.tags));
     let emojis = frequent(&mut training.iter().flat_map(|file| &file.input.emojis));
     if tags.is_empty() {
         return None;
     }
-    let (validation, fit): (Vec<&TagFile>, Vec<&TagFile>) = training.into_iter().partition(|file| is_validation(file.input));
+    let (validation, fit): (Vec<&TagFile>, Vec<&TagFile>) =
+        training.into_iter().partition(|file| is_validation(file.input));
     let fit_vectors: Vec<f32> = fit.iter().flat_map(|file| file.vector.iter().copied()).collect();
     let (mut shift, mut scale) = standardization(&fit_vectors, dimensions);
     shift.resize(dimensions + tags.len() + emojis.len(), 0.0);
     scale.resize(dimensions + tags.len() + emojis.len(), 1.0);
     let outputs = tags.len();
-    let meta = TagModelMeta { tags, emojis, dimensions, levels: vec![], map_no_tags: None, map_full: None, trained_at };
+    let meta = TagModelMeta {
+        tags,
+        emojis,
+        dimensions,
+        levels: vec![],
+        map_no_tags: None,
+        map_full: None,
+        trained_at,
+    };
     let placeholder = TagModel::new(Mlp::new(shift.clone(), scale.clone(), 0, outputs, &mut Rng::new(0)), meta);
     let fit = Training::new(&placeholder, &fit, targets.min_yes_tags);
     let validation = Training::new(&placeholder, &validation, targets.min_yes_tags);
-    let mlp = train(&fit, &validation, shift, scale, outputs, &Options { hidden, ..Options::default() });
+    let mlp = train(&fit, &validation, shift, scale, outputs, options);
     let mut model = TagModel::new(mlp, placeholder.meta);
-    let held_out: Vec<TagFile> = held_out.into_iter().map(|file| TagFile { input: file.input, vector: file.vector }).collect();
+    let held_out: Vec<TagFile> = held_out
+        .into_iter()
+        .map(|file| TagFile { input: file.input, vector: file.vector })
+        .collect();
     let evaluation = model.evaluate(&held_out, targets);
     model.meta.levels = evaluation.levels;
     model.meta.map_no_tags = evaluation.map_no_tags;

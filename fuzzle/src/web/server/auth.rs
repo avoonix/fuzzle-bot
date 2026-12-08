@@ -1,20 +1,11 @@
-use crate::{bot::{InternalError, get_or_create_user}, database::User, util::Required, web::shared::AppState};
-use actix_web::{
-    error::{ErrorInternalServerError, ErrorUnauthorized},
-    web, FromRequest, HttpRequest,
-};
-use chrono::{naive::serde::ts_seconds, TimeDelta};
+use crate::{bot::InternalError, util::Required, web::shared::AppState};
+use actix_web::{FromRequest, HttpRequest, error::ErrorUnauthorized, web};
+use chrono::naive::serde::ts_seconds;
 use futures::Future;
 use itertools::Itertools;
 use ring::{digest, hmac};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use std::{
-    collections::{BTreeMap, HashMap},
-    pin::Pin,
-    sync::Arc,
-};
-use telegram::UserId;
+use std::{collections::HashMap, pin::Pin, sync::Arc};
 
 pub const AUTH_COOKIE_NAME: &str = "fuzzlebot_login_data";
 
@@ -22,13 +13,13 @@ pub const AUTH_COOKIE_NAME: &str = "fuzzlebot_login_data";
 #[derive(Serialize, Deserialize, Debug)]
 pub struct AuthData {
     pub id: u64,
-    first_name: Option<String>,
-    last_name: Option<String>,
+    pub first_name: Option<String>,
+    pub last_name: Option<String>,
     pub username: Option<String>,
-    photo_url: Option<String>,
+    pub photo_url: Option<String>,
     #[serde(with = "ts_seconds")]
-    auth_date: chrono::NaiveDateTime,
-    hash: Option<String>,
+    pub auth_date: chrono::NaiveDateTime,
+    pub hash: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -40,7 +31,7 @@ pub struct AuthDataWebApp {
 }
 
 impl AuthDataWebApp {
-    fn as_unhashed_auth_data(self, auth_date: chrono::NaiveDateTime) -> AuthData {
+    fn into_unhashed_auth_data(self, auth_date: chrono::NaiveDateTime) -> AuthData {
         AuthData {
             id: self.id,
             first_name: self.first_name,
@@ -56,19 +47,16 @@ impl AuthDataWebApp {
 impl AuthData {
     #[tracing::instrument(skip(self, bot_token))]
     pub fn check(&self, bot_token: String) -> bool {
-        match self.hash {
-            Some(ref hash) => match hex::decode(hash) {
-                Ok(hash) => {
-                    // TODO: does not check age yet
-                    let data_check_string = self.data_check_string();
-                    let secret_key = digest::digest(&digest::SHA256, bot_token.as_bytes());
-                    let v_key = hmac::Key::new(hmac::HMAC_SHA256, secret_key.as_ref());
-                    hmac::verify(&v_key, data_check_string.as_bytes(), &hash).is_ok()
-                }
-                Err(_e) => false,
-            },
-            None => false,
-        }
+        self.hash.as_ref().is_some_and(|hash| match hex::decode(hash) {
+            Ok(hash) => {
+                // TODO: does not check age yet
+                let data_check_string = self.data_check_string();
+                let secret_key = digest::digest(&digest::SHA256, bot_token.as_bytes());
+                let v_key = hmac::Key::new(hmac::HMAC_SHA256, secret_key.as_ref());
+                hmac::verify(&v_key, data_check_string.as_bytes(), &hash).is_ok()
+            }
+            Err(_e) => false,
+        })
     }
 
     fn data_check_string(&self) -> String {
@@ -99,33 +87,27 @@ impl FromRequest for OptionalAuthenticatedUser {
     type Error = actix_web::Error; // TODO: different error type?
     type Future = Pin<Box<dyn Future<Output = Result<Self, Self::Error>>>>;
 
-    fn from_request(req: &HttpRequest, payload: &mut actix_web::dev::Payload) -> Self::Future {
-        let data = req
-            .app_data::<web::Data<AppState>>()
-            .expect("data to be present");
+    fn from_request(req: &HttpRequest, _payload: &mut actix_web::dev::Payload) -> Self::Future {
+        let data = req.app_data::<web::Data<AppState>>().expect("data to be present");
         let data = data.clone();
         let cookie = req.cookie(AUTH_COOKIE_NAME);
         Box::pin(async move {
             let Some(cookie) = cookie else {
-                return Ok(Self {auth_data: None})
+                return Ok(Self { auth_data: None });
             };
             let auth_data: AuthData = serde_json::from_str(cookie.value())?;
             let is_ok = auth_data.check(data.config.telegram_bot_token.clone());
             if is_ok {
-                Ok(Self {
-                    auth_data: Some(Arc::new(auth_data)),
-                })
+                Ok(Self { auth_data: Some(Arc::new(auth_data)) })
             } else {
-                Ok(Self {auth_data: None})
+                Ok(Self { auth_data: None })
             }
         })
     }
 }
 
 #[derive(Debug)]
-pub struct AuthenticatedUser {
-    pub auth_data: Arc<AuthData>,
-}
+pub struct AuthenticatedUser;
 
 impl FromRequest for AuthenticatedUser {
     type Error = actix_web::Error; // TODO: different error type?
@@ -135,10 +117,9 @@ impl FromRequest for AuthenticatedUser {
         let res = OptionalAuthenticatedUser::from_request(req, payload);
         Box::pin(async move {
             let res = res.await?;
-            match res.auth_data {
-                Some(auth_data) => Ok(Self { auth_data }),
-                None => Err(ErrorUnauthorized("unauthorized"))
-            }
+            res.auth_data
+                .map(|_| Self)
+                .ok_or_else(|| ErrorUnauthorized("unauthorized"))
         })
     }
 }
@@ -154,41 +135,35 @@ pub struct WebAppInitData {
 impl WebAppInitData {
     #[tracing::instrument(skip(self, bot_token))]
     pub fn check(&self, bot_token: String) -> bool {
-        match hex::decode(&self.hash) {
-            Ok(hash) => {
-                let data_check_string = self.data_check_string();
+        hex::decode(&self.hash).is_ok_and(|hash| {
+            let data_check_string = self.data_check_string();
 
-                // Create secret key as HMAC-SHA256(bot_token, "WebAppData")
-                let key = hmac::Key::new(hmac::HMAC_SHA256, "WebAppData".as_bytes());
-                let secret_key = hmac::sign(&key, bot_token.as_bytes());
+            // Create secret key as HMAC-SHA256(bot_token, "WebAppData")
+            let key = hmac::Key::new(hmac::HMAC_SHA256, b"WebAppData");
+            let secret_key = hmac::sign(&key, bot_token.as_bytes());
 
-                // Use secret key to verify the data
-                let v_key = hmac::Key::new(hmac::HMAC_SHA256, secret_key.as_ref());
-                hmac::verify(&v_key, data_check_string.as_bytes(), &hash).is_ok()
-            }
-            Err(_) => false,
-        }
+            // Use secret key to verify the data
+            let v_key = hmac::Key::new(hmac::HMAC_SHA256, secret_key.as_ref());
+            hmac::verify(&v_key, data_check_string.as_bytes(), &hash).is_ok()
+        })
     }
 
     fn data_check_string(&self) -> String {
         self.other
             .iter()
-            .sorted_by_key(|(key, _)| key.to_string())
+            .sorted_by_key(|(key, _)| (*key).clone())
             .map(|(name, value)| format!("{name}={value}"))
             .join("\n")
     }
 
     pub fn into_auth_data(self, bot_token: String) -> Result<AuthData, InternalError> {
         let user = self.other.get("user").required()?;
-        let user: AuthDataWebApp = serde_json::from_str(&user)?;
-        let mut user = user.as_unhashed_auth_data(chrono::Utc::now().naive_utc());
+        let user: AuthDataWebApp = serde_json::from_str(user)?;
+        let mut user = user.into_unhashed_auth_data(chrono::Utc::now().naive_utc());
         let data_check_string = user.data_check_string();
         let secret_key = digest::digest(&digest::SHA256, bot_token.as_bytes());
         let v_key = hmac::Key::new(hmac::HMAC_SHA256, secret_key.as_ref());
-        user.hash = Some(hex::encode(hmac::sign(
-            &v_key,
-            data_check_string.as_bytes(),
-        )));
+        user.hash = Some(hex::encode(hmac::sign(&v_key, data_check_string.as_bytes())));
         Ok(user)
     }
 }

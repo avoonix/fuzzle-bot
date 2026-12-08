@@ -1,31 +1,28 @@
 mod metrics_explorer_otel;
 mod system_metrics;
 
-use std::{net::SocketAddr, str::FromStr, sync::Arc};
-
 use anyhow::Context;
+use opentelemetry::global;
 use opentelemetry::trace::TracerProvider as _;
-use opentelemetry::{global, trace::TraceContextExt};
 use opentelemetry_otlp::WithExportConfig;
 use opentelemetry_sdk::trace::SdkTracerProvider;
 use opentelemetry_sdk::{
-    logs::SdkLoggerProvider, metrics::SdkMeterProvider, propagation::TraceContextPropagator,
-    resource::Resource, trace as sdktrace,
+    logs::SdkLoggerProvider, metrics::SdkMeterProvider, propagation::TraceContextPropagator, resource::Resource,
+    trace as sdktrace,
 };
-use pyroscope::pyroscope::PyroscopeAgentRunning;
 use pyroscope::PyroscopeAgent;
+use pyroscope::backend::jemalloc::jemalloc_backend;
+use pyroscope::backend::{BackendConfig, PprofConfig, pprof_backend};
 use pyroscope::pyroscope::PyroscopeAgentBuilder;
-use pyroscope::backend::{pprof_backend, BackendConfig, PprofConfig};
+use pyroscope::pyroscope::PyroscopeAgentRunning;
 use rand::RngExt;
-use reqwest::Client;
-use serde::{Deserialize, Serialize};
-use tracing::{info, warn, Instrument, Level};
+use tracing::info;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
-use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
+use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
 
 use crate::fmetrics::system_metrics::start_system_metrics_task;
 
-use self::{metrics_explorer_otel::OpenTelemetryRecorder};
+use self::metrics_explorer_otel::OpenTelemetryRecorder;
 
 use tracing::Span;
 
@@ -35,41 +32,11 @@ pub struct TracedMessage<T> {
     pub span: Span,
 }
 
-trait WithOtelContext {
-    fn inject_context(self, cx: &opentelemetry::Context) -> Self;
-}
-
-impl WithOtelContext for reqwest::RequestBuilder {
-    fn inject_context(self, cx: &opentelemetry::Context) -> Self {
-        let mut headers = reqwest::header::HeaderMap::new();
-        global::get_text_map_propagator(|propagator| {
-            propagator.inject_context(cx, &mut HeaderInjector(&mut headers));
-        });
-
-        let mut builder = self;
-        for (k, v) in headers {
-            if let Some(name) = k {
-                builder = builder.header(name, v);
-            }
-        }
-        builder
-    }
-}
-
-struct HeaderInjector<'a>(pub &'a mut reqwest::header::HeaderMap);
-
-impl<'a> opentelemetry::propagation::Injector for HeaderInjector<'a> {
-    fn set(&mut self, key: &str, value: String) {
-        if let Ok(name) = reqwest::header::HeaderName::from_str(key) {
-            if let Ok(val) = reqwest::header::HeaderValue::from_str(&value) {
-                self.0.insert(name, val);
-            }
-        }
-    }
-}
-
 pub struct Observability {
+    #[expect(dead_code)] // prevent from drop
     profile: PyroscopeAgent<PyroscopeAgentRunning>,
+    #[expect(dead_code)] // prevent from drop
+    heap: Option<PyroscopeAgent<PyroscopeAgentRunning>>,
     trace: SdkTracerProvider,
     meter: SdkMeterProvider,
     logs: SdkLoggerProvider,
@@ -141,8 +108,7 @@ pub async fn setup_observability(
         .with_batch_exporter(log_exporter)
         .build();
 
-    let otel_log_layer =
-        opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge::new(&log_provider);
+    let otel_log_layer = opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge::new(&log_provider);
 
     tracing_subscriber::registry()
         .with(
@@ -157,11 +123,7 @@ pub async fn setup_observability(
     let meter = global::meter(Box::leak(service_name.clone().into_boxed_str()));
     let recorder = OpenTelemetryRecorder::new(meter);
     metrics::set_global_recorder(recorder).expect("failed to install recorder");
-    metrics::describe_counter!(
-        "requests_total",
-        metrics::Unit::Count,
-        "Total HTTP requests"
-    );
+    metrics::describe_counter!("requests_total", metrics::Unit::Count, "Total HTTP requests");
 
     tokio::task::spawn(
         tokio_metrics::RuntimeMetricsReporterBuilder::default()
@@ -186,6 +148,18 @@ pub async fn setup_observability(
     .build()?;
 
     let profile_agent = agent.start()?;
+    let heap = PyroscopeAgentBuilder::new(
+        &pyroscope_url,
+        &service_name,
+        100,
+        "pyroscope-rs",
+        env!("CARGO_PKG_VERSION"),
+        jemalloc_backend(),
+    )
+    .build()
+    .and_then(|agent| agent.start())
+    .inspect_err(|error| tracing::warn!(%error, "heap profiling not started"))
+    .ok();
 
     info!(%otlp_endpoint,%pyroscope_url, "started observability stuff");
 
@@ -194,6 +168,7 @@ pub async fn setup_observability(
         meter: meter_provider,
         trace: trace_provider,
         profile: profile_agent,
+        heap,
     })
 }
 

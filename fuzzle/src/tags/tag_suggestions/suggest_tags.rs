@@ -1,26 +1,23 @@
-use crate::background_tasks::{TagManagerService, LiftService};
+use crate::background_tasks::{LiftService, TagManagerService};
 use crate::bot::{BotError, InternalError};
 use crate::database::Database;
 
 use crate::qdrant::VectorDatabase;
 use crate::tags::Category;
-use crate::util::{Emoji, Required, StickerFileId, StickerId};
+use crate::util::{Required, StickerId};
 use itertools::Itertools;
-use tracing::Instrument;
 
-use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::Arc;
+use std::collections::{BTreeSet, HashMap};
 
+use super::ScoredTagSuggestion;
 use super::image_tag_similarity::suggest_closest_tags;
 use super::implied::suggest_tags_by_reverse_implication;
 use super::owner_tags::suggest_owners_tags;
 use super::same_set_tags::{
-    suggest_tags_from_same_set, suggest_tags_from_sets_with_same_owner,
-    suggest_tags_from_sets_with_same_sticker_file,
+    suggest_tags_from_same_set, suggest_tags_from_sets_with_same_owner, suggest_tags_from_sets_with_same_sticker_file,
 };
 use super::similar_stickers_tags::suggest_tags_from_similar_stickers;
 use super::similar_tags::suggest_similar_tags;
-use super::ScoredTagSuggestion;
 
 async fn empty_on_error(
     suggestions: impl Future<Output = Result<Vec<ScoredTagSuggestion>, InternalError>>,
@@ -45,11 +42,8 @@ pub async fn suggest_tags(
     model: Option<(Vec<(String, f32)>, BTreeSet<String>)>,
 ) -> Result<Vec<String>, BotError> {
     let sticker = database.get_sticker_by_id(sticker_id).await?.required()?;
-    let set = database
-        .get_sticker_set_by_sticker_id(sticker_id)
-        .await?
-        .required()?;
-    let sticker_tags = database.get_sticker_tags(sticker_id).await?;
+    let set = database.get_sticker_set_by_sticker_id(sticker_id).await?.required()?;
+    let sticker_tags = database.get_sticker_tags_by_file_id(&sticker.sticker_file_id).await?;
     let emojis = database.get_sticker_emojis(sticker_id).await?;
 
     let metadata = tokio::try_join!(
@@ -62,17 +56,33 @@ pub async fn suggest_tags(
     let mut suggestions = vec![metadata.0, metadata.1, metadata.2, metadata.3, metadata.4];
     let sure_no = match model {
         Some((tags, sure_no)) => {
-            suggestions.push(tags.into_iter().map(|(tag, score)| ScoredTagSuggestion::new(tag, f64::from(score))).collect());
+            suggestions.push(
+                tags.into_iter()
+                    .map(|(tag, score)| ScoredTagSuggestion::new(tag, f64::from(score)))
+                    .collect(),
+            );
             sure_no
         }
         None => {
-            suggestions.push(lift_service.suggest_tags_for_emojis(emojis).await?);
+            suggestions.push(lift_service.suggest_tags_for_emojis(emojis)?);
             if let Some(vector_db) = vector_db {
                 let vector_sources = tokio::try_join!(
-                    empty_on_error(suggest_tags_from_similar_stickers(&database, &vector_db, &sticker.sticker_file_id, 0.7, 200)),
-                    empty_on_error(suggest_tags_from_similar_stickers(&database, &vector_db, &sticker.sticker_file_id, 0.9, 30)),
-                    empty_on_error(suggest_similar_tags(&database, &vector_db, tag_manager.clone(), sticker_tags.as_slice())),
-                    empty_on_error(suggest_closest_tags(&database, &vector_db, tag_manager.clone(), &sticker.sticker_file_id)),
+                    empty_on_error(suggest_tags_from_similar_stickers(
+                        &database,
+                        &vector_db,
+                        &sticker.sticker_file_id,
+                        0.7,
+                        200
+                    )),
+                    empty_on_error(suggest_tags_from_similar_stickers(
+                        &database,
+                        &vector_db,
+                        &sticker.sticker_file_id,
+                        0.9,
+                        30
+                    )),
+                    empty_on_error(suggest_similar_tags(&vector_db, tag_manager.clone(), sticker_tags.as_slice())),
+                    empty_on_error(suggest_closest_tags(&vector_db, tag_manager.clone(), &sticker.sticker_file_id)),
                 )?;
                 suggestions.extend([vector_sources.0, vector_sources.1, vector_sources.2, vector_sources.3]);
             }
@@ -196,15 +206,12 @@ fn combine_suggestions_alt_1(
     let suggestion_vec = suggestions
         .into_iter()
         .map(|s| {
-            ScoredTagSuggestion::merge(
-                ScoredTagSuggestion::add_implications(s, tag_manager.clone()),
-                vec![],
-            )
-            .into_iter()
-            .take(30)
-            .collect_vec()
+            ScoredTagSuggestion::merge(ScoredTagSuggestion::add_implications(s, tag_manager.clone()), vec![])
+                .into_iter()
+                .take(30)
+                .collect_vec()
         })
-        .filter(|s| s.len() > 0)
+        .filter(|s| !s.is_empty())
         .collect_vec();
 
     let mut all_tags: HashMap<_, _> = suggestion_vec
@@ -218,7 +225,7 @@ fn combine_suggestions_alt_1(
         }
     }
 
-    let all_tags = filter(all_tags, sticker_tags.clone());
+    let all_tags = filter(all_tags);
 
     let mut limits = HashMap::new();
     limits.insert(Category::General, 15);
@@ -227,11 +234,11 @@ fn combine_suggestions_alt_1(
 
     let result = all_tags
         .into_iter()
-        .sorted_unstable_by_key(|it| -it.1)
+        .sorted_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)))
         .map(|it| it.0)
-        .filter(|suggestion| !sticker_tags.contains(&suggestion) && !sure_no.contains(suggestion))
+        .filter(|suggestion| !sticker_tags.contains(suggestion) && !sure_no.contains(suggestion))
         .filter(|suggestion| {
-            let category = tag_manager.get_category(&suggestion);
+            let category = tag_manager.get_category(suggestion);
             category
                 .map(|category| {
                     let entry = limits.entry(category).or_insert(2);
@@ -245,7 +252,7 @@ fn combine_suggestions_alt_1(
     Ok(result)
 }
 
-fn filter(mut all_tags: HashMap<String, i32>, sticker_tags: Vec<String>) -> HashMap<String, i32> {
+fn filter(mut all_tags: HashMap<String, i32>) -> HashMap<String, i32> {
     let default_tags = [
         "ych_(character)",
         "questionable",

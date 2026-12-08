@@ -1,23 +1,17 @@
 mod error;
 
-use std::collections::HashMap;
 use std::fmt::Debug;
 use std::sync::Arc;
 
-use error::{SensibleQdrantErrorExt, TimeoutQdrantErrorExt};
 pub use error::VectorDatabaseError;
+use error::{SensibleQdrantErrorExt, TimeoutQdrantErrorExt};
 use itertools::Itertools;
-use qdrant_client::{Payload, Qdrant};
-use qdrant_client::qdrant::vector_output::Vector;
+use qdrant_client::Qdrant;
 use qdrant_client::qdrant::vectors_config::Config;
-use qdrant_client::qdrant::vectors_output::VectorsOptions;
 use qdrant_client::qdrant::{
-    Condition, CreateCollection, DeletePoints, DeleteVectorNameRequestBuilder, Distance, Filter, GetPoints, LookupLocation,
-    PayloadIncludeSelector, PointId, PointStruct, PointsIdsList, RecommendPoints, RecommendResponse,
-    RecommendStrategy, ScoredPoint, ScrollPoints, SearchPoints, UpsertPoints, VectorParams,
-    VectorParamsMap, VectorsConfig, WithPayloadSelector,
+    CreateCollection, DeletePoints, DeleteVectorNameRequestBuilder, Distance, LookupLocation, PointsIdsList,
+    RecommendPoints, RecommendStrategy, ScoredPoint, SearchPoints, VectorParams, VectorParamsMap, VectorsConfig,
 };
-use serde_json::json;
 use uuid::Uuid;
 
 use crate::util::StickerFileId;
@@ -102,10 +96,7 @@ impl VectorDatabase {
 
     #[tracing::instrument(skip(self), err(Debug))]
     async fn init_sticker_collection(&self) -> Result<(), VectorDatabaseError> {
-        let exists = self
-            .client
-            .collection_exists(STICKER_COLLECTION_NAME)
-            .await?;
+        let exists = self.client.collection_exists(STICKER_COLLECTION_NAME).await?;
         if !exists {
             self.client
                 .create_collection(CreateCollection {
@@ -117,16 +108,14 @@ impl VectorDatabase {
                         //     ..Default::default()
                         // })),
                         config: Some(Config::ParamsMap(VectorParamsMap {
-                            map: [
-                                (
-                                    "clip".to_string(),
-                                    VectorParams {
-                                        size: STICKER_COLLECTION_SIZE,
-                                        distance: STICKER_COLLECTION_DISTANCE.into(),
-                                        ..Default::default()
-                                    },
-                                ),
-                            ]
+                            map: [(
+                                "clip".to_string(),
+                                VectorParams {
+                                    size: STICKER_COLLECTION_SIZE,
+                                    distance: STICKER_COLLECTION_DISTANCE.into(),
+                                    ..Default::default()
+                                },
+                            )]
                             .into(),
                         })),
                     }),
@@ -135,21 +124,26 @@ impl VectorDatabase {
                 .await?;
         }
         let info = self.client.collection_info(STICKER_COLLECTION_NAME).await?;
-        let vectors = info.result.and_then(|info| info.config).and_then(|config| config.params).and_then(|params| params.vectors_config);
+        let vectors = info
+            .result
+            .and_then(|info| info.config)
+            .and_then(|config| config.params)
+            .and_then(|params| params.vectors_config);
         if let Some(VectorsConfig { config: Some(Config::ParamsMap(vectors)) }) = vectors
             && vectors.map.contains_key("histogram")
         {
-            self.client.delete_vector_name(DeleteVectorNameRequestBuilder::new(STICKER_COLLECTION_NAME, "histogram").wait(true)).await?;
+            self.client
+                .delete_vector_name(
+                    DeleteVectorNameRequestBuilder::new(STICKER_COLLECTION_NAME, "histogram").wait(true),
+                )
+                .await?;
         }
         Ok(())
     }
 
     #[tracing::instrument(skip(self), err(Debug))]
     async fn init_banned_sticker_collection(&self) -> Result<(), VectorDatabaseError> {
-        let exists = self
-            .client
-            .collection_exists(BANNED_STICKER_COLLECTION_NAME)
-            .await?;
+        let exists = self.client.collection_exists(BANNED_STICKER_COLLECTION_NAME).await?;
         if !exists {
             self.client
                 .create_collection(CreateCollection {
@@ -194,9 +188,9 @@ impl VectorDatabase {
             .delete_points(DeletePoints {
                 collection_name: collection_name.to_string(),
                 points: Some(qdrant_client::qdrant::PointsSelector {
-                    points_selector_one_of: Some(
-                        qdrant_client::qdrant::points_selector::PointsSelectorOneOf::Points(points),
-                    ),
+                    points_selector_one_of: Some(qdrant_client::qdrant::points_selector::PointsSelectorOneOf::Points(
+                        points,
+                    )),
                 }),
                 ..Default::default()
             })
@@ -205,10 +199,7 @@ impl VectorDatabase {
     }
 
     #[tracing::instrument(skip(self), err(Debug))]
-    pub async fn recommend_tags(
-        &self,
-        file_hash: &StickerFileId,
-    ) -> Result<Option<Vec<String>>, VectorDatabaseError> {
+    pub async fn recommend_tags(&self, file_hash: &StickerFileId) -> Result<Option<Vec<String>>, VectorDatabaseError> {
         let search_result = self
             .client
             .recommend(RecommendPoints {
@@ -242,10 +233,7 @@ impl VectorDatabase {
         &self,
         tags: &[String],
     ) -> Result<Option<Vec<String>>, VectorDatabaseError> {
-        let tags = tags
-            .into_iter()
-            .map(|tag| tag_to_uuid(&tag).into())
-            .collect_vec();
+        let tags = tags.iter().map(|tag| tag_to_uuid(tag).into()).collect_vec();
         let search_result = self
             .client
             .recommend(RecommendPoints {
@@ -265,10 +253,7 @@ impl VectorDatabase {
     }
 
     #[tracing::instrument(skip(self), err(Debug))]
-    pub async fn find_tags_given_vector(
-        &self,
-        clip_vector: Vec<f32>,
-    ) -> Result<Vec<String>, VectorDatabaseError> {
+    pub async fn find_tags_given_vector(&self, clip_vector: Vec<f32>) -> Result<Vec<String>, VectorDatabaseError> {
         let search_result = self
             .client
             .search_points(SearchPoints {
@@ -281,18 +266,6 @@ impl VectorDatabase {
             })
             .await?;
         Ok(convert_tag_recommend_response(search_result.result))
-    }
-
-    
-    /// panics if invalid
-    fn vector_into_f32_vec(v: Vector) -> Vec<f32> {
-        match v {
-                qdrant_client::qdrant::vector_output::Vector::Dense(dense_vector) => {
-                    assert!(dense_vector.data.len() > 0);
-                    dense_vector.data
-                }
-                _ => todo!(),
-        }
     }
 
     #[tracing::instrument(skip(self), err(Debug))]
@@ -348,22 +321,19 @@ impl VectorDatabase {
         limit: u64,
         offset: u64,
     ) -> Result<Option<Vec<StickerMatch>>, VectorDatabaseError> {
-        let strategy = if positive_file_ids.len() != 1 || negative_file_ids.len() != 0 {
-            Some(RecommendStrategy::BestScore.into())
-        } else {
-            None
-        };
+        let strategy = (positive_file_ids.len() != 1 || !negative_file_ids.is_empty())
+            .then(|| RecommendStrategy::BestScore.into());
         // TODO: create sticker result struct
         let search_result = self
             .client
             .recommend(RecommendPoints {
                 collection_name: STICKER_COLLECTION_NAME.into(),
                 positive: positive_file_ids
-                    .into_iter()
+                    .iter()
                     .map(|id| file_hash_to_uuid(id).into())
                     .collect_vec(),
                 negative: negative_file_ids
-                    .into_iter()
+                    .iter()
                     .map(|id| file_hash_to_uuid(id).into())
                     .collect_vec(),
                 using: Some("clip".to_string()),
@@ -379,10 +349,8 @@ impl VectorDatabase {
             .await
             .empty_on_timeout()
             .convert_to_sensible_error()?;
-        Ok(search_result
-            .map(|search_result| convert_sticker_recommend_response(search_result.result)))
+        Ok(search_result.map(|search_result| convert_sticker_recommend_response(search_result.result)))
     }
-
 }
 
 #[derive(Debug, Clone)]
@@ -398,7 +366,7 @@ fn convert_tag_recommend_response(scored_points: Vec<ScoredPoint>) -> Vec<String
             scored_point
                 .payload
                 .get("tag_or_alias")
-                .map(|val| val.as_str().map(|str| str.to_string()))
+                .map(|val| val.as_str().cloned())
         })
         .filter_map(|v| v)
         .filter_map(|v| v)

@@ -5,9 +5,5 @@ pub enum Order {
 }
 
 pub fn min_max<T: Ord>(a: T, b: T) -> (T, T) {
-    if a < b {
-        (a, b)
-    } else {
-        (b, a)
-    }
+    if a < b { (a, b) } else { (b, a) }
 }

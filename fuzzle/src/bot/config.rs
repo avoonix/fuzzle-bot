@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use telegram::UserId;
 
 use crate::util::StickerId;
@@ -22,10 +22,14 @@ pub struct Config {
     pub held_out_set_share: f64,
     pub training_hour_utc: u32,
     pub classifier_hidden_size: usize,
+    pub classifier_patience: usize,
+    pub classifier_max_epochs: usize,
     pub ban_precision: f64,
     pub visible_ban_recall: f64,
     pub hide_precision: f64,
     pub set_ban_share: f64,
+    pub set_early_ban_min_scored: i64,
+    pub set_early_ban_share: f64,
     pub db_pool_size: usize,
 
     pub bot_display_name: String, // TODO: use this instead of hardcoding
@@ -49,6 +53,16 @@ pub struct Config {
 }
 
 impl Config {
+    #[must_use]
+    pub fn training_options(&self) -> classifier::Options {
+        classifier::Options {
+            hidden: self.classifier_hidden_size,
+            patience: self.classifier_patience,
+            max_epochs: self.classifier_max_epochs,
+            ..Default::default()
+        }
+    }
+
     #[must_use]
     pub const fn get_admin_user_id(&self) -> UserId {
         self.admin_telegram_user_id

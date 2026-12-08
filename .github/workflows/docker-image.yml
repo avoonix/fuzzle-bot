@@ -26,7 +26,6 @@ jobs:
         uses: docker/build-push-action@v5
         with:
           context: .
-          build-args: RUST_TARGET=aarch64-unknown-linux-musl
           platforms: linux/arm64
           push: true
           tags: ghcr.io/avoonix/fuzzle-bot:latest-aarch64
@@ -51,7 +50,24 @@ jobs:
         uses: docker/build-push-action@v5
         with:
           context: .
-          build-args: RUST_TARGET=x86_64-unknown-linux-musl
           platforms: linux/amd64
           push: true
           tags: ghcr.io/avoonix/fuzzle-bot:latest
+  clippy:
+    needs: [docker_aarch64, docker_amd64]
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Install toolchain
+        run: |
+          if ! command -v rustup; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
+            export PATH="$HOME/.cargo/bin:$PATH"
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+          rustup toolchain install --profile minimal --component clippy,rustfmt
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Rustfmt
+        run: cargo fmt --all --check

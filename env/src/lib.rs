@@ -21,7 +21,10 @@ pub struct Body {
 
 impl Body {
     pub fn json(bytes: Bytes) -> Self {
-        Self { content_type: "application/json".to_owned(), bytes }
+        Self {
+            content_type: "application/json".to_owned(),
+            bytes,
+        }
     }
 }
 
@@ -117,7 +120,11 @@ impl Transport for ReqwestTransport {
             }
         };
         let mut builder = match request.body {
-            Some(body) => self.0.post(request.url).header("content-type", body.content_type).body(body.bytes),
+            Some(body) => self
+                .0
+                .post(request.url)
+                .header("content-type", body.content_type)
+                .body(body.bytes),
             None => self.0.get(request.url),
         };
         for (name, value) in request.headers {
@@ -152,14 +159,30 @@ impl Rng for OsRng {
     }
 }
 
+pub fn single_threaded() -> bool {
+    tokio::runtime::Handle::try_current()
+        .is_ok_and(|handle| handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread)
+}
+
+pub async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T, tokio::task::JoinError> {
+    if single_threaded() {
+        return Ok(f());
+    }
+    tokio::task::spawn_blocking(f).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[tokio::test]
     async fn errors_leave_out_the_url_with_the_bot_token() {
-        let transport = &RealEnv::new().unwrap().transport;
-        let Err(error) = transport.send(Request::get("http://127.0.0.1:1/bot123:SECRET/sendMessage")).await else { panic!("port 1 answered") };
+        let transport = &RealEnv::new().expect("real env").transport;
+        let error = transport
+            .send(Request::get("http://127.0.0.1:1/bot123:SECRET/sendMessage"))
+            .await
+            .err()
+            .expect("port 1 answered");
         assert!(matches!(error, TransportError::Failed(_)));
         assert!(!error.to_string().contains("SECRET"), "{error}");
     }

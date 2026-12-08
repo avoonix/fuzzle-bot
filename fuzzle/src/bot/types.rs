@@ -15,14 +15,24 @@ pub trait TelegramExt<E: Env> {
         text: impl Into<Markdown>,
     ) -> Call<'_, E, EditMessageText>;
 
-    fn send_document_markdown(&self, chat: ChatId, document: InputFile, caption: Option<Markdown>) -> Call<'_, E, SendDocument>;
+    fn send_document_markdown(
+        &self,
+        chat: ChatId,
+        document: InputFile,
+        caption: Option<Markdown>,
+    ) -> Call<'_, E, SendDocument>;
 
-    fn send_draft_markdown(&self, chat: ChatId, draft_id: i64, text: impl Into<Markdown>) -> Call<'_, E, SendMessageDraft>;
+    fn send_draft_markdown(
+        &self,
+        chat: ChatId,
+        draft_id: i64,
+        text: impl Into<Markdown>,
+    ) -> Call<'_, E, SendMessageDraft>;
 }
 
 impl<E: Env> TelegramExt<E> for Telegram<E> {
     fn send_markdown(&self, chat: ChatId, text: impl Into<Markdown>) -> Call<'_, E, SendMessage> {
-        #[allow(clippy::disallowed_methods)]
+        #[expect(clippy::disallowed_methods)]
         self.send_message(chat, text.into())
     }
 
@@ -32,17 +42,27 @@ impl<E: Env> TelegramExt<E> for Telegram<E> {
         message_id: MessageId,
         text: impl Into<Markdown>,
     ) -> Call<'_, E, EditMessageText> {
-        #[allow(clippy::disallowed_methods)]
+        #[expect(clippy::disallowed_methods)]
         self.edit_message_text(chat, message_id, text.into())
     }
 
-    fn send_document_markdown(&self, chat: ChatId, document: InputFile, caption: Option<Markdown>) -> Call<'_, E, SendDocument> {
-        #[allow(clippy::disallowed_methods)]
+    fn send_document_markdown(
+        &self,
+        chat: ChatId,
+        document: InputFile,
+        caption: Option<Markdown>,
+    ) -> Call<'_, E, SendDocument> {
+        #[expect(clippy::disallowed_methods)]
         self.send_document(chat, document, caption.map(Into::into))
     }
 
-    fn send_draft_markdown(&self, chat: ChatId, draft_id: i64, text: impl Into<Markdown>) -> Call<'_, E, SendMessageDraft> {
-        #[allow(clippy::disallowed_methods)]
+    fn send_draft_markdown(
+        &self,
+        chat: ChatId,
+        draft_id: i64,
+        text: impl Into<Markdown>,
+    ) -> Call<'_, E, SendMessageDraft> {
+        #[expect(clippy::disallowed_methods)]
         self.send_message_draft(chat, draft_id, text.into())
     }
 }

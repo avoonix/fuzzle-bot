@@ -1,14 +1,13 @@
 use thiserror::Error;
 
-use crate::{background_tasks, database::DatabaseError, message::CommandError, qdrant::VectorDatabaseError};
+use crate::{database::DatabaseError, message::CommandError, qdrant::VectorDatabaseError};
 
 // BotError inludes internal (like database errors) and user-facing errors (like invalid syntax for input); InternalError only has internal errros
-
 
 #[derive(Error, Debug)]
 pub enum InternalError {
     #[error("telegram error: {0}")]
-    Telegram(#[from] telegram::Error),
+    Telegram(#[from] telegram::TelegramError),
 
     #[error("reqwest error")]
     Reqwest(#[from] reqwest::Error),
@@ -29,9 +28,7 @@ pub enum InternalError {
     Image(#[from] image::ImageError),
 
     #[error("unexpected none")]
-    UnexpectedNone {
-        type_name: String
-    },
+    UnexpectedNone { type_name: String },
 
     // TODO: get rid of anyhow?
     #[error(transparent)]
@@ -41,7 +38,7 @@ pub enum InternalError {
     OperationFailed,
 }
 
-#[derive(PartialEq)]
+#[derive(PartialEq, Eq)]
 pub enum UserErrorSeverity {
     Error,
     Info,
@@ -128,27 +125,27 @@ impl InternalError {
 impl UserError {
     pub fn end_user_error(&self) -> (String, UserErrorSeverity) {
         match self {
-            UserError::NoPermissionForAction(action) => (format!("Oh no, I can't let you do this ({action}) yet."), UserErrorSeverity::Error),
-            UserError::InvalidMode => ("Can't do that here!".to_string(), UserErrorSeverity::Info),
-            UserError::UnsupportedStickerType => ("Those don't look like regular stickers.".to_string(), UserErrorSeverity::Error),
-            UserError::StickerNotPartOfSet =>( "Stickers must be part of a set!".to_string(), UserErrorSeverity::Error),
-            UserError::UnhandledMessageType =>( "I have no idea what to do with this. Send me text messages containing commands, stickers, or t.me/addsticker links!".to_string(),UserErrorSeverity::Error),
-            UserError::CommandError(CommandError::Unknown(input)) => (format!("What the heck is a \"/{input}\"?"),UserErrorSeverity::Error),
-            UserError::CommandError(error) => ("Invalid arguments!".to_string(),UserErrorSeverity::Error),
-            UserError::ParseError(position, rest) => (format!("Invalid input at position {position}: {}", rest.chars().take(10).collect::<String>()),UserErrorSeverity::Error),
-            UserError::TagsNotFound(tags) => (format!("Could not find tags: {}", tags.join(", ")),UserErrorSeverity::Error),
-            UserError::ListHasZeroResults(name) => (format!("No {name} here :("),UserErrorSeverity::Info),
-            UserError::ChannelWithoutUsername => ("The channel needs to have a public name.".to_string(), UserErrorSeverity::Error),
-            UserError::UserWithoutUsername => ("This user doesn't have a username or their privacy settings don't allow me to see it.".to_string(), UserErrorSeverity::Error),
-            UserError::InvalidStartParameter => ("No idea where to start.".to_string(), UserErrorSeverity::Error),
-            UserError::ValidationError(description) => (format!("Invalid data: {description}"), UserErrorSeverity::Error),
-            UserError::VectorNotFound => (format!("Come back later, looks like I'm not done processing this one"), UserErrorSeverity::Error),
-            UserError::AlreadyExists(name) => (format!("This {name} already exists"),UserErrorSeverity::Error),
-            UserError::NoSuitableStickerFound => (format!("Couldn't find a suitable sticker."), UserErrorSeverity::Info),
-            UserError::StickerBanned => (format!("I can't or don't want to handle that sticker."), UserErrorSeverity::Error),
-            UserError::StickerSetBanned => (format!("I can't or dont want to handle that sticker set."), UserErrorSeverity::Error),
-            UserError::ExportTooLarge => ("I can't send the export: it is larger than Telegram's upload limit for bots (50 MB).".to_string(), UserErrorSeverity::Error),
-            UserError::TryAgainLater => ("Try again later".to_string(), UserErrorSeverity::Info),
+            Self::NoPermissionForAction(action) => (format!("Oh no, I can't let you do this ({action}) yet."), UserErrorSeverity::Error),
+            Self::InvalidMode => ("Can't do that here!".to_string(), UserErrorSeverity::Info),
+            Self::UnsupportedStickerType => ("Those don't look like regular stickers.".to_string(), UserErrorSeverity::Error),
+            Self::StickerNotPartOfSet =>( "Stickers must be part of a set!".to_string(), UserErrorSeverity::Error),
+            Self::UnhandledMessageType =>( "I have no idea what to do with this. Send me text messages containing commands, stickers, or t.me/addsticker links!".to_string(),UserErrorSeverity::Error),
+            Self::CommandError(CommandError::Unknown(input)) => (format!("What the heck is a \"/{input}\"?"),UserErrorSeverity::Error),
+            Self::CommandError(_) => ("Invalid arguments!".to_string(),UserErrorSeverity::Error),
+            Self::ParseError(position, rest) => (format!("Invalid input at position {position}: {}", rest.chars().take(10).collect::<String>()),UserErrorSeverity::Error),
+            Self::TagsNotFound(tags) => (format!("Could not find tags: {}", tags.join(", ")),UserErrorSeverity::Error),
+            Self::ListHasZeroResults(name) => (format!("No {name} here :("),UserErrorSeverity::Info),
+            Self::ChannelWithoutUsername => ("The channel needs to have a public name.".to_string(), UserErrorSeverity::Error),
+            Self::UserWithoutUsername => ("This user doesn't have a username or their privacy settings don't allow me to see it.".to_string(), UserErrorSeverity::Error),
+            Self::InvalidStartParameter => ("No idea where to start.".to_string(), UserErrorSeverity::Error),
+            Self::ValidationError(description) => (format!("Invalid data: {description}"), UserErrorSeverity::Error),
+            Self::VectorNotFound => ("Come back later, looks like I'm not done processing this one".to_string(), UserErrorSeverity::Error),
+            Self::AlreadyExists(name) => (format!("This {name} already exists"),UserErrorSeverity::Error),
+            Self::NoSuitableStickerFound => ("Couldn't find a suitable sticker.".to_string(), UserErrorSeverity::Info),
+            Self::StickerBanned => ("I can't or don't want to handle that sticker.".to_string(), UserErrorSeverity::Error),
+            Self::StickerSetBanned => ("I can't or dont want to handle that sticker set.".to_string(), UserErrorSeverity::Error),
+            Self::ExportTooLarge => ("I can't send the export: it is larger than Telegram's upload limit for bots (50 MB).".to_string(), UserErrorSeverity::Error),
+            Self::TryAgainLater => ("Try again later".to_string(), UserErrorSeverity::Info),
         }
     }
 }
@@ -156,8 +153,8 @@ impl UserError {
 impl BotError {
     pub fn end_user_error(&self) -> (String, UserErrorSeverity) {
         match self {
-            BotError::InternalError(err) => err.end_user_error(),
-            BotError::UserError(err) => err.end_user_error(),
+            Self::InternalError(err) => err.end_user_error(),
+            Self::UserError(err) => err.end_user_error(),
         }
     }
 }
@@ -194,6 +191,7 @@ impl_other_error!(url::ParseError);
 impl_other_error!(std::fmt::Error);
 impl_other_error!(tokio::task::JoinError);
 impl_other_error!(tokio::sync::oneshot::error::RecvError);
+impl_other_error!(std::num::TryFromIntError);
 
 macro_rules! impl_error {
     ($error_type:ty, $internal_name:ident) => {
@@ -211,5 +209,5 @@ impl_error!(crate::inference::InferenceError, Inference);
 impl_error!(search::EdgeError, Edge);
 impl_error!(image::ImageError, Image);
 impl_error!(reqwest::Error, Reqwest);
-impl_error!(telegram::Error, Telegram);
+impl_error!(telegram::TelegramError, Telegram);
 impl_error!(anyhow::Error, Other);

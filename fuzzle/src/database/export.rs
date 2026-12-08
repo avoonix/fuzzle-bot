@@ -1,24 +1,27 @@
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use itertools::Itertools;
 use tracing::info;
 
-use crate::{database::Database, util::{StickerId, StickerSetId}};
+use crate::{
+    database::Database,
+    util::{StickerId, StickerSetId},
+};
 
 #[derive(serde::Serialize, serde::Deserialize, Debug)]
 pub struct ExportedData {
-    pub sets: HashMap<StickerSetId, Vec<StickerId>>,
-    files: Vec<ExportedStickerFile>,
+    pub sets: BTreeMap<StickerSetId, Vec<StickerId>>,
+    pub files: Vec<ExportedStickerFile>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Debug)]
-struct ExportedStickerFile {
+pub struct ExportedStickerFile {
     sticker_ids: Vec<StickerId>,
     tags: Vec<String>,
 }
 
 impl ExportedStickerFile {
-    fn new() -> Self {
+    const fn new() -> Self {
         Self {
             sticker_ids: Vec::new(),
             tags: Vec::new(),
@@ -34,7 +37,10 @@ impl ExportedStickerFile {
     }
 }
 
-pub async fn export_database<F: Future<Output = ()>>(database: Database, mut progress: impl FnMut(&'static str) -> F) -> anyhow::Result<ExportedData> {
+pub async fn export_database<F: Future<Output = ()>>(
+    database: Database,
+    mut progress: impl FnMut(&'static str) -> F,
+) -> anyhow::Result<ExportedData> {
     // TODO: flag to include or exlude user data (eg who added the tag)
     // let mut tags = db::get_all_tags().await?;
     // tags.sort_by(|a, b| a.name.cmp(&b.name));
@@ -59,17 +65,15 @@ pub async fn export_database<F: Future<Output = ()>>(database: Database, mut pro
 
     progress("packing").await;
     info!("Preparing sets->stickers for export");
-    let mut sets = std::collections::HashMap::new();
+    let mut sets = BTreeMap::new();
     for relationship in contains {
         let set_name = relationship.0;
         let sticker_unique_id = relationship.1;
-        sets.entry(set_name)
-            .or_insert_with(Vec::new)
-            .push(sticker_unique_id);
+        sets.entry(set_name).or_insert_with(Vec::new).push(sticker_unique_id);
     }
 
     info!("Preparing stickers->files for export");
-    let mut files = std::collections::HashMap::new();
+    let mut files = BTreeMap::new();
     for relationship in is_a {
         let sticker_unique_id = relationship.0;
         let sticker_file_id = relationship.1;

@@ -1,6 +1,10 @@
-use actix_web::{body::BoxBody, HttpResponse, ResponseError};
+use actix_web::{HttpResponse, ResponseError, body::BoxBody};
 
-use crate::{bot::{BotError, InternalError}, database::DatabaseError, qdrant::VectorDatabaseError};
+use crate::{
+    bot::{BotError, InternalError},
+    database::DatabaseError,
+    qdrant::VectorDatabaseError,
+};
 
 impl ResponseError for BotError {
     fn error_response(&self) -> HttpResponse<BoxBody> {

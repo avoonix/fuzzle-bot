@@ -1,11 +1,15 @@
+use chrono::NaiveDateTime;
 use diesel::{
     prelude::*,
     sql_types::{BigInt, Text},
 };
-use chrono::NaiveDateTime;
 use search::StickerPayload;
 
-use crate::database::{Sticker, schema::{backfill, bot_state, sticker_file}, sql_query};
+use crate::database::{
+    Sticker,
+    schema::{backfill, bot_state, sticker_file},
+    sql_query,
+};
 
 use super::{Database, DatabaseError};
 
@@ -56,8 +60,9 @@ impl Database {
     #[tracing::instrument(skip(self), err(Debug))]
     pub async fn next_edge_payload_files(&self, limit: i64) -> Result<Option<Vec<String>>, DatabaseError> {
         self.exec(move |conn| {
-            let (cursor, done_at): (Option<String>, Option<NaiveDateTime>) =
-                bot_state::table.select((bot_state::edge_payload_cursor, bot_state::edge_payload_done_at)).first(conn)?;
+            let (cursor, done_at): (Option<String>, Option<NaiveDateTime>) = bot_state::table
+                .select((bot_state::edge_payload_cursor, bot_state::edge_payload_done_at))
+                .first(conn)?;
             if done_at.is_some() {
                 return Ok(None);
             }
@@ -74,11 +79,19 @@ impl Database {
     }
 
     #[tracing::instrument(skip(self), err(Debug))]
-    pub async fn set_edge_payload_cursor(&self, cursor: Option<String>, now: NaiveDateTime) -> Result<(), DatabaseError> {
+    pub async fn set_edge_payload_cursor(
+        &self,
+        cursor: Option<String>,
+        now: NaiveDateTime,
+    ) -> Result<(), DatabaseError> {
         self.exec(move |conn| {
             match cursor {
-                Some(cursor) => diesel::update(bot_state::table).set(bot_state::edge_payload_cursor.eq(cursor)).execute(conn)?,
-                None => diesel::update(bot_state::table).set(bot_state::edge_payload_done_at.eq(now)).execute(conn)?,
+                Some(cursor) => diesel::update(bot_state::table)
+                    .set(bot_state::edge_payload_cursor.eq(cursor))
+                    .execute(conn)?,
+                None => diesel::update(bot_state::table)
+                    .set(bot_state::edge_payload_done_at.eq(now))
+                    .execute(conn)?,
             };
             Ok(())
         })
@@ -89,7 +102,10 @@ impl Database {
     pub async fn restart_edge_backfills(&self) -> Result<(), DatabaseError> {
         self.exec(|conn| {
             diesel::update(bot_state::table)
-                .set((bot_state::edge_payload_cursor.eq(None::<String>), bot_state::edge_payload_done_at.eq(None::<NaiveDateTime>)))
+                .set((
+                    bot_state::edge_payload_cursor.eq(None::<String>),
+                    bot_state::edge_payload_done_at.eq(None::<NaiveDateTime>),
+                ))
                 .execute(conn)?;
             diesel::delete(backfill::table).execute(conn)?;
             Ok(())
@@ -115,7 +131,12 @@ impl Database {
             .await?;
         Ok(file_ids
             .iter()
-            .filter_map(|file| stickers.iter().find(|sticker| *sticker.sticker_file_id == **file).cloned())
+            .filter_map(|file| {
+                stickers
+                    .iter()
+                    .find(|sticker| *sticker.sticker_file_id == **file)
+                    .cloned()
+            })
             .collect())
     }
 }

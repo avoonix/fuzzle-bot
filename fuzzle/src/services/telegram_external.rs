@@ -32,7 +32,8 @@ impl<E: Env> ExternalTelegramService<E> {
 
     #[tracing::instrument(skip(self))]
     pub async fn list_discovered_sticker_packs(&self, offset: usize, limit: usize) -> Option<StickerPacksResponse> {
-        self.call(&format!("/stickers/packs?offset={offset}&limit={limit}"), None).await
+        self.call(&format!("/stickers/packs?offset={offset}&limit={limit}"), None)
+            .await
     }
 
     async fn call<T: DeserializeOwned>(&self, path: &str, body: Option<Body>) -> Option<T> {

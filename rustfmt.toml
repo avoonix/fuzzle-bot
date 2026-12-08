@@ -1,1 +1,12 @@
 edition = "2024"
+max_width = 120
+use_small_heuristics = "Max"
+struct_lit_width = 40
+struct_variant_width = 42
+array_width = 72
+chain_width = 72
+attr_fn_like_width = 84
+single_line_if_else_max_width = 60
+single_line_let_else_max_width = 60
+use_field_init_shorthand = true
+use_try_shorthand = true

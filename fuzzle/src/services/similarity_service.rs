@@ -1,14 +1,12 @@
 use env::Env;
-use chrono::NaiveDateTime;
-use itertools::Itertools;
 
 use crate::{
     bot::{BotError, InternalError, UserError},
-    database::{Database, Sticker, StickerSet},
+    database::{Database, Sticker},
     qdrant::VectorDatabase,
     services::ImportService,
     sticker::{Match, resolve_file_hashes_to_sticker_ids_and_clean_up_unreferenced_files},
-    util::{Required, StickerId, format_relative_time},
+    util::{Required, StickerId},
 };
 
 #[derive(Clone)]
@@ -19,12 +17,8 @@ pub struct SimilarityService<E: Env> {
 }
 
 impl<E: Env> SimilarityService<E> {
-    pub fn new(database: Database, vector_db: VectorDatabase, import: ImportService<E>) -> Self {
-        Self {
-            database,
-            vector_db,
-            import,
-        }
+    pub const fn new(database: Database, vector_db: VectorDatabase, import: ImportService<E>) -> Self {
+        Self { database, vector_db, import }
     }
 
     #[tracing::instrument(skip(self))]
@@ -35,23 +29,13 @@ impl<E: Env> SimilarityService<E> {
         offset: u64,
     ) -> Result<(Vec<Match>, usize), BotError> {
         // TODO: use internal error
-        let sticker = self
-            .database
-            .get_sticker_by_id(&sticker_id)
-            .await?
-            .required()?;
+        let sticker = self.database.get_sticker_by_id(&sticker_id).await?.required()?;
         let score_threshold = 0.0;
 
         // let result = vector_db.find_similar_stickers(query_embedding.clone().into()).await?;
         let file_hashes = self
             .vector_db
-            .find_similar_stickers(
-                &[sticker.sticker_file_id.clone()],
-                &[],
-                score_threshold,
-                limit,
-                offset,
-            )
+            .find_similar_stickers(std::slice::from_ref(&sticker.sticker_file_id), &[], score_threshold, limit, offset)
             .await?;
         let file_hashes = match file_hashes {
             Some(hashes) => hashes,

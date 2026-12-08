@@ -1,7 +1,10 @@
 use std::collections::BTreeSet;
 
 use chrono::NaiveDateTime;
-use classifier::{FileError, Mlp, Options, Rng, Samples, precision_threshold, read_model, roc_auc, standardization, train, write_model};
+use classifier::{
+    FileError, Mlp, Options, Rng, Samples, precision_threshold, read_model, roc_auc, standardization, train,
+    write_model,
+};
 use serde::{Deserialize, Serialize};
 
 use super::tag_model::bucket;
@@ -64,11 +67,14 @@ pub struct ModerationTargets {
     pub hide_precision: f64,
 }
 
-fn precision_at(scores: &[f32], labels: &[bool], threshold: Option<f32>) -> Option<f64> {
-    threshold.map(|t| {
-        let picked: Vec<bool> = scores.iter().zip(labels).filter(|(s, _)| **s >= t).map(|(_, l)| *l).collect();
-        100.0 * picked.iter().filter(|&&l| l).count() as f64 / picked.len() as f64
-    })
+fn precision_at(scores: &[f32], labels: &[bool], threshold: f32) -> f64 {
+    let picked: Vec<bool> = scores
+        .iter()
+        .zip(labels)
+        .filter(|(s, _)| **s >= threshold)
+        .map(|(_, l)| *l)
+        .collect();
+    100.0 * picked.iter().filter(|&&l| l).count() as f64 / picked.len() as f64
 }
 
 fn held_out(sets: &BTreeSet<String>, share: f64, salt: &str) -> bool {
@@ -104,22 +110,39 @@ impl ModerationModel {
     }
 
     pub fn evaluate(&self, held_out: &[&ModerationFile], targets: ModerationTargets) -> ModerationEvaluation {
-        let logits: Vec<(Label, (f32, f32))> = held_out.iter().map(|file| (file.label, self.logits(file.vector))).collect();
-        let (scores, labels): (Vec<f32>, Vec<bool>) = logits.iter().filter(|(l, _)| *l != Label::Hide).map(|(l, (ban, _))| (*ban, *l == Label::Bad)).unzip();
+        let logits: Vec<(Label, (f32, f32))> = held_out
+            .iter()
+            .map(|file| (file.label, self.logits(file.vector)))
+            .collect();
+        let (scores, labels): (Vec<f32>, Vec<bool>) = logits
+            .iter()
+            .filter(|(l, _)| *l != Label::Hide)
+            .map(|(l, (ban, _))| (*ban, *l == Label::Bad))
+            .unzip();
         let ban = precision_threshold(&scores, &labels, targets.ban_precision);
-        let mut bans: Vec<f32> = scores.iter().zip(&labels).filter(|(_, bad)| **bad).map(|(s, _)| *s).collect();
+        let mut bans: Vec<f32> = scores
+            .iter()
+            .zip(&labels)
+            .filter(|(_, bad)| **bad)
+            .map(|(s, _)| *s)
+            .collect();
         bans.sort_by(f32::total_cmp);
+        #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let visible = (!bans.is_empty()).then(|| bans[((1.0 - targets.visible_recall) * bans.len() as f64) as usize]);
-        let (hide_scores, hide_labels): (Vec<f32>, Vec<bool>) = logits.iter().filter(|(l, _)| *l != Label::Bad).map(|(l, (_, hide))| (*hide, *l == Label::Hide)).unzip();
+        let (hide_scores, hide_labels): (Vec<f32>, Vec<bool>) = logits
+            .iter()
+            .filter(|(l, _)| *l != Label::Bad)
+            .map(|(l, (_, hide))| (*hide, *l == Label::Hide))
+            .unzip();
         let hide = precision_threshold(&hide_scores, &hide_labels, targets.hide_precision);
         ModerationEvaluation {
             auc: roc_auc(&scores, &labels).map(|auc| 100.0 * auc),
-            precision: precision_at(&scores, &labels, ban),
+            precision: ban.map(|t| precision_at(&scores, &labels, t)),
             ban,
             visible: visible.map(|v| ban.map_or(v, |b| v.min(b))),
             hide,
             hide_auc: roc_auc(&hide_scores, &hide_labels).map(|auc| 100.0 * auc),
-            hide_precision: precision_at(&hide_scores, &hide_labels, hide),
+            hide_precision: hide.map(|t| precision_at(&hide_scores, &hide_labels, t)),
         }
     }
 }
@@ -152,21 +175,48 @@ pub fn is_held_out(sets: &BTreeSet<String>, share: f64) -> bool {
 pub fn train_moderation_model(
     files: &[ModerationFile],
     held_out_share: f64,
-    hidden: usize,
+    options: &Options,
     targets: ModerationTargets,
     trained_at: NaiveDateTime,
 ) -> Option<ModerationModel> {
     let dimensions = files.first()?.vector.len();
-    let (held_out_files, training): (Vec<&ModerationFile>, Vec<&ModerationFile>) = files.iter().partition(|file| is_held_out(file.sets, held_out_share));
+    let (held_out_files, training): (Vec<&ModerationFile>, Vec<&ModerationFile>) =
+        files.iter().partition(|file| is_held_out(file.sets, held_out_share));
     if !training.iter().any(|file| file.label == Label::Bad) || !training.iter().any(|file| file.label == Label::Good) {
         return None;
     }
-    let (validation, fit): (Vec<&ModerationFile>, Vec<&ModerationFile>) = training.into_iter().partition(|file| held_out(file.sets, VALIDATION_SHARE, "validation"));
-    let (shift, scale) = standardization(&fit.iter().flat_map(|file| file.vector[..dimensions].iter().copied()).collect::<Vec<_>>(), dimensions);
-    let mlp = train(&Training { files: fit }, &Training { files: validation }, shift, scale, 2, &Options { hidden, ..Options::default() });
-    let meta = ModerationMeta { dimensions, ban: None, visible: None, auc: None, precision: None, hide: None, hide_auc: None, hide_precision: None, trained_at };
+    let (validation, fit): (Vec<&ModerationFile>, Vec<&ModerationFile>) = training
+        .into_iter()
+        .partition(|file| held_out(file.sets, VALIDATION_SHARE, "validation"));
+    let (shift, scale) = standardization(
+        &fit.iter()
+            .flat_map(|file| file.vector[..dimensions].iter().copied())
+            .collect::<Vec<_>>(),
+        dimensions,
+    );
+    let mlp = train(&Training { files: fit }, &Training { files: validation }, shift, scale, 2, options);
+    let meta = ModerationMeta {
+        dimensions,
+        ban: None,
+        visible: None,
+        auc: None,
+        precision: None,
+        hide: None,
+        hide_auc: None,
+        hide_precision: None,
+        trained_at,
+    };
     let mut model = ModerationModel { mlp, meta };
     let e = model.evaluate(&held_out_files, targets);
-    model.meta = ModerationMeta { ban: e.ban, visible: e.visible, auc: e.auc, precision: e.precision, hide: e.hide, hide_auc: e.hide_auc, hide_precision: e.hide_precision, ..model.meta };
+    model.meta = ModerationMeta {
+        ban: e.ban,
+        visible: e.visible,
+        auc: e.auc,
+        precision: e.precision,
+        hide: e.hide,
+        hide_auc: e.hide_auc,
+        hide_precision: e.hide_precision,
+        ..model.meta
+    };
     Some(model)
 }

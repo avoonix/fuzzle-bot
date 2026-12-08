@@ -1,7 +1,7 @@
 use diesel::prelude::*;
 use diesel::sql_types::{BigInt, Bool, Float, Nullable, Text};
 
-use crate::database::{BanReason, sql_query};
+use crate::database::{BanReason, sql, sql_query};
 
 use super::super::schema::*;
 use super::{Database, DatabaseError};
@@ -79,18 +79,25 @@ impl Database {
         let json = serde_json::to_string(&files)?;
         let rows: Vec<TriageRow> = self
             .exec(move |conn| {
-                Ok::<_, DatabaseError>(sql_query(concat!(
-                    "WITH candidate AS (",
-                    banned_candidates!("f.id IN (SELECT value FROM json_each(?1))"),
-                    " UNION ALL ",
-                    live_candidates!("f.id IN (SELECT value FROM json_each(?1))"),
-                    ") SELECT ", candidate_columns!(), " FROM candidate c"
-                ))
-                .bind::<Text, _>(json)
-                .load(conn)?)
+                Ok::<_, DatabaseError>(
+                    sql_query(concat!(
+                        "WITH candidate AS (",
+                        banned_candidates!("f.id IN (SELECT value FROM json_each(?1))"),
+                        " UNION ALL ",
+                        live_candidates!("f.id IN (SELECT value FROM json_each(?1))"),
+                        ") SELECT ",
+                        candidate_columns!(),
+                        " FROM candidate c"
+                    ))
+                    .bind::<Text, _>(json)
+                    .load(conn)?,
+                )
             })
             .await?;
-        Ok(files.iter().filter_map(|file| rows.iter().find(|row| &row.file == file).cloned()).collect())
+        Ok(files
+            .iter()
+            .filter_map(|file| rows.iter().find(|row| &row.file == file).cloned())
+            .collect())
     }
 
     #[tracing::instrument(skip(self), err(Debug))]
@@ -194,17 +201,27 @@ impl Database {
     }
 
     #[tracing::instrument(skip(self, exclude), err(Debug))]
-    pub async fn feed_new(&self, before: Option<(String, String)>, exclude: Vec<String>) -> Result<Option<FeedRow>, DatabaseError> {
+    pub async fn feed_new(
+        &self,
+        before: Option<(String, String)>,
+        exclude: Vec<String>,
+    ) -> Result<Option<FeedRow>, DatabaseError> {
         let json = serde_json::to_string(&exclude)?;
-        let (at, sticker) = before.unwrap_or(("~".to_owned(), String::new()));
+        let (at, sticker) = before.unwrap_or_else(|| ("~".to_owned(), String::new()));
         self.exec(move |conn| {
             Ok(sql_query(concat!(
                 "WITH c AS (
-                     SELECT * FROM (", feed_live!(
-                         "(s.created_at, s.id) < (?1, ?2) AND s.sticker_file_id NOT IN (SELECT value FROM json_each(?3))"
-                     ), " ORDER BY s.created_at DESC, s.id DESC LIMIT 1)
-                     UNION ALL SELECT * FROM (", feed_new_banned!(), ")
-                 ) SELECT ", feed_columns!(), " FROM c ORDER BY c.at DESC, c.sticker DESC LIMIT 1"
+                     SELECT * FROM (",
+                feed_live!(
+                    "(s.created_at, s.id) < (?1, ?2) AND s.sticker_file_id NOT IN (SELECT value FROM json_each(?3))"
+                ),
+                " ORDER BY s.created_at DESC, s.id DESC LIMIT 1)
+                     UNION ALL SELECT * FROM (",
+                feed_new_banned!(),
+                ")
+                 ) SELECT ",
+                feed_columns!(),
+                " FROM c ORDER BY c.at DESC, c.sticker DESC LIMIT 1"
             ))
             .bind::<Text, _>(at)
             .bind::<Text, _>(sticker)
@@ -216,9 +233,13 @@ impl Database {
     }
 
     #[tracing::instrument(skip(self, exclude), err(Debug))]
-    pub async fn feed_newly_banned(&self, before: Option<(String, String)>, exclude: Vec<String>) -> Result<Option<FeedRow>, DatabaseError> {
+    pub async fn feed_newly_banned(
+        &self,
+        before: Option<(String, String)>,
+        exclude: Vec<String>,
+    ) -> Result<Option<FeedRow>, DatabaseError> {
         let json = serde_json::to_string(&exclude)?;
-        let (at, sticker) = before.unwrap_or(("~".to_owned(), String::new()));
+        let (at, sticker) = before.unwrap_or_else(|| ("~".to_owned(), String::new()));
         self.exec(move |conn| {
             Ok(sql_query(concat!("WITH c AS (", feed_new_banned!(), ") SELECT ", feed_columns!(), " FROM c"))
                 .bind::<Text, _>(at)
@@ -232,9 +253,14 @@ impl Database {
 
     /// the newest live sticker before the cursor (import time, sticker id) whose file the user has no tag vote on
     #[tracing::instrument(skip(self, exclude), err(Debug))]
-    pub async fn tag_feed_new(&self, before: Option<(String, String)>, exclude: Vec<String>, user: i64) -> Result<Option<FeedRow>, DatabaseError> {
+    pub async fn tag_feed_new(
+        &self,
+        before: Option<(String, String)>,
+        exclude: Vec<String>,
+        user: i64,
+    ) -> Result<Option<FeedRow>, DatabaseError> {
         let json = serde_json::to_string(&exclude)?;
-        let (at, sticker) = before.unwrap_or(("~".to_owned(), String::new()));
+        let (at, sticker) = before.unwrap_or_else(|| ("~".to_owned(), String::new()));
         self.exec(move |conn| {
             Ok(sql_query(concat!(
                 "WITH c AS (SELECT * FROM (", feed_live!(
@@ -258,9 +284,15 @@ impl Database {
         self.exec(move |conn| {
             Ok(sql_query(concat!(
                 "WITH c AS (
-                     SELECT * FROM (", feed_live!("s.sticker_file_id = ?1"), " ORDER BY s.id LIMIT 1)
-                     UNION ALL SELECT * FROM (", feed_banned!("b.sticker_file_id = ?1"), " ORDER BY b.id LIMIT 1)
-                 ) SELECT ", feed_columns!(), " FROM c ORDER BY c.banned LIMIT 1"
+                     SELECT * FROM (",
+                feed_live!("s.sticker_file_id = ?1"),
+                " ORDER BY s.id LIMIT 1)
+                     UNION ALL SELECT * FROM (",
+                feed_banned!("b.sticker_file_id = ?1"),
+                " ORDER BY b.id LIMIT 1)
+                 ) SELECT ",
+                feed_columns!(),
+                " FROM c ORDER BY c.banned LIMIT 1"
             ))
             .bind::<Text, _>(file)
             .get_result(conn)
@@ -272,8 +304,14 @@ impl Database {
     #[tracing::instrument(skip(self), err(Debug))]
     pub async fn file_sets(&self, file: String) -> Result<std::collections::BTreeSet<String>, DatabaseError> {
         self.exec(move |conn| {
-            let live: Vec<String> = sticker::table.filter(sticker::sticker_file_id.eq(&file)).select(sticker::sticker_set_id).load(conn)?;
-            let banned: Vec<String> = banned_sticker::table.filter(banned_sticker::sticker_file_id.eq(&file)).select(banned_sticker::sticker_set_id).load(conn)?;
+            let live: Vec<String> = sticker::table
+                .filter(sticker::sticker_file_id.eq(&file))
+                .select(sticker::sticker_set_id)
+                .load(conn)?;
+            let banned: Vec<String> = banned_sticker::table
+                .filter(banned_sticker::sticker_file_id.eq(&file))
+                .select(banned_sticker::sticker_set_id)
+                .load(conn)?;
             Ok(live.into_iter().chain(banned).collect())
         })
         .await
@@ -313,7 +351,13 @@ struct PreviewRow {
 
 impl Database {
     #[tracing::instrument(skip(self), err(Debug))]
-    pub async fn preview_files(&self, limit: i64, model_yes: bool, model_no: bool, min_votes: i64) -> Result<Vec<PreviewFile>, DatabaseError> {
+    pub async fn preview_files(
+        &self,
+        limit: i64,
+        model_yes: bool,
+        model_no: bool,
+        min_votes: i64,
+    ) -> Result<Vec<PreviewFile>, DatabaseError> {
         let rule = self.rule.clone();
         self.exec(move |conn| {
             let rows: Vec<PreviewRow> = sql_query(
@@ -397,7 +441,11 @@ struct Name {
 
 impl Database {
     #[tracing::instrument(skip(self, files), err(Debug))]
-    pub async fn sparing_files(&self, files: Vec<String>, set: String) -> Result<std::collections::BTreeSet<String>, DatabaseError> {
+    pub async fn sparing_files(
+        &self,
+        files: Vec<String>,
+        set: String,
+    ) -> Result<std::collections::BTreeSet<String>, DatabaseError> {
         let json = serde_json::to_string(&files)?;
         self.exec(move |conn| {
             let rows: Vec<Name> = sql_query(
@@ -414,7 +462,12 @@ impl Database {
     }
 
     #[tracing::instrument(skip(self, exclude), err(Debug))]
-    pub async fn feed_disagreement(&self, old_banned: bool, visible: f32, exclude: Vec<String>) -> Result<Option<String>, DatabaseError> {
+    pub async fn feed_disagreement(
+        &self,
+        old_banned: bool,
+        visible: f32,
+        exclude: Vec<String>,
+    ) -> Result<Option<String>, DatabaseError> {
         let json = serde_json::to_string(&exclude)?;
         self.exec(move |conn| {
             let query = if old_banned {
@@ -479,7 +532,7 @@ impl Database {
         self.exec(move |conn| {
             let live: Vec<String> = sticker::table
                 .filter(sticker::sticker_set_id.eq(&set))
-                .order(diesel::dsl::sql::<BigInt>("sticker.rowid").desc())
+                .order(sql::<BigInt>("sticker.rowid").desc())
                 .select(sticker::sticker_file_id)
                 .load(conn)?;
             let banned: Vec<String> = banned_sticker::table

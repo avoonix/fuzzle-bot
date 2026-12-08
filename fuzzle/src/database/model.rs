@@ -1,5 +1,4 @@
 use chrono::Duration;
-use diesel::sql_types::BigInt;
 use diesel::{
     backend::Backend,
     deserialize::{self, FromSqlRow},
@@ -10,7 +9,7 @@ use diesel::{
 };
 use enum_primitive_derive::Primitive;
 use num_traits::{FromPrimitive, ToPrimitive};
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde::{Deserialize, Serialize};
 use serde_repr::{Deserialize_repr, Serialize_repr};
 use std::collections::HashMap;
 use std::{
@@ -19,8 +18,8 @@ use std::{
 };
 use telegram::{ChatId, UserId};
 
+use crate::tags::Category;
 use crate::util::{StickerFileId, StickerId, StickerSetId};
-use crate::{tags::Category, util::Emoji};
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct PopularTag {
@@ -137,10 +136,7 @@ macro_rules! impl_json {
         where
             String: serialize::ToSql<diesel::sql_types::Text, Sqlite>,
         {
-            fn to_sql<'b>(
-                &'b self,
-                out: &mut serialize::Output<'b, '_, Sqlite>,
-            ) -> serialize::Result {
+            fn to_sql<'b>(&'b self, out: &mut serialize::Output<'b, '_, Sqlite>) -> serialize::Result {
                 let serialized = serde_json::to_string(&self)?;
                 out.set_value(serialized);
                 Ok(IsNull::No)
@@ -152,8 +148,7 @@ macro_rules! impl_json {
             String: deserialize::FromSql<diesel::sql_types::Text, Sqlite>,
         {
             fn from_sql(bytes: <Sqlite as Backend>::RawValue<'_>) -> deserialize::Result<Self> {
-                let string_value =
-                    <String as deserialize::FromSql<diesel::sql_types::Text, Sqlite>>::from_sql(bytes)?;
+                let string_value = <String as deserialize::FromSql<diesel::sql_types::Text, Sqlite>>::from_sql(bytes)?;
                 Ok(serde_json::from_str(&string_value)?)
             }
         }
@@ -176,10 +171,6 @@ pub enum ModerationTaskDetails {
         set_id: StickerSetId,
         reason: ReportReason,
     },
-    #[deprecated]
-    ReviewNewSets {
-        set_ids: Vec<StickerSetId>,
-    },
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy, Serialize, Deserialize, Primitive)]
@@ -189,14 +180,14 @@ pub enum ReportReason {
 }
 
 impl ReportReason {
-    pub fn get_title(&self) -> &'static str {
+    pub const fn get_title(&self) -> &'static str {
         match self {
             Self::Other => "Other Reason",
             Self::NotFurry => "Not Furry",
         }
     }
-    
-    pub fn get_description(&self) -> &'static str {
+
+    pub const fn get_description(&self) -> &'static str {
         match self {
             Self::Other => "My concern isn't listed",
             Self::NotFurry => "Set does not (mostly) contain furry stickers",
@@ -209,7 +200,7 @@ impl_json!(ModerationTaskDetails);
 impl_json!(StringVec);
 impl_json!(DialogState);
 
-#[derive(PartialEq, Debug, Copy, Clone, Primitive, AsExpression, FromSqlRow)]
+#[derive(PartialEq, Eq, Debug, Copy, Clone, Primitive, AsExpression, FromSqlRow)]
 #[diesel(sql_type = diesel::sql_types::BigInt)]
 pub enum StickerType {
     Animated = 0,
@@ -217,7 +208,7 @@ pub enum StickerType {
     Static = 2,
 }
 
-#[derive(PartialEq, Debug, Copy, Clone, Primitive, AsExpression, FromSqlRow)]
+#[derive(PartialEq, Eq, Debug, Copy, Clone, Primitive, AsExpression, FromSqlRow)]
 #[diesel(sql_type = diesel::sql_types::BigInt)]
 pub enum BanReason {
     Manual = 0,
@@ -226,8 +217,7 @@ pub enum BanReason {
     Classifier = 3,
 }
 
-
-#[derive(PartialEq, Debug, Copy, Clone, Primitive, AsExpression, FromSqlRow)]
+#[derive(PartialEq, Eq, Debug, Copy, Clone, Primitive, AsExpression, FromSqlRow)]
 #[diesel(sql_type = diesel::sql_types::BigInt)]
 pub enum UsernameKind {
     User = 0,
@@ -240,10 +230,7 @@ macro_rules! impl_enum {
         where
             i64: serialize::ToSql<diesel::sql_types::BigInt, Sqlite>,
         {
-            fn to_sql<'b>(
-                &'b self,
-                out: &mut serialize::Output<'b, '_, Sqlite>,
-            ) -> serialize::Result {
+            fn to_sql<'b>(&'b self, out: &mut serialize::Output<'b, '_, Sqlite>) -> serialize::Result {
                 let serialized = self.to_i64();
                 out.set_value(serialized);
                 Ok(IsNull::No)
@@ -255,10 +242,8 @@ macro_rules! impl_enum {
             i64: deserialize::FromSql<diesel::sql_types::BigInt, B>,
         {
             fn from_sql(bytes: <B as Backend>::RawValue<'_>) -> deserialize::Result<Self> {
-                let i64_value =
-                    <i64 as deserialize::FromSql<diesel::sql_types::BigInt, B>>::from_sql(bytes)?;
-                Ok(Self::from_i64(i64_value)
-                    .ok_or_else(|| anyhow::anyhow!("could not convert enum"))?)
+                let i64_value = <i64 as deserialize::FromSql<diesel::sql_types::BigInt, B>>::from_sql(bytes)?;
+                Ok(Self::from_i64(i64_value).ok_or_else(|| anyhow::anyhow!("could not convert enum"))?)
             }
         }
     };
@@ -331,7 +316,6 @@ pub struct StickerChange {
     #[diesel(sql_type = diesel::sql_types::BigInt)]
     pub this_week: i64,
 }
-
 
 #[derive(QueryableByName, Debug, Clone)]
 pub struct UserStickerStat {

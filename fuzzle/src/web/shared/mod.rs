@@ -1,12 +1,12 @@
 pub mod errors;
+use actix_web_lab::header::{CacheControl, CacheDirective};
 use std::sync::Arc;
-use actix_web_lab::{
-    extract::{Path, Query},
-    header::{CacheControl, CacheDirective},
-};
 
 use crate::{
-    Config, background_tasks::{ TagManagerService, LiftService}, database::Database, qdrant::VectorDatabase, services::Services, web::server::page
+    Config,
+    background_tasks::{LiftService, TagManagerService},
+    database::Database,
+    services::Services,
 };
 
 pub struct AppState {
@@ -15,10 +15,8 @@ pub struct AppState {
     pub tag_manager: TagManagerService,
     pub lift_service: LiftService,
     // pub tag_worker: TagWorker,
-    pub vector_db: VectorDatabase,
     pub services: Services<env::RealEnv>,
 }
-
 
 pub const MINUTE: u32 = 60;
 pub const HOUR: u32 = MINUTE * 60;
@@ -32,10 +30,12 @@ pub fn thumbnail_cache_control_header() -> CacheControl {
             CacheDirective::StaleIfError,
             CacheDirective::MaxAge(7 * DAY),
         ]
-    } else { vec![
-        CacheDirective::Public,
-        CacheDirective::StaleWhileRevalidate,
-        CacheDirective::StaleIfError,
-        CacheDirective::MaxAge(30 * DAY),
-    ]})
+    } else {
+        vec![
+            CacheDirective::Public,
+            CacheDirective::StaleWhileRevalidate,
+            CacheDirective::StaleIfError,
+            CacheDirective::MaxAge(30 * DAY),
+        ]
+    })
 }

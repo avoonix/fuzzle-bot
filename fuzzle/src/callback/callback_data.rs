@@ -3,15 +3,15 @@ use nom::bytes::complete::tag;
 use nom::character::complete::{i64, u8};
 use nom::combinator::{eof, fail, map, map_res};
 
-use nom::sequence::{preceded, terminated, tuple};
+use nom::sequence::{preceded, terminated};
 
 use nom::{IResult, Parser};
 
 use nom::{branch::alt, combinator::opt};
-use telegram::UserId;
 use num_traits::{FromPrimitive, ToPrimitive};
 use serde::{Deserialize, Serialize};
 use std::fmt::Display;
+use telegram::UserId;
 
 use crate::database::{ModerationTaskStatus, StickerOrder};
 
@@ -23,7 +23,8 @@ fn parse_tag_operation(input: &str) -> IResult<&str, TagOperation> {
     alt((
         map(preceded(tag("t"), parse_tag), TagOperation::Tag),
         map(preceded(tag("u"), parse_tag), TagOperation::Untag),
-    )).parse(input)
+    ))
+    .parse(input)
 }
 
 fn parse_tag(input: &str) -> IResult<&str, String> {
@@ -154,15 +155,11 @@ impl CallbackData {
             operation: Some(TagOperation::Untag(tag.into())),
         }
     }
-    pub fn change_set_status(set_name: StickerSetId, banned: bool, moderation_task_id: i64) -> Self {
-        Self::ChangeSetBannedStatus {
-            banned,
-            set_name,
-            moderation_task_id,
-        }
+    pub const fn change_set_status(set_name: StickerSetId, banned: bool, moderation_task_id: i64) -> Self {
+        Self::ChangeSetBannedStatus { banned, set_name, moderation_task_id }
     }
 
-    pub fn user_info(user_id: UserId) -> Self {
+    pub const fn user_info(user_id: UserId) -> Self {
         Self::UserInfo(user_id)
     }
 }
@@ -198,7 +195,8 @@ fn parse_callback_data(input: &str) -> IResult<&str, CallbackData> {
             )),
         )),
         eof,
-    ).parse(input)
+    )
+    .parse(input)
 }
 
 fn parse_simple(input: &str) -> IResult<&str, CallbackData> {
@@ -221,113 +219,78 @@ fn parse_simple(input: &str) -> IResult<&str, CallbackData> {
         map(tag("linkself"), |_| CallbackData::LinkSelf),
         map(tag("createtag"), |_| CallbackData::CreateTag),
         map(tag("removechannel"), |_| CallbackData::RemoveLinkedChannel),
-    )).parse(input)
+    ))
+    .parse(input)
 }
 
 fn parse_create_tag_for_user(input: &str) -> IResult<&str, CallbackData> {
-    map( tuple(( tag("ctfu;"), map_res(i64, UserId::try_from),)), |(_, user_id)| CallbackData::CreateTagForUser { user_id },).parse(input)
+    map((tag("ctfu;"), map_res(i64, UserId::try_from)), |(_, user_id)| CallbackData::CreateTagForUser { user_id })
+        .parse(input)
 }
 
 fn parse_tag_list_action(input: &str) -> IResult<&str, CallbackData> {
     map(
-        tuple((
+        (
             tag("tla;"),
             i64,
             tag(";"),
-            alt((
-                map(tag("add"), |_| TagListAction::Add),
-                map(tag("remove"), |_| TagListAction::Remove),
-            )),
-        )),
-        |(_, moderation_task_id, _, action)| CallbackData::TagListAction {
-            action,
-            moderation_task_id
-        },
-    ).parse(input)
+            alt((map(tag("add"), |_| TagListAction::Add), map(tag("remove"), |_| TagListAction::Remove))),
+        ),
+        |(_, moderation_task_id, _, action)| CallbackData::TagListAction { action, moderation_task_id },
+    )
+    .parse(input)
 }
 
 fn parse_favorite_sticker_data(input: &str) -> IResult<&str, CallbackData> {
     map(
-        tuple((
+        (
             tag("fav;"),
             sticker_id_literal,
             tag(";"),
-            alt((
-                map(tag("add"), |_| FavoriteAction::Favorite),
-                map(tag("remove"), |_| FavoriteAction::Unfavorite),
-            )),
-        )),
+            alt((map(tag("add"), |_| FavoriteAction::Favorite), map(tag("remove"), |_| FavoriteAction::Unfavorite))),
+        ),
         |(_, sticker_id, _, operation)| CallbackData::FavoriteSticker {
             sticker_id: StickerId::from(sticker_id),
             operation,
         },
-    ).parse(input)
+    )
+    .parse(input)
 }
 
 fn parse_owner_page(input: &str) -> IResult<&str, CallbackData> {
     let (input, _) = tag("owner;")(input)?;
     let (input, sticker_id) = sticker_id_literal(input)?;
-    Ok((
-        input,
-        CallbackData::OwnerPage {
-            sticker_id: StickerId::from(sticker_id),
-        },
-    ))
+    Ok((input, CallbackData::OwnerPage { sticker_id: StickerId::from(sticker_id) }))
 }
 
 fn parse_sticker_set_page(input: &str) -> IResult<&str, CallbackData> {
     let (input, _) = tag("ssp;")(input)?;
     let (input, sticker_id) = sticker_id_literal(input)?;
-    Ok((
-        input,
-        CallbackData::StickerSetPage {
-            sticker_id: StickerId::from(sticker_id),
-        },
-    ))
+    Ok((input, CallbackData::StickerSetPage { sticker_id: StickerId::from(sticker_id) }))
 }
 
 fn parse_download_sticker(input: &str) -> IResult<&str, CallbackData> {
     let (input, _) = tag("dls;")(input)?;
     let (input, sticker_id) = sticker_id_literal(input)?;
-    Ok((
-        input,
-        CallbackData::DownloadSticker {
-            sticker_id: StickerId::from(sticker_id),
-        },
-    ))
+    Ok((input, CallbackData::DownloadSticker { sticker_id: StickerId::from(sticker_id) }))
 }
 
 fn parse_sticker_explore_page(input: &str) -> IResult<&str, CallbackData> {
     let (input, _) = tag("sep;")(input)?;
     let (input, sticker_id) = sticker_id_literal(input)?;
-    Ok((
-        input,
-        CallbackData::StickerExplorePage {
-            sticker_id: StickerId::from(sticker_id),
-        },
-    ))
+    Ok((input, CallbackData::StickerExplorePage { sticker_id: StickerId::from(sticker_id) }))
 }
 
 fn parse_toggle_example_sticker(input: &str) -> IResult<&str, CallbackData> {
     let (input, _) = tag("tex;")(input)?;
     let (input, sticker_id) = sticker_id_literal(input)?;
-    Ok((
-        input,
-        CallbackData::ToggleExampleSticker {
-            sticker_id: StickerId::from(sticker_id),
-        },
-    ))
+    Ok((input, CallbackData::ToggleExampleSticker { sticker_id: StickerId::from(sticker_id) }))
 }
 
 fn parse_apply_tags(input: &str) -> IResult<&str, CallbackData> {
     let (input, _) = tag("apptags;")(input)?;
     let (input, sticker_id) = sticker_id_literal(input)?;
-    Ok((
-        input,
-        CallbackData::ApplyTags {
-            sticker_id: StickerId::from(sticker_id),
-        },
-    ))
+    Ok((input, CallbackData::ApplyTags { sticker_id: StickerId::from(sticker_id) }))
 }
 
 fn parse_recommend_sticker(input: &str) -> IResult<&str, CallbackData> {
@@ -343,7 +306,8 @@ fn parse_recommend_sticker(input: &str) -> IResult<&str, CallbackData> {
             positive: false,
             sticker_id: StickerId::from(sticker_id),
         }),
-    )).parse(input)
+    ))
+    .parse(input)
 }
 
 fn parse_lock_data(input: &str) -> IResult<&str, CallbackData> {
@@ -359,38 +323,30 @@ fn parse_lock_data(input: &str) -> IResult<&str, CallbackData> {
             lock: false,
             sticker_id: StickerId::from(sticker_id),
         }),
-    )).parse(input)
+    ))
+    .parse(input)
 }
 
 fn parse_order_data(input: &str) -> IResult<&str, CallbackData> {
     let (input, _) = tag("order;")(input)?;
     let order = serde_json::from_str(input);
-    match order {
-        Err(err) => fail().parse(input),
-        Ok(order) => Ok(("", CallbackData::SetOrder(order))),
-    }
+    order.map_or_else(|_| fail().parse(input), |order| Ok(("", CallbackData::SetOrder(order))))
 }
 
 fn parse_set_category(input: &str) -> IResult<&str, CallbackData> {
     alt((
-        map(preceded(tag("cat;"), u8), |cat| {
-            CallbackData::SetCategory(Category::from_u8(cat))
-        }),
+        map(preceded(tag("cat;"), u8), |cat| CallbackData::SetCategory(Category::from_u8(cat))),
         map(tag("cat;none"), |_| CallbackData::SetCategory(None)),
-    )).parse(input)
+    ))
+    .parse(input)
 }
 
 fn parse_privacy_policy(input: &str) -> IResult<&str, CallbackData> {
-    
-        map(preceded(tag("ppolicy;"), u8), |p| {
-            CallbackData::Privacy(PrivacyPolicy::from_u8(p))
-        }).parse(input)
+    map(preceded(tag("ppolicy;"), u8), |p| CallbackData::Privacy(PrivacyPolicy::from_u8(p))).parse(input)
 }
 
 fn parse_remove_alias(input: &str) -> IResult<&str, CallbackData> {
-    map(preceded(tag("ras;"), tag_literal), |tag| {
-        CallbackData::RemoveAlias(tag.to_string())
-    }).parse(input)
+    map(preceded(tag("ras;"), tag_literal), |tag| CallbackData::RemoveAlias(tag.to_string())).parse(input)
 }
 
 fn parse_user_info_data(input: &str) -> IResult<&str, CallbackData> {
@@ -423,24 +379,15 @@ fn parse_moderation_task_tatus(input: &str) -> IResult<&str, CallbackData> {
     let Some(status) = ModerationTaskStatus::from_i64(status) else {
         return fail().parse(input);
     };
-    Ok((
-        input,
-        CallbackData::ChangeModerationTaskStatus {
-             status, task_id 
-        },
-    ))
+    Ok((input, CallbackData::ChangeModerationTaskStatus { status, task_id }))
 }
 
 fn parse_remove_blacklist_data(input: &str) -> IResult<&str, CallbackData> {
-    map(preceded(tag("removebl;"), tag_literal), |tag| {
-        CallbackData::RemoveBlacklistedTag(tag.to_string())
-    }).parse(input)
+    map(preceded(tag("removebl;"), tag_literal), |tag| CallbackData::RemoveBlacklistedTag(tag.to_string())).parse(input)
 }
 
 fn parse_remove_continuous_tag(input: &str) -> IResult<&str, CallbackData> {
-    map(preceded(tag("removec;"), tag_literal), |tag| {
-        CallbackData::RemoveContinuousTag(tag.to_string())
-    }).parse(input)
+    map(preceded(tag("removec;"), tag_literal), |tag| CallbackData::RemoveContinuousTag(tag.to_string())).parse(input)
 }
 
 fn parse_sticker_data(input: &str) -> IResult<&str, CallbackData> {
@@ -462,8 +409,7 @@ impl TryFrom<String> for CallbackData {
     type Error = anyhow::Error;
 
     fn try_from(input: String) -> Result<Self, Self::Error> {
-        let (input, data) = parse_callback_data(&input)
-            .map_err(|err| anyhow::anyhow!("invalid callback data: {}", err))?;
+        let (_, data) = parse_callback_data(&input).map_err(|err| anyhow::anyhow!("invalid callback data: {}", err))?;
         Ok(data)
     }
 }
@@ -471,14 +417,8 @@ impl TryFrom<String> for CallbackData {
 impl Display for CallbackData {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Sticker {
-                sticker_id,
-                operation,
-            } => {
-                let operation = match operation {
-                    Some(op) => op.to_string(),
-                    None => String::new(),
-                };
+            Self::Sticker { sticker_id, operation } => {
+                let operation = operation.as_ref().map_or_else(String::new, |op| op.to_string());
                 write!(f, "s;{sticker_id};{operation}")
             }
             Self::Help => write!(f, "help"),
@@ -490,10 +430,7 @@ impl Display for CallbackData {
             Self::UserStats => write!(f, "ustats"),
             Self::LatestSets => write!(f, "lsets"),
             Self::LatestStickers => write!(f, "lstickers"),
-            Self::FavoriteSticker {
-                operation,
-                sticker_id,
-            } => {
+            Self::FavoriteSticker { operation, sticker_id } => {
                 let operation = match operation {
                     FavoriteAction::Favorite => "add",
                     FavoriteAction::Unfavorite => "remove",
@@ -501,13 +438,13 @@ impl Display for CallbackData {
                 write!(f, "fav;{sticker_id};{operation}")
             }
             Self::TagListAction { action, moderation_task_id } => {
-                let action = match action {
-                    &TagListAction::Add => "add",
-                    &TagListAction::Remove => "remove",
+                let action = match *action {
+                    TagListAction::Add => "add",
+                    TagListAction::Remove => "remove",
                 };
                 write!(f, "tla;{moderation_task_id};{action}")
             }
-            Self::CreateTagForUser {user_id} => write!(f, "ctfu;{user_id}"),
+            Self::CreateTagForUser { user_id } => write!(f, "ctfu;{user_id}"),
             Self::Settings => write!(f, "settings"),
             Self::Start => write!(f, "start"),
             Self::Blacklist => write!(f, "blacklist"),
@@ -529,7 +466,7 @@ impl Display for CallbackData {
                 let action = if *banned { "b" } else { "u" };
                 write!(f, "b{moderation_task_id}{action}{set_name}")
             }
-            Self::ChangeModerationTaskStatus {status, task_id} => {
+            Self::ChangeModerationTaskStatus { status, task_id } => {
                 write!(f, "modtask;{task_id};{}", status.to_i64().unwrap_or_default())
             }
             Self::Info => write!(f, "info"),
@@ -539,27 +476,22 @@ impl Display for CallbackData {
                 write!(f, "order;{order}")
             }
             Self::SetCategory(category) => {
-                let category = match category {
-                    Some(category) => category.to_u8().unwrap_or_default().to_string(),
-                    None => "none".to_string(),
-                };
+                let category = category
+                    .as_ref()
+                    .map_or_else(|| "none".to_string(), |category| category.to_u8().unwrap_or_default().to_string());
                 write!(f, "cat;{category}")
             }
             Self::Privacy(pp) => {
-                let pp = match pp {
-                    Some(pp) => pp.to_u8().unwrap_or_default().to_string(),
-                    None => "0".to_string(),
-                };
+                let pp = pp
+                    .as_ref()
+                    .map_or_else(|| "0".to_string(), |pp| pp.to_u8().unwrap_or_default().to_string());
                 write!(f, "ppolicy;{pp}")
             }
             Self::SetLock { lock, sticker_id } => {
                 let lock = if *lock { "lock" } else { "unlock" };
                 write!(f, "lock;{sticker_id};{lock}")
             }
-            Self::ToggleRecommendSticker {
-                positive,
-                sticker_id,
-            } => {
+            Self::ToggleRecommendSticker { positive, sticker_id } => {
                 let positive = if *positive { "positive" } else { "negative" };
                 write!(f, "rec;{sticker_id};{positive}")
             }
@@ -581,7 +513,7 @@ mod tests {
     #[test]
     fn parse_fail() {
         let result = CallbackData::try_from(String::new());
-        assert!(result.unwrap_err().to_string().contains("Parsing Error"));
+        assert!(result.expect_err("empty data").to_string().contains("Parsing Error"));
     }
 
     #[test]

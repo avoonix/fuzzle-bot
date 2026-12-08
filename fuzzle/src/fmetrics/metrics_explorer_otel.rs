@@ -7,8 +7,8 @@
 // mod metrics_ext;
 
 use metrics::{Counter, Gauge, Histogram, Key, KeyName, Recorder, SharedString, Unit};
-use metrics_util::registry::Registry;
 use metrics_util::MetricKind;
+use metrics_util::registry::Registry;
 use opentelemetry::metrics::Meter;
 use std::sync::Arc;
 
@@ -26,43 +26,32 @@ impl OpenTelemetryRecorder {
     pub fn new(meter: Meter) -> Self {
         let metadata = MetricMetadata::new();
         let storage = OtelMetricStorage::new(meter, metadata.clone());
-        Self { registry: Arc::new(Registry::new(storage)), metadata }
-    }
-
-    /// Sets custom bucket boundaries for a histogram metric.
-    ///
-    /// Must be called before the histogram is first created. Boundaries cannot be
-    /// changed after a histogram has been created.
-    pub fn set_histogram_bounds(&self, key: &KeyName, bounds: Vec<f64>) {
-        self.metadata.set_histogram_bounds(key.clone(), bounds);
-    }
-
-    /// Gets a description entry for testing purposes.
-    #[cfg(test)]
-    pub fn get_description(
-        &self,
-        key_name: KeyName,
-        metric_kind: MetricKind,
-    ) -> Option<MetricDescription> {
-        self.metadata.get_description(&key_name, metric_kind)
+        Self {
+            registry: Arc::new(Registry::new(storage)),
+            metadata,
+        }
     }
 }
 
 impl Recorder for OpenTelemetryRecorder {
     fn describe_counter(&self, key_name: KeyName, unit: Option<Unit>, description: SharedString) {
-        self.metadata.set_description(key_name, MetricKind::Counter, unit, description);
+        self.metadata
+            .set_description(key_name, MetricKind::Counter, unit, description);
     }
 
     fn describe_gauge(&self, key_name: KeyName, unit: Option<Unit>, description: SharedString) {
-        self.metadata.set_description(key_name, MetricKind::Gauge, unit, description);
+        self.metadata
+            .set_description(key_name, MetricKind::Gauge, unit, description);
     }
 
     fn describe_histogram(&self, key_name: KeyName, unit: Option<Unit>, description: SharedString) {
-        self.metadata.set_description(key_name, MetricKind::Histogram, unit, description);
+        self.metadata
+            .set_description(key_name, MetricKind::Histogram, unit, description);
     }
 
     fn register_counter(&self, key: &Key, _metadata: &metrics::Metadata<'_>) -> Counter {
-        self.registry.get_or_create_counter(key, |c| Counter::from_arc(c.clone()))
+        self.registry
+            .get_or_create_counter(key, |c| Counter::from_arc(c.clone()))
     }
 
     fn register_gauge(&self, key: &Key, _metadata: &metrics::Metadata<'_>) -> Gauge {
@@ -70,7 +59,8 @@ impl Recorder for OpenTelemetryRecorder {
     }
 
     fn register_histogram(&self, key: &Key, _metadata: &metrics::Metadata<'_>) -> Histogram {
-        self.registry.get_or_create_histogram(key, |h| Histogram::from_arc(h.clone()))
+        self.registry
+            .get_or_create_histogram(key, |h| Histogram::from_arc(h.clone()))
     }
 }
 
@@ -91,7 +81,7 @@ pub struct MetricDescription {
 
 impl MetricDescription {
     /// Returns the unit of measurement for this metric.
-    pub fn unit(&self) -> Option<Unit> {
+    pub const fn unit(&self) -> Option<Unit> {
         self.unit
     }
 
@@ -119,7 +109,10 @@ pub struct MetricMetadata {
 
 impl MetricMetadata {
     pub fn new() -> Self {
-        Self { descriptions: Arc::new(HashMap::new()), histogram_bounds: Arc::new(HashMap::new()) }
+        Self {
+            descriptions: Arc::new(HashMap::new()),
+            histogram_bounds: Arc::new(HashMap::new()),
+        }
     }
 
     pub fn set_description(
@@ -130,19 +123,12 @@ impl MetricMetadata {
         description: SharedString,
     ) {
         let new_entry = MetricDescription { unit, description };
-        let _ = self.descriptions.insert_sync((key_name, metric_kind), new_entry);
+        _ = self.descriptions.insert_sync((key_name, metric_kind), new_entry);
     }
 
-    pub fn get_description(
-        &self,
-        key_name: &KeyName,
-        metric_kind: MetricKind,
-    ) -> Option<MetricDescription> {
-        self.descriptions.read_sync(&(key_name.clone(), metric_kind), |_, v| v.clone())
-    }
-
-    pub fn set_histogram_bounds(&self, key_name: KeyName, bounds: Vec<f64>) {
-        let _ = self.histogram_bounds.insert_sync(key_name, bounds);
+    pub fn get_description(&self, key_name: &KeyName, metric_kind: MetricKind) -> Option<MetricDescription> {
+        self.descriptions
+            .read_sync(&(key_name.clone(), metric_kind), |_, v| v.clone())
     }
 
     pub fn get_histogram_bounds(&self, key_name: &KeyName) -> Option<Vec<f64>> {
@@ -150,8 +136,7 @@ impl MetricMetadata {
     }
 }
 
-
-pub(crate) trait UnitExt {
+pub trait UnitExt {
     fn as_ucum_label(&self) -> &'static str;
 }
 
@@ -164,38 +149,38 @@ impl UnitExt for Unit {
     fn as_ucum_label(&self) -> &'static str {
         match self {
             // dimensionless
-            Unit::Count            => "1",
-            Unit::Percent          => "%",
+            Self::Count => "1",
+            Self::Percent => "%",
 
             // time
-            Unit::Seconds          => "s",
-            Unit::Milliseconds     => "ms",
-            Unit::Microseconds     => "us",
-            Unit::Nanoseconds      => "ns",
+            Self::Seconds => "s",
+            Self::Milliseconds => "ms",
+            Self::Microseconds => "us",
+            Self::Nanoseconds => "ns",
 
             // storage (binary prefixes)
-            Unit::Tebibytes        => "TiBy",
-            Unit::Gibibytes        => "GiBy",
-            Unit::Mebibytes        => "MiBy",
-            Unit::Kibibytes        => "KiBy",
-            Unit::Bytes            => "By",
+            Self::Tebibytes => "TiBy",
+            Self::Gibibytes => "GiBy",
+            Self::Mebibytes => "MiBy",
+            Self::Kibibytes => "KiBy",
+            Self::Bytes => "By",
 
             // network throughput
-            Unit::TerabitsPerSecond => "Tbit/s",
-            Unit::GigabitsPerSecond => "Gbit/s",
-            Unit::MegabitsPerSecond => "Mbit/s",
-            Unit::KilobitsPerSecond => "kbit/s",
-            Unit::BitsPerSecond     => "bit/s",
+            Self::TerabitsPerSecond => "Tbit/s",
+            Self::GigabitsPerSecond => "Gbit/s",
+            Self::MegabitsPerSecond => "Mbit/s",
+            Self::KilobitsPerSecond => "kbit/s",
+            Self::BitsPerSecond => "bit/s",
 
             // event rate
-            Unit::CountPerSecond    => "1/s",
+            Self::CountPerSecond => "1/s",
         }
     }
 }
 
 use metrics_util::registry::Storage;
-use opentelemetry::metrics::{AsyncInstrumentBuilder, HistogramBuilder};
 use opentelemetry::KeyValue;
+use opentelemetry::metrics::{AsyncInstrumentBuilder, HistogramBuilder};
 
 pub struct OtelMetricStorage {
     meter: Meter,
@@ -203,7 +188,7 @@ pub struct OtelMetricStorage {
 }
 
 impl OtelMetricStorage {
-    pub fn new(meter: Meter, metadata: MetricMetadata) -> Self {
+    pub const fn new(meter: Meter, metadata: MetricMetadata) -> Self {
         Self { meter, metadata }
     }
 
@@ -246,9 +231,7 @@ impl Storage<Key> for OtelMetricStorage {
     fn counter(&self, key: &Key) -> Self::Counter {
         let builder = self.meter.u64_observable_counter(key.name().to_string());
         let key_name = KeyName::from(key.name().to_string());
-        let builder = if let Some(description) =
-            self.metadata.get_description(&key_name, MetricKind::Counter)
-        {
+        let builder = if let Some(description) = self.metadata.get_description(&key_name, MetricKind::Counter) {
             Self::with_description(&description, builder)
         } else {
             builder
@@ -260,9 +243,7 @@ impl Storage<Key> for OtelMetricStorage {
     fn gauge(&self, key: &Key) -> Self::Gauge {
         let builder = self.meter.f64_observable_gauge(key.name().to_string());
         let key_name = KeyName::from(key.name().to_string());
-        let builder = if let Some(description) =
-            self.metadata.get_description(&key_name, MetricKind::Gauge)
-        {
+        let builder = if let Some(description) = self.metadata.get_description(&key_name, MetricKind::Gauge) {
             Self::with_description(&description, builder)
         } else {
             builder
@@ -275,16 +256,17 @@ impl Storage<Key> for OtelMetricStorage {
         let builder = self.meter.f64_histogram(key.name().to_string());
         let key_name = KeyName::from(key.name().to_string());
 
-        let builder = if let Some(description) =
-            self.metadata.get_description(&key_name, MetricKind::Histogram)
-        {
+        let builder = if let Some(description) = self.metadata.get_description(&key_name, MetricKind::Histogram) {
             Self::with_description_histogram(&description, builder)
         } else {
             builder
         };
 
         // Apply histogram bounds if they exist
-        let bounds = self.metadata.get_histogram_bounds(&key_name).or_else(|| key_name.as_str().ends_with("_seconds").then(|| SECONDS_BOUNDS.to_vec()));
+        let bounds = self
+            .metadata
+            .get_histogram_bounds(&key_name)
+            .or_else(|| key_name.as_str().ends_with("_seconds").then(|| SECONDS_BOUNDS.to_vec()));
         let builder = if let Some(bounds) = bounds {
             builder.with_boundaries(bounds)
         } else {
@@ -296,17 +278,18 @@ impl Storage<Key> for OtelMetricStorage {
     }
 }
 
-const SECONDS_BOUNDS: [f64; 21] = [0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 15.0, 20.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1800.0];
+const SECONDS_BOUNDS: [f64; 21] = [
+    0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 15.0, 20.0, 30.0, 60.0, 120.0, 300.0,
+    600.0, 1800.0,
+];
 
 use metrics::{CounterFn, GaugeFn, HistogramFn};
-use opentelemetry::metrics::{
-    Histogram as OHistogram, ObservableCounter, ObservableGauge,
-};
+use opentelemetry::metrics::{Histogram as OHistogram, ObservableCounter, ObservableGauge};
 use portable_atomic::{AtomicF64, Ordering};
 use std::sync::atomic::AtomicU64;
 
 pub struct OtelCounter {
-    #[allow(dead_code)] // prevent from drop
+    #[expect(dead_code)] // prevent from drop
     counter: ObservableCounter<u64>,
     value: Arc<AtomicU64>,
 }
@@ -338,16 +321,13 @@ impl CounterFn for OtelCounter {
 }
 
 pub struct OtelGauge {
-    #[allow(dead_code)] // prevent from drop
+    #[expect(dead_code)] // prevent from drop
     gauge: ObservableGauge<f64>,
     value: Arc<AtomicF64>,
 }
 
 impl OtelGauge {
-    pub fn new(
-        gauge_builder: AsyncInstrumentBuilder<ObservableGauge<f64>, f64>,
-        attributes: Vec<KeyValue>,
-    ) -> Self {
+    pub fn new(gauge_builder: AsyncInstrumentBuilder<ObservableGauge<f64>, f64>, attributes: Vec<KeyValue>) -> Self {
         let value = Arc::new(AtomicF64::new(0.0));
         let value_moved = value.clone();
         let otel_gauge = gauge_builder
@@ -379,7 +359,7 @@ pub struct OtelHistogram {
 }
 
 impl OtelHistogram {
-    pub fn new(histogram: OHistogram<f64>, attributes: Vec<KeyValue>) -> Self {
+    pub const fn new(histogram: OHistogram<f64>, attributes: Vec<KeyValue>) -> Self {
         Self { histogram, attributes }
     }
 }
@@ -389,4 +369,3 @@ impl HistogramFn for OtelHistogram {
         self.histogram.record(value, &self.attributes);
     }
 }
-

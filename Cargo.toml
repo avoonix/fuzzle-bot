@@ -15,6 +15,83 @@ rust-version = "1.100"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+unused = { level = "warn", priority = -1 }
+unused_results = "allow"
+unused_crate_dependencies = "allow"
+unreachable_pub = "allow"
+
+missing_copy_implementations = "allow"
+missing_debug_implementations = "allow"
+deprecated_in_future = "allow"
+elided_lifetimes_in_paths = "allow"
+ffi_unwind_calls = "allow"
+keyword_idents = { level = "allow", priority = -1 }
+macro_use_extern_crate = "allow"
+meta_variable_misuse = "allow"
+trivial_casts = "allow"
+trivial_numeric_casts = "allow"
+unused_qualifications = "allow"
+
+[workspace.lints.clippy]
+pedantic = { level = "allow", priority = -1 }
+unwrap_used = "deny"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+print_stdout = "deny"
+dbg_macro = "deny"
+arithmetic_side_effects = "allow"
+as_conversions = "allow"
+default_numeric_fallback = "allow"
+else_if_without_else = "allow"
+impl_trait_in_params = "allow"
+indexing_slicing = "allow"
+panic_in_result_fn = "allow"
+use_debug = "allow"
+integer_division = "allow"
+complexity = { level = "allow", priority = -1 }
+too_many_arguments = "allow"
+too_many_lines = "allow"
+cognitive_complexity = "allow"
+
+todo = "deny"
+disallowed_methods = "deny"
+redundant_type_annotations = "deny"
+partial_pub_fields = "deny"
+style = { level = "deny", priority = -1 }
+unwrap_in_result = "deny"
+get_unwrap = "deny"
+missing_const_for_fn = "deny"
+same_name_method = "deny"
+nursery = { level = "deny", priority = -1 }
+map_err_ignore = "deny"
+enum_glob_use = "deny"
+assertions_on_result_states = "deny"
+implicit_clone = "deny"
+perf = { level = "deny", priority = -1 }
+create_dir = "deny"
+format_push_string = "deny"
+error_impl_error = "deny"
+suspicious = { level = "deny", priority = -1 }
+empty_drop = "deny"
+exit = "deny"
+expect_used = "allow"
+if_then_some_else_none = "deny"
+rc_buffer = "deny"
+rc_mutex = "deny"
+maybe_infinite_iter = "deny"
+empty_structs_with_brackets = "deny"
+let_underscore_untyped = "deny"
+missing_asserts_for_indexing = "deny"
+panic = "deny"
+string_slice = "deny"
+allow_attributes = "deny"
+unused_async = "deny"
+useless_format = "deny"
+float_cmp = "deny"
+cast_possible_truncation = "deny"
+cast_sign_loss = "deny"
+cast_possible_wrap = "deny"
+cast_lossless = "deny"
 
 [profile.dev.package.classifier]
 opt-level = 3

@@ -14,7 +14,7 @@ const SYNC_INTERVAL: TimeDelta = TimeDelta::days(1);
 #[derive(Debug, thiserror::Error)]
 pub enum TagSyncError {
     #[error(transparent)]
-    E621(#[from] e621::Error),
+    E621(#[from] e621::E621Error),
     #[error(transparent)]
     Database(#[from] DatabaseError),
     #[error("tag cache: {0}")]
@@ -35,13 +35,7 @@ pub struct TagSync<E: Env> {
 }
 
 impl<E: Env> TagSync<E> {
-    pub fn new(
-        env: E,
-        database: Database,
-        tag_manager: TagManagerService,
-        cutoff: Cutoff,
-        cache_dir: PathBuf,
-    ) -> Self {
+    pub fn new(env: E, database: Database, tag_manager: TagManagerService, cutoff: Cutoff, cache_dir: PathBuf) -> Self {
         Self {
             client: E621Client::new(env.clone()),
             env,
@@ -90,9 +84,9 @@ impl<E: Env> TagSync<E> {
             self.fetch(&implications).await?,
         ];
         let cutoff = self.cutoff;
-        let parsed = tokio::task::spawn_blocking(move || {
+        let parsed = env::blocking(move || {
             let [tags, aliases, implications] = &files;
-            Ok::<_, e621::Error>(e621::filter(
+            Ok::<_, e621::E621Error>(e621::filter(
                 e621::parse_csv_gz(tags)?,
                 e621::parse_csv_gz(aliases)?,
                 e621::parse_csv_gz(implications)?,
@@ -109,9 +103,7 @@ impl<E: Env> TagSync<E> {
                 return Err(err.into());
             }
         };
-        self.database
-            .replace_e621_tags(parsed, checksums, now)
-            .await?;
+        self.database.replace_e621_tags(parsed, checksums, now).await?;
         Ok(true)
     }
 

@@ -1,7 +1,7 @@
-use telegram::UserId;
 use itertools::Itertools;
+use telegram::UserId;
 
-use crate::{bot::{BotError, InternalError}, database::Database};
+use crate::{bot::InternalError, database::Database};
 
 use super::ScoredTagSuggestion;
 

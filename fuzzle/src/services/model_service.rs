@@ -10,7 +10,9 @@ use search::{Collection, EdgeIndex, models::SIGLIP2_SO400M};
 
 use crate::Config;
 use crate::bot::InternalError;
-use crate::classifiers::moderation::{self, Band, Label, ModerationFile, ModerationModel, ModerationTargets, train_moderation_model};
+use crate::classifiers::moderation::{
+    self, Band, Label, ModerationFile, ModerationModel, ModerationTargets, train_moderation_model,
+};
 use crate::classifiers::tag_model::{TagFile, TagModel, Targets, is_held_out, train_tag_model};
 use crate::database::{Database, TagInput, TagScorer};
 use crate::util::StickerFileId;
@@ -74,7 +76,10 @@ impl TagScorer for Scorer {
             return vec![BTreeMap::new(); inputs.len()];
         };
         let files = inputs.iter().map(|input| input.file.clone()).collect_vec();
-        let vectors: HashMap<String, Vec<f32>> = match self.edge.blocking(vec![], |edge| edge.vectors(Collection::Stickers, &SIGLIP2_SO400M, &files)) {
+        let vectors: HashMap<String, Vec<f32>> = match self
+            .edge
+            .blocking(vec![], |edge| edge.vectors(Collection::Stickers, &SIGLIP2_SO400M, &files))
+        {
             Ok(vectors) => vectors.into_iter().collect(),
             Err(error) => {
                 tracing::warn!(%error, "no vectors for scoring");
@@ -83,9 +88,10 @@ impl TagScorer for Scorer {
         };
         inputs
             .iter()
-            .map(|input| match vectors.get(&input.file) {
-                Some(vector) => model.votes(&model.logits(vector, &input.tags, &input.emojis), &input.yes),
-                None => BTreeMap::new(),
+            .map(|input| {
+                vectors.get(&input.file).map_or_else(BTreeMap::new, |vector| {
+                    model.votes(&model.logits(vector, &input.tags, &input.emojis), &input.yes)
+                })
             })
             .collect()
     }
@@ -93,7 +99,16 @@ impl TagScorer for Scorer {
 
 impl<E: Env> ModelService<E> {
     pub fn new(env: E, database: Database, edge: EdgeIndex, config: Arc<Config>) -> Self {
-        let service = Self { env, database, edge, config, tag: Shared::default(), moderation: Shared::default(), trained_on: Arc::default(), retrain: Arc::default() };
+        let service = Self {
+            env,
+            database,
+            edge,
+            config,
+            tag: Shared::default(),
+            moderation: Shared::default(),
+            trained_on: Arc::default(),
+            retrain: Arc::default(),
+        };
         if let Some(bytes) = service.read(TAG_MODEL) {
             match TagModel::from_bytes(&bytes) {
                 Ok(model) => service.set(Some(model)),
@@ -106,13 +121,23 @@ impl<E: Env> ModelService<E> {
                 Err(error) => tracing::error!(%error, "the moderation model file can't be read"),
             }
         }
-        service.database.set_tag_scorer(Some(Arc::new(Scorer { edge: service.edge.clone(), tag: service.tag.clone() })));
+        service.database.set_tag_scorer(Some(Arc::new(Scorer {
+            edge: service.edge.clone(),
+            tag: service.tag.clone(),
+        })));
         service
     }
 
     fn path(&self, name: &str, previous: bool) -> PathBuf {
-        let dir = PathBuf::from(&self.config.db_file_path).parent().map(PathBuf::from).unwrap_or_default();
-        dir.join(if previous { format!("{name}.previous.bin") } else { format!("{name}.bin") })
+        let dir = PathBuf::from(&self.config.db_file_path)
+            .parent()
+            .map(PathBuf::from)
+            .unwrap_or_default();
+        dir.join(if previous {
+            format!("{name}.previous.bin")
+        } else {
+            format!("{name}.bin")
+        })
     }
 
     fn read(&self, name: &str) -> Option<Vec<u8>> {
@@ -138,7 +163,12 @@ impl<E: Env> ModelService<E> {
     }
 
     fn set_moderation(&self, model: ModerationModel) {
-        for (name, value) in [("auc", model.meta.auc), ("precision", model.meta.precision), ("hide_auc", model.meta.hide_auc), ("hide_precision", model.meta.hide_precision)] {
+        for (name, value) in [
+            ("auc", model.meta.auc),
+            ("precision", model.meta.precision),
+            ("hide_auc", model.meta.hide_auc),
+            ("hide_precision", model.meta.hide_precision),
+        ] {
             metrics::gauge!("fuzzle_moderation_model", "metric" => name).set(value.unwrap_or(f64::NAN));
         }
         *self.moderation.write().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(model));
@@ -150,15 +180,24 @@ impl<E: Env> ModelService<E> {
 
     fn set(&self, model: Option<TagModel>) {
         if let Some(model) = &model {
-            for (condition, map) in [("no_tags", model.meta.map_no_tags), ("full_context", model.meta.map_full)] {
+            for (condition, map) in [
+                ("no_tags", model.meta.map_no_tags),
+                ("full_context", model.meta.map_full),
+            ] {
                 metrics::gauge!("fuzzle_tag_model_map", "condition" => condition).set(map.unwrap_or_default());
             }
             metrics::gauge!("fuzzle_tag_model_tags").set(model.meta.tags.len() as f64);
             for (tag, levels) in model.meta.tags.iter().zip(&model.meta.levels) {
-                for (level, logit) in [("sure_yes", levels.sure_yes), ("likely_yes", levels.likely_yes), ("sure_no", levels.sure_no)] {
-                    metrics::gauge!("fuzzle_tag_model_threshold", "tag" => tag.clone(), "level" => level).set(logit.map_or(f64::NAN, |l| f64::from(classifier::sigmoid(l))));
+                for (level, logit) in [
+                    ("sure_yes", levels.sure_yes),
+                    ("likely_yes", levels.likely_yes),
+                    ("sure_no", levels.sure_no),
+                ] {
+                    metrics::gauge!("fuzzle_tag_model_threshold", "tag" => tag.clone(), "level" => level)
+                        .set(logit.map_or(f64::NAN, |l| f64::from(classifier::sigmoid(l))));
                 }
-                metrics::gauge!("fuzzle_tag_model_average_precision", "tag" => tag.clone()).set(levels.average_precision.unwrap_or(f64::NAN));
+                metrics::gauge!("fuzzle_tag_model_average_precision", "tag" => tag.clone())
+                    .set(levels.average_precision.unwrap_or(f64::NAN));
             }
             for level in ["sure_yes", "likely_yes", "sure_no"] {
                 let count = model.meta.levels.iter().filter(|l| match level {
@@ -206,13 +245,20 @@ impl<E: Env> ModelService<E> {
             let nightly = now.hour() == self.config.training_hour_utc && *trained_on != Some(now.date());
             let requested = self.retrain.lock().unwrap_or_else(PoisonError::into_inner).running;
             if !first && !nightly && !requested {
-                return Ok(Trained { tags: Training::NotDue, moderation: Training::NotDue });
+                return Ok(Trained {
+                    tags: Training::NotDue,
+                    moderation: Training::NotDue,
+                });
             }
             if !requested {
                 *trained_on = Some(now.date());
             }
         }
-        *self.retrain.lock().unwrap_or_else(PoisonError::into_inner) = RetrainStatus { running: true, started: Some(now), ..RetrainStatus::default() };
+        *self.retrain.lock().unwrap_or_else(PoisonError::into_inner) = RetrainStatus {
+            running: true,
+            started: Some(now),
+            ..RetrainStatus::default()
+        };
         let trained = self.train_all(now).await;
         let mut status = self.retrain.lock().unwrap_or_else(PoisonError::into_inner);
         status.running = false;
@@ -229,41 +275,88 @@ impl<E: Env> ModelService<E> {
         let moderation = self.train_moderation(now).await?;
         metrics::gauge!("fuzzle_tag_model_training_seconds").set(start.elapsed().as_secs_f64());
         metrics::counter!("fuzzle_tag_model_trainings_total", "result" => format!("{tags:?}")).increment(1);
-        metrics::counter!("fuzzle_moderation_model_trainings_total", "result" => format!("{moderation:?}")).increment(1);
+        metrics::counter!("fuzzle_moderation_model_trainings_total", "result" => format!("{moderation:?}"))
+            .increment(1);
         self.rescore_all().await?;
         self.score_moderation_all().await?;
         Ok(Trained { tags, moderation })
     }
 
-    async fn named_vectors(&self, collection: Collection, names: Vec<String>) -> Result<HashMap<String, Vec<f32>>, InternalError> {
+    async fn named_vectors(
+        &self,
+        collection: Collection,
+        names: Vec<String>,
+    ) -> Result<HashMap<String, Vec<f32>>, InternalError> {
         let mut vectors = HashMap::new();
         for chunk in names.chunks(VECTOR_BATCH) {
             let chunk = chunk.to_vec();
-            vectors.extend(self.edge.run(vec![], move |edge| edge.vectors(collection, &SIGLIP2_SO400M, &chunk)).await?);
+            vectors.extend(
+                self.edge
+                    .run(vec![], move |edge| edge.vectors(collection, &SIGLIP2_SO400M, &chunk))
+                    .await?,
+            );
         }
         Ok(vectors)
     }
 
     async fn train_moderation(&self, now: NaiveDateTime) -> Result<Training, InternalError> {
         let labels = self.database.moderation_labels().await?;
-        let bad = self.named_vectors(Collection::Banned, labels.iter().filter(|l| l.label == Label::Bad).map(|l| l.file.clone()).collect()).await?;
-        let live = self.named_vectors(Collection::Stickers, labels.iter().filter(|l| l.label != Label::Bad).map(|l| l.file.clone()).collect()).await?;
+        let bad = self
+            .named_vectors(
+                Collection::Banned,
+                labels
+                    .iter()
+                    .filter(|l| l.label == Label::Bad)
+                    .map(|l| l.file.clone())
+                    .collect(),
+            )
+            .await?;
+        let live = self
+            .named_vectors(
+                Collection::Stickers,
+                labels
+                    .iter()
+                    .filter(|l| l.label != Label::Bad)
+                    .map(|l| l.file.clone())
+                    .collect(),
+            )
+            .await?;
         let config = self.config.clone();
         let current = self.moderation_model();
-        let (candidate, current) = tokio::task::spawn_blocking(move || {
+        let (candidate, current) = env::blocking(move || {
             let files = labels
                 .iter()
-                .filter_map(|l| Some(ModerationFile { sets: &l.sets, vector: if l.label == Label::Bad { bad.get(&l.file)? } else { live.get(&l.file)? }, label: l.label }))
+                .filter_map(|l| {
+                    Some(ModerationFile {
+                        sets: &l.sets,
+                        vector: if l.label == Label::Bad {
+                            bad.get(&l.file)?
+                        } else {
+                            live.get(&l.file)?
+                        },
+                        label: l.label,
+                    })
+                })
                 .collect_vec();
-            let held_out = files.iter().filter(|file| moderation::is_held_out(file.sets, config.held_out_set_share)).collect_vec();
-            let targets = ModerationTargets { ban_precision: config.ban_precision, visible_recall: config.visible_ban_recall, hide_precision: config.hide_precision };
+            let held_out = files
+                .iter()
+                .filter(|file| moderation::is_held_out(file.sets, config.held_out_set_share))
+                .collect_vec();
+            let targets = ModerationTargets {
+                ban_precision: config.ban_precision,
+                visible_recall: config.visible_ban_recall,
+                hide_precision: config.hide_precision,
+            };
             let current = current.map(|model| model.evaluate(&held_out, targets));
-            let candidate = train_moderation_model(&files, config.held_out_set_share, config.classifier_hidden_size, targets, now);
+            let candidate =
+                train_moderation_model(&files, config.held_out_set_share, &config.training_options(), targets, now);
             (candidate, current)
         })
         .await
         .map_err(|e| anyhow::anyhow!(e))?;
-        let Some(candidate) = candidate else { return Ok(Training::NoData) };
+        let Some(candidate) = candidate else {
+            return Ok(Training::NoData);
+        };
         if let Some(current) = current
             && (worse(candidate.meta.auc, current.auc) || worse(candidate.meta.precision, current.precision))
         {
@@ -286,14 +379,23 @@ impl<E: Env> ModelService<E> {
     }
 
     pub fn moderation_thresholds(&self) -> (Option<f32>, Option<f32>) {
-        let Some(model) = self.moderation_model() else { return (None, None) };
+        let Some(model) = self.moderation_model() else {
+            return (None, None);
+        };
         (model.meta.ban.map(classifier::sigmoid), model.meta.visible.map(classifier::sigmoid))
     }
 
     async fn score_moderation_all(&self) -> Result<(), InternalError> {
-        let Some(model) = self.moderation_model() else { return Ok(()) };
+        let Some(model) = self.moderation_model() else {
+            return Ok(());
+        };
         for collection in [Collection::Stickers, Collection::Banned] {
-            let names = self.edge.run(Default::default(), move |edge| edge.names(collection, Some(&SIGLIP2_SO400M))).await?.into_iter().collect_vec();
+            let names = self
+                .edge
+                .run(Default::default(), move |edge| edge.names(collection, Some(&SIGLIP2_SO400M)))
+                .await?
+                .into_iter()
+                .collect_vec();
             for chunk in names.chunks(VECTOR_BATCH) {
                 let vectors = self.named_vectors(collection, chunk.to_vec()).await?;
                 let scores = vectors
@@ -314,14 +416,29 @@ impl<E: Env> ModelService<E> {
         let mut vectors: HashMap<String, Vec<f32>> = HashMap::new();
         for chunk in inputs.chunks(VECTOR_BATCH) {
             let files = chunk.iter().map(|input| input.file.clone()).collect_vec();
-            vectors.extend(self.edge.run(vec![], move |edge| edge.vectors(Collection::Stickers, &SIGLIP2_SO400M, &files)).await?);
+            vectors.extend(
+                self.edge
+                    .run(vec![], move |edge| edge.vectors(Collection::Stickers, &SIGLIP2_SO400M, &files))
+                    .await?,
+            );
         }
-        let (share, hidden, targets, current) = (self.config.held_out_set_share, self.config.classifier_hidden_size, self.targets(), self.tag_model());
-        let (candidate, current_maps, held_out, passing) = tokio::task::spawn_blocking(move || {
-            let files = inputs.iter().filter_map(|input| Some(TagFile { input, vector: vectors.get(&input.file)? })).collect_vec();
-            let held_out = files.iter().filter(|file| is_held_out(file.input, share)).map(|file| TagFile { input: file.input, vector: file.vector }).collect_vec();
-            let passing = files.iter().filter(|file| file.input.direct >= targets.min_yes_tags).count();
-            let candidate = train_tag_model(&files, share, hidden, targets, now);
+        let (share, options, targets, current) =
+            (self.config.held_out_set_share, self.config.training_options(), self.targets(), self.tag_model());
+        let (candidate, current_maps, held_out, passing) = env::blocking(move || {
+            let files = inputs
+                .iter()
+                .filter_map(|input| Some(TagFile { input, vector: vectors.get(&input.file)? }))
+                .collect_vec();
+            let held_out = files
+                .iter()
+                .filter(|file| is_held_out(file.input, share))
+                .map(|file| TagFile { input: file.input, vector: file.vector })
+                .collect_vec();
+            let passing = files
+                .iter()
+                .filter(|file| file.input.direct >= targets.min_yes_tags)
+                .count();
+            let candidate = train_tag_model(&files, share, &options, targets, now);
             let current_maps = current.map(|model| model.evaluate(&held_out, targets));
             (candidate, current_maps, held_out.len(), passing)
         })
@@ -329,9 +446,12 @@ impl<E: Env> ModelService<E> {
         .map_err(|e| anyhow::anyhow!(e))?;
         metrics::gauge!("fuzzle_tag_model_held_out_files").set(held_out as f64);
         metrics::gauge!("fuzzle_tag_model_files_with_negatives").set(passing as f64);
-        let Some(candidate) = candidate else { return Ok(Training::NoData) };
+        let Some(candidate) = candidate else {
+            return Ok(Training::NoData);
+        };
         if let Some(current) = current_maps
-            && (worse(candidate.meta.map_no_tags, current.map_no_tags) || worse(candidate.meta.map_full, current.map_full))
+            && (worse(candidate.meta.map_no_tags, current.map_no_tags)
+                || worse(candidate.meta.map_full, current.map_full))
         {
             tracing::warn!(new = ?(candidate.meta.map_no_tags, candidate.meta.map_full), current = ?(current.map_no_tags, current.map_full), "the new tag model failed the gate");
             return Ok(Training::Rejected);
@@ -341,25 +461,59 @@ impl<E: Env> ModelService<E> {
         Ok(Training::Accepted)
     }
 
-    pub async fn logits(&self, file: &StickerFileId) -> Result<Option<(Arc<TagModel>, TagInput, Vec<f32>)>, InternalError> {
+    pub async fn logits(
+        &self,
+        file: &StickerFileId,
+    ) -> Result<Option<(Arc<TagModel>, TagInput, Vec<f32>)>, InternalError> {
         let Some(model) = self.tag_model() else { return Ok(None) };
         let files = vec![file.to_string()];
-        let Some((_, vector)) = self.edge.run(vec![], { let files = files.clone(); move |edge| edge.vectors(Collection::Stickers, &SIGLIP2_SO400M, &files) }).await?.pop() else {
+        let Some((_, vector)) = self
+            .edge
+            .run(vec![], {
+                let files = files.clone();
+                move |edge| edge.vectors(Collection::Stickers, &SIGLIP2_SO400M, &files)
+            })
+            .await?
+            .pop()
+        else {
             return Ok(None);
         };
-        let Some(input) = self.database.tag_inputs(Some(files)).await?.pop() else { return Ok(None) };
+        let Some(input) = self.database.tag_inputs(Some(files)).await?.pop() else {
+            return Ok(None);
+        };
         let logits = model.logits(&vector, &input.tags, &input.emojis);
         Ok(Some((model, input, logits)))
     }
 
-    pub async fn suggestions(&self, file: &StickerFileId) -> Result<Option<(Vec<(String, f32)>, BTreeSet<String>)>, InternalError> {
-        let Some((model, input, logits)) = self.logits(file).await? else { return Ok(None) };
-        let top = model.meta.tags.iter().zip(&logits).filter(|(tag, _)| !input.tags.contains(*tag)).sorted_by(|a, b| b.1.total_cmp(a.1)).take(30);
-        Ok(Some((top.map(|(tag, logit)| (tag.clone(), classifier::sigmoid(*logit))).collect(), model.sure_no(&logits))))
+    pub async fn suggestions(
+        &self,
+        file: &StickerFileId,
+    ) -> Result<Option<(Vec<(String, f32)>, BTreeSet<String>)>, InternalError> {
+        let Some((model, input, logits)) = self.logits(file).await? else {
+            return Ok(None);
+        };
+        let top = model
+            .meta
+            .tags
+            .iter()
+            .zip(&logits)
+            .filter(|(tag, _)| !input.tags.contains(*tag))
+            .sorted_by(|a, b| b.1.total_cmp(a.1))
+            .take(30);
+        Ok(Some((
+            top.map(|(tag, logit)| (tag.clone(), classifier::sigmoid(*logit)))
+                .collect(),
+            model.sure_no(&logits),
+        )))
     }
 
     pub async fn rescore_all(&self) -> Result<(), InternalError> {
-        let mut files = self.edge.run(Default::default(), |edge| edge.names(Collection::Stickers, Some(&SIGLIP2_SO400M))).await?.into_iter().collect_vec();
+        let mut files = self
+            .edge
+            .run(Default::default(), |edge| edge.names(Collection::Stickers, Some(&SIGLIP2_SO400M)))
+            .await?
+            .into_iter()
+            .collect_vec();
         files.extend(self.database.files_with_model_votes().await?);
         files.sort_unstable();
         files.dedup();

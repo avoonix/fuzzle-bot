@@ -88,15 +88,32 @@ pub struct Message {
 impl Message {
     /// entities of the text and the caption with the text they cover
     pub fn entities(&self) -> impl Iterator<Item = (&MessageEntity, &str)> {
-        let text = self.text.iter().flat_map(|text| self.entities.iter().map(move |entity| (entity, text)));
-        let caption = self.caption.iter().flat_map(|text| self.caption_entities.iter().map(move |entity| (entity, text)));
-        text.chain(caption).filter_map(|(entity, text)| Some((entity, entity.text(text)?)))
+        let text = self
+            .text
+            .iter()
+            .flat_map(|text| self.entities.iter().map(move |entity| (entity, text)));
+        let caption = self
+            .caption
+            .iter()
+            .flat_map(|text| self.caption_entities.iter().map(move |entity| (entity, text)));
+        text.chain(caption)
+            .filter_map(|(entity, text)| Some((entity, entity.text(text)?)))
     }
 
     /// users the message names: sender, bot, new members, text mentions, forward and reply origins, and the same for the replied-to message
     pub fn mentioned_users(&self) -> Vec<&User> {
-        let mut users: Vec<&User> = self.from.iter().chain(&self.via_bot).chain(&self.new_chat_members).collect();
-        users.extend(self.entities.iter().chain(&self.caption_entities).filter_map(|entity| entity.user.as_ref()));
+        let mut users: Vec<&User> = self
+            .from
+            .iter()
+            .chain(&self.via_bot)
+            .chain(&self.new_chat_members)
+            .collect();
+        users.extend(
+            self.entities
+                .iter()
+                .chain(&self.caption_entities)
+                .filter_map(|entity| entity.user.as_ref()),
+        );
         users.extend(self.origins().filter_map(|origin| match origin {
             MessageOrigin::User { sender_user } => Some(sender_user),
             _ => None,
@@ -117,7 +134,9 @@ impl Message {
     }
 
     fn origins(&self) -> impl Iterator<Item = &MessageOrigin> {
-        self.forward_origin.iter().chain(self.external_reply.iter().map(|reply| &reply.origin))
+        self.forward_origin
+            .iter()
+            .chain(self.external_reply.iter().map(|reply| &reply.origin))
     }
 }
 
@@ -154,9 +173,15 @@ fn utf16_index(text: &str, units: usize) -> Option<usize> {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum MessageOrigin {
-    User { sender_user: User },
-    Chat { sender_chat: Chat },
-    Channel { chat: Chat },
+    User {
+        sender_user: User,
+    },
+    Chat {
+        sender_chat: Chat,
+    },
+    Channel {
+        chat: Chat,
+    },
     #[serde(other)]
     Other,
 }
@@ -229,7 +254,7 @@ mod tests {
             "text": "🦊 é t.me/addstickers/fox",
             "entities": [{"type": "url", "offset": 5, "length": 20}],
         }))
-        .unwrap();
+        .expect("valid message");
         let texts: Vec<&str> = message.entities().map(|(_, text)| text).collect();
         assert_eq!(texts, ["t.me/addstickers/fox"]);
     }

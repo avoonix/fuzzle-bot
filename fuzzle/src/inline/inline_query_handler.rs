@@ -1,46 +1,41 @@
-use telegram::UserId;
-use env::Env;
-use crate::background_tasks::{TagManagerService};
-use crate::bot::{
-    report_bot_error, report_internal_error, report_internal_error_result, BotError, InternalError,
-    UserError,
-};
-use crate::bot::{TelegramExt, RequestContext};
-use crate::database::{self, min_max, DialogState, ReportReason, User};
-use crate::database::{Database, Sticker, StickerSet};
+use crate::background_tasks::TagManagerService;
+use crate::bot::RequestContext;
+use crate::bot::{BotError, UserError, report_bot_error, report_internal_error_result};
+use crate::database::{self, DialogState, ReportReason, User, min_max};
+use crate::database::{Database, Sticker};
 use crate::fmetrics::TracedMessage;
 use crate::inline::{InlineQueryData, SetOperation};
-use crate::message::{Keyboard, StartParameter};
-use crate::services::{EdgeService, Services};
+use crate::message::StartParameter;
+use crate::services::EdgeService;
 use crate::sticker::{
-    find_with_text_embedding,
-    resolve_file_hashes_to_sticker_ids_and_clean_up_unreferenced_files, Match,
+    Match, find_with_text_embedding, resolve_file_hashes_to_sticker_ids_and_clean_up_unreferenced_files,
 };
 use crate::text::{Markdown, Text, escape};
-use crate::util::{Emoji, Required, StickerFileId, StickerId, StickerSetId, create_sticker_set_id, create_tag_id, format_relative_time};
-use chrono::DateTime;
+use crate::util::{Emoji, Required, StickerFileId, StickerId, StickerSetId, create_tag_id};
+use env::{Clock as _, Env, Rng as _};
 use itertools::Itertools;
 use num_traits::ToPrimitive;
-use rand::RngExt;
 use std::convert::TryFrom;
 use std::future::IntoFuture;
 use std::sync::Arc;
-use telegram::{InlineQueryResult, InlineQueryResultArticle};
 use telegram::InlineQuery;
-use tracing::{warn, Instrument};
+use telegram::UserId;
+use telegram::{InlineQueryResult, InlineQueryResultArticle};
+use tracing::{Instrument, warn};
 use url::Url;
 
+use super::TagKind;
 use super::pagination::QueryPage;
 use super::result_id::InlineQueryResultId;
-use super::TagKind;
 
 // TODO: seems like switch_pm_text can not be updated dynamically (eg to abuse it and show the number of results, resolved tags, etc) -> find other way to show that info
 
 const INLINE_QUERY_LIMIT: usize = 50;
 const THUMBNAIL_SIZE: u32 = 200;
 
-#[tracing::instrument(skip(set))]
+#[tracing::instrument(skip(rng, set))]
 fn create_query_set(
+    rng: &impl env::Rng,
     set: &database::StickerSet,
     info: Option<String>,
     thumb_url: String,
@@ -50,9 +45,8 @@ fn create_query_set(
 
     let content = Text::get_set_article_link(&set.id, &set_title);
 
-    let mut rng = rand::rng();
     let mut article = InlineQueryResultArticle::new(
-        InlineQueryResultId::Other(rng.random::<u32>().to_string()).to_string(),
+        InlineQueryResultId::Other(rng.next_u64().to_string()).to_string(),
         set_title,
         content,
     )
@@ -60,8 +54,7 @@ fn create_query_set(
     // let thumbnail_url =
     // format!("https://placehold.co/{THUMBNAIL_SIZE}/007f0e/black.png?text={thumb}");
     let thumbnail_url = Url::parse(&thumb_url)?;
-    article = article
-        .thumbnail(thumbnail_url, THUMBNAIL_SIZE);
+    article = article.thumbnail(thumbnail_url, THUMBNAIL_SIZE);
 
     Ok(article.into())
 }
@@ -77,40 +70,25 @@ fn create_query_article(
     let color = category.to_color_name();
     let name = category.to_human_name();
     // TODO: do not rely on this service for images (base64 does not work)
-    let thumbnail_url =
-        format!("https://placehold.co/{THUMBNAIL_SIZE}/{color}/black.png?text={name}");
+    let thumbnail_url = format!("https://placehold.co/{THUMBNAIL_SIZE}/{color}/black.png?text={name}");
     let thumbnail_url = Url::parse(&thumbnail_url)?;
 
     let content = escape(command_str);
 
-    Ok(InlineQueryResultArticle::new(
-        InlineQueryResultId::Tag(tag.to_string()).to_string(),
-        tag,
-        content,
-    )
-    .thumbnail(thumbnail_url, THUMBNAIL_SIZE)
-    .description(description)
-    .into())
+    Ok(InlineQueryResultArticle::new(InlineQueryResultId::Tag(tag.to_string()).to_string(), tag, content)
+        .thumbnail(thumbnail_url, THUMBNAIL_SIZE)
+        .description(description)
+        .into())
 }
 
-fn treat_missing_tags_as_errors(
-    closest_tags: Vec<(String, Option<String>)>,
-) -> Result<Vec<String>, UserError> {
+fn treat_missing_tags_as_errors(closest_tags: Vec<(String, Option<String>)>) -> Result<Vec<String>, UserError> {
     let missing = closest_tags
         .iter()
-        .filter_map(|(input, output)| {
-            if output.is_none() {
-                Some(input.clone())
-            } else {
-                None
-            }
-        })
+        .filter(|&(_, output)| output.is_none())
+        .map(|(input, _)| input.clone())
         .collect_vec();
     if missing.is_empty() {
-        Ok(closest_tags
-            .into_iter()
-            .filter_map(|(_, output)| output)
-            .collect_vec())
+        Ok(closest_tags.into_iter().filter_map(|(_, output)| output).collect_vec())
     } else {
         Err(UserError::TagsNotFound(missing))
     }
@@ -121,7 +99,7 @@ pub async fn get_last_input_match_list_and_other_input_closest_matches(
     tag_manager: TagManagerService,
 ) -> Result<(Vec<String>, Vec<String>), BotError> {
     if tags.is_empty() {
-        return Ok((vec![], tag_manager.find_tags(&vec![]).await?));
+        return Ok((vec![], tag_manager.find_tags(&[]).await?));
     }
     let last_input = tags.last().cloned().unwrap_or_default();
     let other_len = tags.len() - 1;
@@ -130,8 +108,7 @@ pub async fn get_last_input_match_list_and_other_input_closest_matches(
         .take(other_len)
         .map(|parts| parts.join("_"))
         .collect_vec();
-    let other_input =
-        treat_missing_tags_as_errors(tag_manager.closest_matching_tags(&other_input).await?)?;
+    let other_input = treat_missing_tags_as_errors(tag_manager.closest_matching_tags(&other_input).await?)?;
 
     let suggested_tags = tag_manager.find_tags(&last_input).await?;
 
@@ -148,11 +125,8 @@ async fn search_tags_for_sticker_set<E: Env>(
     request_context: RequestContext<E>,
 ) -> Result<(), BotError> {
     // TODO: suggested tags for untag operation should only contain tags that the set contains
-    let (other_tags, suggested_tags) = get_last_input_match_list_and_other_input_closest_matches(
-        tags,
-        request_context.tag_manager.clone(),
-    )
-    .await?;
+    let (other_tags, suggested_tags) =
+        get_last_input_match_list_and_other_input_closest_matches(tags, request_context.tag_manager.clone()).await?;
     // TODO: if tags empty -> recommend tags from emojis/set name + fetch set
     let results = suggested_tags
         .into_iter()
@@ -170,12 +144,7 @@ async fn search_tags_for_sticker_set<E: Env>(
                     format!("❗all stickers in set❗ remove {all_tags_list}"),
                 ),
             };
-            create_query_article(
-                request_context.tag_manager.clone(),
-                &tag,
-                &command,
-                &description,
-            )
+            create_query_article(request_context.tag_manager.clone(), &tag, &command, &description)
         })
         .collect::<Result<Vec<_>, _>>()?;
     // .collect::<Result<Vec<_>, _>>()?;
@@ -189,11 +158,7 @@ async fn search_tags_for_sticker_set<E: Env>(
     Ok(())
 }
 
-fn require_some_results(
-    name: &str,
-    offset: QueryPage,
-    current_result_count: usize,
-) -> Result<(), UserError> {
+fn require_some_results(name: &str, offset: QueryPage, current_result_count: usize) -> Result<(), UserError> {
     if offset.is_first_page() && current_result_count == 0 {
         Err(UserError::ListHasZeroResults(name.to_string()))
     } else {
@@ -209,23 +174,23 @@ async fn search_tags_for_sticker<E: Env>(
     q: InlineQuery,
     request_context: RequestContext<E>,
 ) -> Result<(), BotError> {
+    let sticker = request_context
+        .database
+        .get_sticker_by_id(&unique_id)
+        .await?
+        .required()?;
     let sticker_tags = request_context
         .database
-        .get_sticker_tags(&unique_id)
+        .get_sticker_tags_by_file_id(&sticker.sticker_file_id)
         .await?;
     // TODO: change query
 
     // TODO: if tags empty -> recommend tags
 
-    let (other_tags, suggested_tags) = get_last_input_match_list_and_other_input_closest_matches(
-        tags,
-        request_context.tag_manager.clone(),
-    )
-    .await?;
+    let (other_tags, suggested_tags) =
+        get_last_input_match_list_and_other_input_closest_matches(tags, request_context.tag_manager.clone()).await?;
 
-    let suggested_tags = suggested_tags
-        .into_iter()
-        .filter(|tag| !sticker_tags.contains(tag));
+    let suggested_tags = suggested_tags.into_iter().filter(|tag| !sticker_tags.contains(tag));
     let results = suggested_tags
         .into_iter()
         .skip(current_offset.skip())
@@ -279,10 +244,11 @@ pub async fn query_stickers<E: Env>(
 
     let stickers = if query_empty && similar_to.is_none() {
         let stickers = database
-            .get_recently_used_stickers(user.id, limit as i64, offset as i64)
+            .get_recently_used_stickers(user.id, i64::try_from(limit)?, i64::try_from(offset)?)
             .await?;
         if stickers.is_empty() {
-            edge.find_stickers(vec![], user.blacklist.clone().into_inner(), vec![], limit, offset, order).await?
+            edge.find_stickers(vec![], user.blacklist.clone().into_inner(), vec![], limit, offset, order)
+                .await?
         } else {
             stickers
         }
@@ -295,19 +261,10 @@ pub async fn query_stickers<E: Env>(
             .collect(); // TODO: this should probably be done during parsing
         let (tags, query_blacklist) = (
             treat_missing_tags_as_errors(tag_manager.closest_matching_tags(&tags).await?)?,
-            treat_missing_tags_as_errors(
-                tag_manager.closest_matching_tags(&query_blacklist).await?,
-            )?,
+            treat_missing_tags_as_errors(tag_manager.closest_matching_tags(&query_blacklist).await?)?,
         );
 
-        let tags_empty = tags.is_empty();
-
-        let blacklist = user
-            .blacklist
-            .iter()
-            .cloned()
-            .chain(query_blacklist)
-            .collect_vec();
+        let blacklist = user.blacklist.iter().cloned().chain(query_blacklist).collect_vec();
 
         // let empty_result_message = if query_empty {
         //     "Tip: try \"hug\"".to_string()
@@ -319,7 +276,10 @@ pub async fn query_stickers<E: Env>(
 
         // TODO: if tags are empty -> show the user's recently used or favorited (if implemented alread) stickers
         match similar_to {
-            Some(file_id) => edge.find_similar(file_id, tags, blacklist, emoji, limit, offset).await?.ok_or(UserError::TryAgainLater)?,
+            Some(file_id) => edge
+                .find_similar(file_id, tags, blacklist, emoji, limit, offset)
+                .await?
+                .ok_or(UserError::TryAgainLater)?,
             None => edge.find_stickers(tags, blacklist, emoji, limit, offset, order).await?,
         }
     };
@@ -327,28 +287,29 @@ pub async fn query_stickers<E: Env>(
     Ok(stickers)
 }
 
-#[tracing::instrument(skip(query, q, request_context))]
+#[tracing::instrument(skip(q, request_context))]
 async fn handle_similar_sticker_query<E: Env>(
     current_offset: QueryPage,
-    query: InlineQueryData,
     sticker_unique_id: StickerId,
     q: InlineQuery,
     request_context: RequestContext<E>,
 ) -> Result<(), BotError> {
     // TODO: cache?
     // TODO: blacklist?
-    let (result, original_len) = request_context.services.similarity.find_similar_stickers(
-        sticker_unique_id,
-        current_offset.page_size() as u64,
-        current_offset.skip() as u64,
-    )
-    .await?;
+    let (result, original_len) = request_context
+        .services
+        .similarity
+        .find_similar_stickers(sticker_unique_id, current_offset.page_size() as u64, current_offset.skip() as u64)
+        .await?;
     let stickers = request_context.services.similarity.matches_to_stickers(result).await?;
 
     let sticker_result = stickers
         .into_iter()
         .map(|(sticker, _)| {
-            InlineQueryResult::sticker(InlineQueryResultId::Sticker(sticker.id).to_string(), sticker.telegram_file_identifier)
+            InlineQueryResult::sticker(
+                InlineQueryResultId::Sticker(sticker.id).to_string(),
+                sticker.telegram_file_identifier,
+            )
         })
         .collect_vec();
 
@@ -387,12 +348,13 @@ async fn search_stickers<E: Env>(
     )
     .await?;
 
-    let result_empty = stickers.is_empty();
-
     let sticker_result = stickers
         .into_iter()
         .map(|sticker| {
-            InlineQueryResult::sticker(InlineQueryResultId::Sticker(sticker.id).to_string(), sticker.telegram_file_identifier)
+            InlineQueryResult::sticker(
+                InlineQueryResultId::Sticker(sticker.id).to_string(),
+                sticker.telegram_file_identifier,
+            )
         })
         .collect_vec();
 
@@ -421,9 +383,7 @@ async fn search_tags_for_blacklist<E: Env>(
 ) -> Result<(), BotError> {
     let blacklist = &request_context.user.blacklist;
     let suggested_tags = request_context.tag_manager.find_tags(&tags).await?;
-    let suggested_tags = suggested_tags
-        .into_iter()
-        .filter(|tag| !blacklist.contains(tag));
+    let suggested_tags = suggested_tags.into_iter().filter(|tag| !blacklist.contains(tag));
     let results = suggested_tags
         .into_iter()
         .skip(current_offset.skip())
@@ -457,11 +417,8 @@ async fn handle_continuous_tag_query<E: Env>(
     q: InlineQuery,
     request_context: RequestContext<E>,
 ) -> Result<(), BotError> {
-    let (other_tags, suggested_tags) = get_last_input_match_list_and_other_input_closest_matches(
-        tags,
-        request_context.tag_manager.clone(),
-    )
-    .await?;
+    let (other_tags, suggested_tags) =
+        get_last_input_match_list_and_other_input_closest_matches(tags, request_context.tag_manager.clone()).await?;
     let results = suggested_tags
         .into_iter()
         .skip(current_offset.skip())
@@ -469,21 +426,12 @@ async fn handle_continuous_tag_query<E: Env>(
         .map(|tag| {
             let all_tags_list = other_tags.iter().chain(std::iter::once(&tag)).join(",");
             let (command, description) = match operation {
-                SetOperation::Tag => (
-                    format!("/tagcontinuous {all_tags_list}"),
-                    format!("Add tags: {all_tags_list}"),
-                ),
-                SetOperation::Untag => (
-                    format!("/untagcontinuous {all_tags_list}"),
-                    format!("Remove tags: {all_tags_list}"),
-                ),
+                SetOperation::Tag => (format!("/tagcontinuous {all_tags_list}"), format!("Add tags: {all_tags_list}")),
+                SetOperation::Untag => {
+                    (format!("/untagcontinuous {all_tags_list}"), format!("Remove tags: {all_tags_list}"))
+                }
             };
-            create_query_article(
-                request_context.tag_manager.clone(),
-                &tag,
-                &command,
-                &description,
-            )
+            create_query_article(request_context.tag_manager.clone(), &tag, &command, &description)
         })
         .collect::<Result<Vec<_>, _>>()?;
 
@@ -499,12 +447,9 @@ async fn handle_continuous_tag_query<E: Env>(
 }
 
 #[tracing::instrument(skip(request_context))]
-pub async fn inline_query_handler_wrapper<E: Env>(
-    q: InlineQuery,
-    request_context: TracedMessage<RequestContext<E>>,
-) -> Result<(), ()> {
+pub async fn inline_query_handler_wrapper<E: Env>(q: InlineQuery, request_context: TracedMessage<RequestContext<E>>) {
     let span = tracing::info_span!(
-        parent: &request_context.span, 
+        parent: &request_context.span,
         "inline_query_handler",
     );
     async move {
@@ -515,8 +460,9 @@ pub async fn inline_query_handler_wrapper<E: Env>(
                 report_internal_error_result(show_error(q, request_context.message, error).await);
             }
         }
-        Ok(())
-    }.instrument(span).await
+    }
+    .instrument(span)
+    .await
 }
 
 #[tracing::instrument(skip(request_context, q), err(Debug))]
@@ -527,23 +473,16 @@ pub async fn show_error<E: Env>(
 ) -> Result<(), BotError> {
     let error = error.end_user_error();
     let thumbnail_url = match error.1 {
-        crate::bot::UserErrorSeverity::Error => Url::parse(&format!(
-            "https://fuzzle-bot.avoonix.com/assets/fuzzle_error.png"
-        ))?,
-        crate::bot::UserErrorSeverity::Info => Url::parse(&format!(
-            "https://fuzzle-bot.avoonix.com/assets/fuzzle_info.png"
-        ))?,
+        crate::bot::UserErrorSeverity::Error => Url::parse("https://fuzzle-bot.avoonix.com/assets/fuzzle_error.png")?,
+        crate::bot::UserErrorSeverity::Info => Url::parse("https://fuzzle-bot.avoonix.com/assets/fuzzle_info.png")?,
     };
 
     let content = Markdown::escaped(&error.0);
 
-    let error_message = InlineQueryResultArticle::new(
-        InlineQueryResultId::Other("error".to_string()).to_string(),
-        &error.0,
-        content,
-    )
-    .thumbnail(thumbnail_url, THUMBNAIL_SIZE)
-    .into();
+    let error_message =
+        InlineQueryResultArticle::new(InlineQueryResultId::Other("error".to_string()).to_string(), &error.0, content)
+            .thumbnail(thumbnail_url, THUMBNAIL_SIZE)
+            .into();
 
     request_context
         .telegram
@@ -557,30 +496,14 @@ pub async fn show_error<E: Env>(
 }
 
 #[tracing::instrument(skip(request_context, q), err(Debug))]
-pub async fn inline_query_handler<E: Env>(
-    q: InlineQuery,
-    request_context: RequestContext<E>,
-) -> Result<(), BotError> {
-    let in_bot_chat = q.chat_type.as_deref().is_none_or(|chat_type| chat_type == "sender");
-
+pub async fn inline_query_handler<E: Env>(q: InlineQuery, request_context: RequestContext<E>) -> Result<(), BotError> {
     let query = InlineQueryData::try_from(q.query.clone())?;
 
-    let current_offset = QueryPage::from_query_offset(&q.offset, INLINE_QUERY_LIMIT)?;
+    let current_offset =
+        QueryPage::from_query_offset(&q.offset, INLINE_QUERY_LIMIT, request_context.telegram.env().rng())?;
     match query.clone() {
-        InlineQueryData::SearchTagsForStickerSet {
-            set_name,
-            operation,
-            tags,
-        } => {
-            search_tags_for_sticker_set(
-                current_offset,
-                tags,
-                operation,
-                set_name,
-                q,
-                request_context,
-            )
-            .await
+        InlineQueryData::SearchTagsForStickerSet { set_name, operation, tags } => {
+            search_tags_for_sticker_set(current_offset, tags, operation, set_name, q, request_context).await
         }
         InlineQueryData::SearchTagsForSticker { unique_id, tags } => {
             search_tags_for_sticker(current_offset, tags, unique_id, q, request_context).await
@@ -589,8 +512,18 @@ pub async fn inline_query_handler<E: Env>(
             search_stickers(current_offset, tags, emoji, None, q, request_context).await
         }
         InlineQueryData::SearchSimilarStickers { unique_id, tags, emoji } => {
-            let file_id = request_context.database.get_sticker_by_id(&unique_id).await?.ok_or(UserError::NoSuitableStickerFound)?.sticker_file_id;
-            if !request_context.services.import.has_similarity_vector_or_queue(&file_id, request_context.user.id).await? {
+            let file_id = request_context
+                .database
+                .get_sticker_by_id(&unique_id)
+                .await?
+                .ok_or(UserError::NoSuitableStickerFound)?
+                .sticker_file_id;
+            if !request_context
+                .services
+                .import
+                .has_similarity_vector_or_queue(&file_id, request_context.user.id)
+                .await?
+            {
                 return Err(UserError::VectorNotFound.into());
             }
             search_stickers(current_offset, tags, emoji, Some(file_id), q, request_context).await
@@ -601,18 +534,9 @@ pub async fn inline_query_handler<E: Env>(
         InlineQueryData::SearchTagsForContinuousTagMode { operation, tags } => {
             handle_continuous_tag_query(current_offset, tags, operation, q, request_context).await
         }
-        InlineQueryData::TagCreatorTagId { tag_id, kind } => {
-            handle_tag_creator(q, request_context, tag_id, kind).await
-        }
+        InlineQueryData::TagCreatorTagId { tag_id, kind } => handle_tag_creator(q, request_context, tag_id, kind).await,
         InlineQueryData::ListSimilarStickers { unique_id } => {
-            handle_similar_sticker_query(
-                current_offset,
-                query,
-                unique_id,
-                q,
-                request_context,
-            )
-            .await
+            handle_similar_sticker_query(current_offset, unique_id, q, request_context).await
         }
         InlineQueryData::SearchByEmbedding { query } => {
             handle_embedding_query(current_offset, query, q, request_context).await
@@ -620,9 +544,7 @@ pub async fn inline_query_handler<E: Env>(
         InlineQueryData::ListMostDuplicatedStickers => {
             handle_most_duplicated_stickers(current_offset, q, request_context).await
         }
-        InlineQueryData::ListMostUsedEmojis => {
-            handle_most_used_emojis(current_offset, q, request_context).await
-        }
+        InlineQueryData::ListMostUsedEmojis => handle_most_used_emojis(current_offset, q, request_context).await,
         InlineQueryData::TopOwners => handle_top_owners(current_offset, q, request_context).await,
         InlineQueryData::ListRecommendationModeRecommendations => {
             get_recommended_stickers_in_recommender_mode(current_offset, q, request_context).await
@@ -642,13 +564,10 @@ pub async fn inline_query_handler<E: Env>(
         InlineQueryData::ListAllTagsFromSet { sticker_id } => {
             handle_all_set_tags(current_offset, sticker_id, q, request_context).await
         }
-        InlineQueryData::AddToUserSet {
-            sticker_id,
-            set_title,
-        } => handle_user_sets(current_offset, sticker_id, set_title, q, request_context).await,
-        InlineQueryData::ReportSet { set_id } => {
-            handle_report(current_offset, set_id, q, request_context).await
+        InlineQueryData::AddToUserSet { sticker_id, set_title } => {
+            handle_user_sets(current_offset, sticker_id, set_title, q, request_context).await
         }
+        InlineQueryData::ReportSet { set_id } => handle_report(current_offset, set_id, q, request_context).await,
         InlineQueryData::ListAllSets => list_all_sets(current_offset, q, request_context).await,
     }
 }
@@ -665,10 +584,7 @@ async fn handle_sticker_contained_query<E: Env>(
         .get_sticker_file_by_sticker_id(&sticker_id)
         .await?
         .required()?;
-    let sets = request_context
-        .database
-        .get_sets_containing_file(&file.id)
-        .await?;
+    let sets = request_context.database.get_sets_containing_file(&file.id).await?;
 
     let results = sets
         .into_iter()
@@ -676,12 +592,10 @@ async fn handle_sticker_contained_query<E: Env>(
         .take(current_offset.page_size())
         .map(|set| {
             create_query_set(
+                request_context.telegram.env().rng(),
                 &set,
                 None,
-                format!(
-                    "https://fuzzle-bot.avoonix.com/thumbnails/sticker-set/{}/image.png",
-                    &set.id
-                ),
+                format!("https://fuzzle-bot.avoonix.com/thumbnails/sticker-set/{}/image.png", set.id),
             )
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -709,10 +623,7 @@ async fn handle_all_set_tags<E: Env>(
         .get_sticker_set_by_sticker_id(&sticker_id)
         .await?
         .required()?;
-    let tags = request_context
-        .database
-        .get_all_sticker_set_tag_counts(&set.id)
-        .await?;
+    let tags = request_context.database.get_all_sticker_set_tag_counts(&set.id).await?;
 
     let r = tags
         .into_iter()
@@ -757,10 +668,7 @@ async fn handle_overlapping_sets<E: Env>(
         .await?
         .len()
         .max(1); // TODO: separate query would probably be more efficient
-    let sets = request_context
-        .database
-        .get_overlapping_sets(&main_set.id)
-        .await?;
+    let sets = request_context.database.get_overlapping_sets(&main_set.id).await?;
 
     let results = sets
         .into_iter()
@@ -775,11 +683,12 @@ async fn handle_overlapping_sets<E: Env>(
             .await?
             .required()?;
         r.push(create_query_set(
+            request_context.telegram.env().rng(),
             &s,
             {
                 let p = {
-                    let percentage =
-                        (((count as f32 / set_sticker_count as f32) * 100.0).round() as i64);
+                    #[expect(clippy::cast_possible_truncation)]
+                    let percentage = ((count as f32 / set_sticker_count as f32) * 100.0).round() as i64;
                     format!("{percentage}%")
                 };
                 Some(if count == 1 {
@@ -789,9 +698,9 @@ async fn handle_overlapping_sets<E: Env>(
                 })
             },
             {
-            let (smaller, bigger) = min_max(&set_id, &main_set.id);
-            format!( "https://fuzzle-bot.avoonix.com/thumbnails/compare-sticker-sets/{smaller}/{bigger}/image.png")
-            }
+                let (smaller, bigger) = min_max(&set_id, &main_set.id);
+                format!("https://fuzzle-bot.avoonix.com/thumbnails/compare-sticker-sets/{smaller}/{bigger}/image.png")
+            },
         )?);
     }
 
@@ -827,19 +736,17 @@ async fn handle_embedding_query<E: Env>(
 
     let mut stickers = Vec::new();
     for Match { sticker_id, .. } in matches {
-        stickers.push(
-            request_context
-                .database
-                .get_sticker_by_id(&sticker_id)
-                .await?,
-        ); // TODO: single query?
+        stickers.push(request_context.database.get_sticker_by_id(&sticker_id).await?); // TODO: single query?
     }
 
     let sticker_result = stickers
         .into_iter()
         .flatten()
         .map(|sticker| {
-            InlineQueryResult::sticker(InlineQueryResultId::Sticker(sticker.id).to_string(), sticker.telegram_file_identifier)
+            InlineQueryResult::sticker(
+                InlineQueryResultId::Sticker(sticker.id).to_string(),
+                sticker.telegram_file_identifier,
+            )
         })
         .collect_vec();
 
@@ -863,10 +770,7 @@ async fn handle_most_used_emojis<E: Env>(
 ) -> Result<(), BotError> {
     let emojis = request_context
         .database
-        .get_most_used_emojis(
-            current_offset.page_size() as i64,
-            current_offset.skip() as i64,
-        )
+        .get_most_used_emojis(i64::try_from(current_offset.page_size())?, i64::try_from(current_offset.skip())?)
         .await?;
 
     let articles = emojis
@@ -874,8 +778,7 @@ async fn handle_most_used_emojis<E: Env>(
         .enumerate()
         .map(|(index, (emoji, count))| {
             let rank = index + current_offset.skip() + 1;
-            let thumbnail_url =
-                format!("https://placehold.co/{THUMBNAIL_SIZE}/007f0e/black.png?text={rank}");
+            let thumbnail_url = format!("https://placehold.co/{THUMBNAIL_SIZE}/007f0e/black.png?text={rank}");
             let thumbnail_url = Url::parse(&thumbnail_url)?;
             let description = emoji.name().unwrap_or_default();
             Ok::<InlineQueryResult, BotError>(
@@ -911,16 +814,16 @@ async fn handle_most_duplicated_stickers<E: Env>(
 ) -> Result<(), BotError> {
     let stickers = request_context
         .database
-        .get_most_duplicated_stickers(
-            current_offset.page_size() as i64,
-            current_offset.skip() as i64,
-        )
+        .get_most_duplicated_stickers(i64::try_from(current_offset.page_size())?, i64::try_from(current_offset.skip())?)
         .await?;
 
     let sticker_result = stickers
         .into_iter()
         .map(|sticker| {
-            InlineQueryResult::sticker(InlineQueryResultId::Sticker(sticker.id).to_string(), sticker.telegram_file_identifier)
+            InlineQueryResult::sticker(
+                InlineQueryResultId::Sticker(sticker.id).to_string(),
+                sticker.telegram_file_identifier,
+            )
         })
         .collect_vec();
 
@@ -946,17 +849,16 @@ async fn get_recommended_stickers_in_recommender_mode<E: Env>(
         DialogState::Normal | DialogState::ContinuousTag { .. } => {
             return Err(UserError::InvalidMode.into());
         }
-        DialogState::StickerRecommender {
-            negative_sticker_id,
-            positive_sticker_id,
-        } => (positive_sticker_id, negative_sticker_id),
-        DialogState::TagCreator(tag_creator) => (vec![], vec![]), // TODO: use the example_sticker_id as positive, and don't have any negatives
+        DialogState::StickerRecommender { negative_sticker_id, positive_sticker_id } => {
+            (positive_sticker_id, negative_sticker_id)
+        }
+        DialogState::TagCreator(_) => (vec![], vec![]), // TODO: use the example_sticker_id as positive, and don't have any negatives
     };
     let positive_file_ids = request_context
         .database
         .get_sticker_file_ids_by_sticker_id(&positive_sticker_id)
         .await?;
-    let mut negative_file_ids = request_context
+    let negative_file_ids = request_context
         .database
         .get_sticker_file_ids_by_sticker_id(&negative_sticker_id)
         .await?;
@@ -991,7 +893,10 @@ async fn get_recommended_stickers_in_recommender_mode<E: Env>(
     let sticker_result = stickers
         .into_iter()
         .map(|sticker| {
-            InlineQueryResult::sticker(InlineQueryResultId::Sticker(sticker.id).to_string(), sticker.telegram_file_identifier)
+            InlineQueryResult::sticker(
+                InlineQueryResultId::Sticker(sticker.id).to_string(),
+                sticker.telegram_file_identifier,
+            )
         })
         .collect_vec();
 
@@ -1014,23 +919,18 @@ pub async fn handle_tag_creator<E: Env>(
     tag_id: String,
     kind: TagKind,
 ) -> Result<(), BotError> {
-    let thumbnail_url = format!("https://fuzzle-bot.avoonix.com/assets/fuzzle_happy.png");
+    let thumbnail_url = "https://fuzzle-bot.avoonix.com/assets/fuzzle_happy.png".to_string();
     let thumbnail_url = Url::parse(&thumbnail_url)?;
 
     let tag_id = create_tag_id(&tag_id);
 
     let content = Markdown::escaped(format!("/settag {} {tag_id}", kind.to_u8().unwrap_or_default()));
 
-    let most_similar_tag = request_context
-        .tag_manager
-        .closest_matching_tag(&tag_id)
-        .await?;
+    let most_similar_tag = request_context.tag_manager.closest_matching_tag(&tag_id).await?;
     let existing_tag = request_context.database.get_tag_by_id(&tag_id).await?;
-    if let Some(tag) = existing_tag {
-        return Err(
-            UserError::AlreadyExists("tag".to_string()) // TODO: enable users to edit already existing tags
-                .into(),
-        );
+    if existing_tag.is_some() {
+        return Err(UserError::AlreadyExists("tag".to_string()) // TODO: enable users to edit already existing tags
+            .into());
     }
 
     let tag_creator_message = InlineQueryResultArticle::new(
@@ -1048,13 +948,11 @@ pub async fn handle_tag_creator<E: Env>(
     let mut articles = vec![tag_creator_message];
 
     if let Some(most_similar_tag) = most_similar_tag {
-        let url = Url::parse(&format!(
-            "https://fuzzle-bot.avoonix.com/assets/fuzzle_info.png"
-        ))?;
+        let url = Url::parse("https://fuzzle-bot.avoonix.com/assets/fuzzle_info.png")?;
 
         let info_message = InlineQueryResultArticle::new(
             InlineQueryResultId::Other("tagcreatorinfo".to_string()).to_string(),
-            format!("Similar tag already exists"),
+            "Similar tag already exists".to_string(),
             content,
         )
         .description(most_similar_tag)
@@ -1084,10 +982,7 @@ async fn handle_user_sets<E: Env>(
 ) -> Result<(), BotError> {
     let sets = request_context
         .database
-        .get_owned_sticker_sets_by_bot(
-            &request_context.config.telegram_bot_username,
-            request_context.user.id,
-        )
+        .get_owned_sticker_sets_by_bot(&request_context.config.telegram_bot_username, request_context.user.id)
         .await?;
     let sticker_file = request_context
         .database
@@ -1104,17 +999,14 @@ async fn handle_user_sets<E: Env>(
                 || set
                     .title
                     .as_ref()
-                    .map_or(false, |title| title.to_lowercase().contains(filter_term))
+                    .is_some_and(|title| title.to_lowercase().contains(filter_term))
         })
         .take(49);
 
     let mut articles = vec![];
     for set in sets {
         // TODO: use futuresunordered
-        let url = format!(
-            "https://fuzzle-bot.avoonix.com/thumbnails/sticker-set/{}/image.png",
-            &set.id
-        );
+        let url = format!("https://fuzzle-bot.avoonix.com/thumbnails/sticker-set/{}/image.png", set.id);
         let set_title = set.title_or_id();
 
         let sticker_in_set = request_context
@@ -1122,17 +1014,15 @@ async fn handle_user_sets<E: Env>(
             .sticker_set_contains_file(&set.id, &sticker_file.id)
             .await?;
 
-        let content = Markdown::escaped(
-            if let Some(ref sticker_id) = sticker_in_set {
-                format!("/removesticker {} {}", &set.id, &sticker_id)
-            } else {
-                format!("/addsticker {} {}", &set.id, &sticker_id)
-            },
-        );
+        let content = Markdown::escaped(if let Some(ref sticker_id) = sticker_in_set {
+            format!("/removesticker {} {}", set.id, sticker_id)
+        } else {
+            format!("/addsticker {} {}", set.id, sticker_id)
+        });
 
-        let mut rng = rand::rng();
+        let rng = request_context.telegram.env().rng();
         let mut article = InlineQueryResultArticle::new(
-            InlineQueryResultId::Other(rng.random::<u32>().to_string()).to_string(),
+            InlineQueryResultId::Other(rng.next_u64().to_string()).to_string(),
             set_title,
             content,
         )
@@ -1142,21 +1032,14 @@ async fn handle_user_sets<E: Env>(
             "✅ Add to this set"
         });
         let thumbnail_url = Url::parse(&url)?;
-        article = article
-            .thumbnail(thumbnail_url, THUMBNAIL_SIZE);
+        article = article.thumbnail(thumbnail_url, THUMBNAIL_SIZE);
 
         articles.push(article.into());
     }
 
     let set_title_with_fallback = set_title.clone().unwrap_or_else(|| "Stickers".to_string());
-    let set_id = create_sticker_set_id(
-        &set_title_with_fallback,
-        &request_context.config.telegram_bot_username,
-    );
 
-    let url = Url::parse(&format!(
-        "https://fuzzle-bot.avoonix.com/assets/fuzzle_happy.png"
-    ))?;
+    let url = Url::parse("https://fuzzle-bot.avoonix.com/assets/fuzzle_happy.png")?;
     let content = Markdown::escaped(format!("/createset {sticker_id} {set_title_with_fallback}"));
 
     let info_message = InlineQueryResultArticle::new(
@@ -1197,21 +1080,28 @@ async fn handle_stickers_by_date<E: Env>(
         .await?
         .required()?;
 
-    let groups = request_context.services.sticker.get_sticker_set_timeline(&set.id).await?;
+    let groups = request_context
+        .services
+        .sticker
+        .get_sticker_set_timeline(&set.id, request_context.telegram.env().clock().now().naive_utc())
+        .await?;
 
     let r = groups
         .into_iter()
         .flat_map(|(header, stickers)| {
-            let mut res = vec![InlineQueryResultArticle::new(
-                InlineQueryResultId::Other(header.clone()).to_string(),
-                format!("{}", &header),
-                Markdown::escaped(format!("{}", header)),
-            )
-            .into()];
+            let mut res = vec![
+                InlineQueryResultArticle::new(
+                    InlineQueryResultId::Other(header.clone()).to_string(),
+                    header.clone(),
+                    Markdown::escaped(header),
+                )
+                .into(),
+            ];
             for sticker in stickers {
-                res.push(
-                    InlineQueryResult::sticker(InlineQueryResultId::Sticker(sticker.id).to_string(), sticker.telegram_file_identifier),
-                );
+                res.push(InlineQueryResult::sticker(
+                    InlineQueryResultId::Sticker(sticker.id).to_string(),
+                    sticker.telegram_file_identifier,
+                ));
             }
             res
         })
@@ -1241,20 +1131,18 @@ async fn get_all_sticker_sets_owned_by_a_user<E: Env>(
         .database
         .get_owned_sticker_sets(
             user_id,
-            current_offset.page_size() as i64,
-            current_offset.skip() as i64,
+            i64::try_from(current_offset.page_size())?,
+            i64::try_from(current_offset.skip())?,
         )
         .await?;
 
     let mut r = Vec::new();
     for set in sets {
         r.push(create_query_set(
+            request_context.telegram.env().rng(),
             &set,
             None,
-            format!(
-                "https://fuzzle-bot.avoonix.com/thumbnails/sticker-set/{}/image.png",
-                &set.id
-            ),
+            format!("https://fuzzle-bot.avoonix.com/thumbnails/sticker-set/{}/image.png", set.id),
         )?);
     }
 
@@ -1277,16 +1165,12 @@ async fn handle_top_owners<E: Env>(
 ) -> Result<(), BotError> {
     let stats = request_context
         .database
-        .get_general_user_stats(
-            current_offset.page_size() as i64,
-            current_offset.skip() as i64,
-        )
+        .get_general_user_stats(i64::try_from(current_offset.page_size())?, i64::try_from(current_offset.skip())?)
         .await?;
 
     let articles = stats
         .into_iter()
-        .enumerate()
-        .map(|(index, stat)| {
+        .map(|stat| {
             let username = stat.username.map_or_else(
                 || {
                     stat.linked_tag.map_or_else(
@@ -1335,13 +1219,12 @@ async fn handle_report<E: Env>(
     let reasons = reasons
         .into_iter()
         .map(|reason| {
-            let content =
-                Markdown::escaped(
-                    format!("/reportset {} {}", reason.to_i64().unwrap(), &set_id), // todo!
-                );
+            let content = Markdown::escaped(
+                format!("/reportset {} {}", reason.to_i64().expect("report reason to fit i64"), set_id), // todo!
+            );
 
             InlineQueryResultArticle::new(
-                InlineQueryResultId::Other(reason.to_i64().unwrap().to_string()).to_string(),
+                InlineQueryResultId::Other(reason.to_i64().expect("report reason to fit i64").to_string()).to_string(),
                 reason.get_title(),
                 content,
             )
@@ -1368,21 +1251,16 @@ async fn list_all_sets<E: Env>(
 ) -> Result<(), BotError> {
     let sets = request_context
         .database
-        .get_sticker_sets(
-            current_offset.page_size() as i64,
-            current_offset.skip() as i64,
-        )
+        .get_sticker_sets(i64::try_from(current_offset.page_size())?, i64::try_from(current_offset.skip())?)
         .await?;
 
     let mut r = Vec::new();
     for set in sets {
         r.push(create_query_set(
+            request_context.telegram.env().rng(),
             &set,
             None,
-            format!(
-                "https://fuzzle-bot.avoonix.com/thumbnails/sticker-set/{}/image.png",
-                &set.id
-            ),
+            format!("https://fuzzle-bot.avoonix.com/thumbnails/sticker-set/{}/image.png", set.id),
         )?);
     }
 

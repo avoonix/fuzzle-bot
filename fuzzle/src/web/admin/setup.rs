@@ -1,10 +1,20 @@
 use std::{pin::Pin, sync::Arc};
 
-use actix_files::Files;
-use actix_web::{App, HttpServer, body::{BoxBody, EitherBody}, dev::{Service, ServiceRequest, ServiceResponse}, http::header, middleware, web::{self, route}};
+use actix_web::{
+    App, HttpServer,
+    body::{BoxBody, EitherBody},
+    dev::{Service, ServiceRequest, ServiceResponse},
+    http::header,
+    middleware,
+    web::{self},
+};
 
 use crate::{
-    Config, background_tasks::{TagManagerService, LiftService}, database::Database, qdrant::VectorDatabase, services::Services, web::{server::page, shared::AppState}
+    Config,
+    background_tasks::{LiftService, TagManagerService},
+    database::Database,
+    services::Services,
+    web::shared::AppState,
 };
 
 use super::service;
@@ -54,17 +64,14 @@ where
     let fut = srv.call(req);
     Box::pin(async move {
         let mut res = fut.await?;
-        
-        res.headers_mut().insert(
-            header::ACCESS_CONTROL_ALLOW_ORIGIN,
-            header::HeaderValue::from_static("*"),
-        );
-        
+
+        res.headers_mut()
+            .insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, header::HeaderValue::from_static("*"));
+
         // Wrap this in the "Left" variant to match the return type
         Ok(res.map_into_left_body())
     })
 }
-
 
 pub fn setup_admin_server(
     config: Arc<Config>,
@@ -72,7 +79,6 @@ pub fn setup_admin_server(
     tag_manager: TagManagerService,
     lift_service: LiftService,
     // tag_worker: TagWorker,
-    vector_db: VectorDatabase,
     services: Services<env::RealEnv>,
 ) {
     tokio::spawn(async move {
@@ -82,14 +88,12 @@ pub fn setup_admin_server(
             App::new()
                 .wrap(tracing_actix_web::TracingLogger::default())
                 .wrap_fn(cors_middleware)
-
                 .app_data(web::Data::new(AppState {
                     config: config.clone(),
                     database: database.clone(),
                     tag_manager: tag_manager.clone(),
                     lift_service: lift_service.clone(),
                     // tag_worker: tag_worker.clone(),
-                    vector_db: vector_db.clone(),
                     services: services.clone(),
                 }))
                 .service(service::get_banned_sticker_thumbnail)

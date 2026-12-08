@@ -1,6 +1,6 @@
 use anyhow::Result;
-use base64::{engine::general_purpose, Engine};
-use blake2::{digest::consts::U16, Blake2b, Digest};
+use base64::{Engine, engine::general_purpose};
+use blake2::{Blake2b, Digest, digest::consts::U16};
 
 use crate::util::StickerFileId;
 

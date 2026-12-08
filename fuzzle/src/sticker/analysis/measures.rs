@@ -2,14 +2,18 @@ use serde::{Deserialize, Serialize};
 
 use crate::util::StickerId;
 
-#[derive(PartialEq, PartialOrd, Serialize, Deserialize, Debug, Clone)]
+#[derive(PartialEq, Serialize, Deserialize, Debug, Clone)]
 pub struct Match {
     pub distance: f32,
     pub sticker_id: StickerId,
 }
 
-impl Eq for Match {
-    fn assert_receiver_is_total_eq(&self) {}
+impl Eq for Match {}
+
+impl PartialOrd for Match {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
 }
 
 impl Ord for Match {
@@ -18,9 +22,4 @@ impl Ord for Match {
             .total_cmp(&other.distance)
             .then(self.sticker_id.cmp(&other.sticker_id))
     }
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone)]
-pub struct Measures {
-    pub embedding_cosine: Vec<Match>,
 }

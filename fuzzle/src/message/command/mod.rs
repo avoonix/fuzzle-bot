@@ -1,17 +1,17 @@
 mod admin;
 mod hidden;
+mod privacy;
 mod start_parameter;
 mod user;
 mod util;
-mod privacy;
 
 pub use start_parameter::StartParameter;
 
 pub use admin::AdminCommand;
 pub use hidden::{HiddenCommand, set_tag_id};
-pub use user::{RegularCommand, send_sticker_with_tag_input, send_database_export_to_chat};
-pub use util::*;
 pub use privacy::*;
+pub use user::{RegularCommand, send_database_export_to_chat, send_sticker_with_tag_input};
+pub use util::*;
 
 pub fn list_visible_admin_commands() -> Vec<telegram::BotCommand> {
     bot_commands(RegularCommand::COMMANDS.iter().chain(AdminCommand::COMMANDS))
@@ -22,7 +22,13 @@ pub fn list_visible_user_commands() -> Vec<telegram::BotCommand> {
 }
 
 fn bot_commands<'a>(commands: impl IntoIterator<Item = &'a (&'a str, &'a str)>) -> Vec<telegram::BotCommand> {
-    commands.into_iter().map(|(name, description)| telegram::BotCommand { command: format!("/{name}"), description: description.to_string() }).collect()
+    commands
+        .into_iter()
+        .map(|(name, description)| telegram::BotCommand {
+            command: format!("/{name}"),
+            description: description.to_string(),
+        })
+        .collect()
 }
 
 pub fn admin_command_description() -> String {
@@ -34,7 +40,9 @@ pub fn user_command_description() -> String {
 }
 
 fn describe_commands(title: &str, commands: &[(&str, &str)]) -> String {
-    let lines = commands.iter().map(|(name, description)| format!("/{name} — {description}"));
+    let lines = commands
+        .iter()
+        .map(|(name, description)| format!("/{name} — {description}"));
     format!("{title}\n\n{}", lines.collect::<Vec<_>>().join("\n"))
 }
 

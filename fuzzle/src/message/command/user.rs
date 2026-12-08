@@ -1,21 +1,21 @@
-use env::Env;
+use crate::bot::{BotError, RequestContext, Telegram, TelegramExt, UserError};
 use crate::callback::tagging_keyboard;
-use crate::bot::{BotError, Telegram, TelegramExt, InternalError, RequestContext, UserError};
+use chrono::{DateTime, Utc};
+use env::{Clock as _, Env};
 
 use crate::callback::exit_mode;
-use crate::database::{export_database, Database, DialogState, Sticker, TagCreator};
-use crate::message::message_handler::handle_readonly;
+use crate::database::{Database, DialogState, Sticker, export_database};
 use crate::message::Keyboard;
-use crate::tags::suggest_tags;
+use crate::message::message_handler::handle_readonly;
 use crate::text::{Markdown, Text};
 
 use flate2::{Compression, write::GzEncoder};
 use itertools::Itertools;
-use telegram::{KeyboardButton, KeyboardMarkup};
-use telegram::{ChatId, InputFile, MessageId};
-use tracing::warn;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use telegram::{ChatId, InputFile, MessageId};
+use telegram::{KeyboardButton, KeyboardMarkup};
+use tracing::warn;
 
 use telegram::Message;
 
@@ -71,14 +71,11 @@ impl RegularCommand {
     }
 
     #[tracing::instrument(skip(self, msg, request_context))]
-    pub async fn execute<E: Env>(
-        self,
-        msg: Message,
-        request_context: RequestContext<E>,
-    ) -> Result<(), BotError> {
+    pub async fn execute<E: Env>(self, msg: Message, request_context: RequestContext<E>) -> Result<(), BotError> {
         match self {
             Self::Export => {
-                send_database_export_to_chat(msg.chat.id, request_context.database.clone(), &request_context.telegram).await?;
+                send_database_export_to_chat(msg.chat.id, request_context.database.clone(), &request_context.telegram)
+                    .await?;
             }
             Self::Privacy => {
                 request_context
@@ -105,13 +102,8 @@ impl RegularCommand {
                             .await?;
                     }
                     StartParameter::Regular | StartParameter::Greeting => {
-                        if let Some(greeting_sticker_id) =
-                            request_context.config.greeting_sticker_id.clone()
-                        {
-                            let sticker = request_context
-                                .database
-                                .get_sticker_by_id(&greeting_sticker_id)
-                                .await?;
+                        if let Some(greeting_sticker_id) = request_context.config.greeting_sticker_id.clone() {
+                            let sticker = request_context.database.get_sticker_by_id(&greeting_sticker_id).await?;
                             if let Some(sticker) = sticker {
                                 request_context
                                     .telegram
@@ -140,10 +132,7 @@ impl RegularCommand {
                     StartParameter::Help => {
                         request_context
                             .telegram
-                            .send_markdown(
-                                msg.chat.id,
-                                Text::get_help_text(request_context.is_admin()),
-                            )
+                            .send_markdown(msg.chat.id, Text::get_help_text(request_context.is_admin()))
                             .reply_markup(Keyboard::make_help_keyboard())
                             .await?;
                     }
@@ -154,9 +143,7 @@ impl RegularCommand {
                     .telegram
                     .send_markdown(
                         msg.chat.id,
-                        Text::get_settings_text(
-                            &request_context.user.settings.clone().unwrap_or_default(),
-                        ),
+                        Text::get_settings_text(&request_context.user.settings.clone().unwrap_or_default()),
                     )
                     .reply_markup(Keyboard::make_settings_keyboard(
                         &request_context.user.settings.clone().unwrap_or_default(),
@@ -176,13 +163,7 @@ impl RegularCommand {
                 let request_context = exit_mode(request_context.clone(), false).await?;
                 let sticker = request_context.database.get_random_sticker_to_tag().await?;
                 if let Some(sticker) = sticker {
-                    send_sticker_with_tag_input(
-                        sticker,
-                        request_context.clone(),
-                        msg.chat.id,
-                        msg.message_id,
-                    )
-                    .await?;
+                    send_sticker_with_tag_input(sticker, request_context.clone(), msg.chat.id, msg.message_id).await?;
                 } else {
                     request_context
                         .telegram
@@ -191,108 +172,99 @@ impl RegularCommand {
                 }
             }
             Self::ContinuousTagMode => {
-                if handle_readonly(&request_context, &msg).await? { return Ok(()); }
+                if handle_readonly(&request_context, &msg).await? {
+                    return Ok(());
+                }
 
                 match request_context.dialog_state() {
-                DialogState::Normal
-                | DialogState::StickerRecommender { .. }
-                | DialogState::TagCreator { .. } => {
-                    request_context
-                        .telegram
-                        .send_markdown(
-                            msg.chat.id,
-                            Markdown::escaped("Choose a tag to apply to multiple stickers"),
-                        )
-                        .reply_markup(Keyboard::make_continuous_tag_keyboard(false, &[], &[]))
-                        .await?;
-                }
-                DialogState::ContinuousTag(continuous_tag) => {
-                    request_context
-                        .telegram
-                        .send_markdown(
-                            msg.chat.id,
-                            Text::get_continuous_tag_mode_text(
+                    DialogState::Normal | DialogState::StickerRecommender { .. } | DialogState::TagCreator { .. } => {
+                        request_context
+                            .telegram
+                            .send_markdown(msg.chat.id, Markdown::escaped("Choose a tag to apply to multiple stickers"))
+                            .reply_markup(Keyboard::make_continuous_tag_keyboard(false, &[], &[]))
+                            .await?;
+                    }
+                    DialogState::ContinuousTag(continuous_tag) => {
+                        request_context
+                            .telegram
+                            .send_markdown(
+                                msg.chat.id,
+                                Text::get_continuous_tag_mode_text(
+                                    continuous_tag.add_tags.as_slice(),
+                                    continuous_tag.remove_tags.as_slice(),
+                                ),
+                            )
+                            .reply_markup(Keyboard::make_continuous_tag_keyboard(
+                                true,
                                 continuous_tag.add_tags.as_slice(),
                                 continuous_tag.remove_tags.as_slice(),
-                            ),
-                        )
-                        .reply_markup(Keyboard::make_continuous_tag_keyboard(
-                            true,
-                            continuous_tag.add_tags.as_slice(),
-                            continuous_tag.remove_tags.as_slice(),
-                        ))
-                        .await?;
+                            ))
+                            .await?;
+                    }
                 }
-            }},
+            }
             Self::TagCreator => {
-                if handle_readonly(&request_context, &msg).await? { return Ok(()); }
+                if handle_readonly(&request_context, &msg).await? {
+                    return Ok(());
+                }
 
                 match request_context.dialog_state() {
-                DialogState::Normal
-                | DialogState::StickerRecommender { .. }
-                | DialogState::ContinuousTag { .. } => {
-                    request_context
-                        .telegram
-                        .send_markdown(msg.chat.id, Markdown::escaped("Give your new tag a name"))
-                        .reply_markup(Keyboard::tag_creator_initial())
-                        .await?;
+                    DialogState::Normal
+                    | DialogState::StickerRecommender { .. }
+                    | DialogState::ContinuousTag { .. } => {
+                        request_context
+                            .telegram
+                            .send_markdown(msg.chat.id, Markdown::escaped("Give your new tag a name"))
+                            .reply_markup(Keyboard::tag_creator_initial())
+                            .await?;
+                    }
+                    DialogState::TagCreator(tag_creator) => {
+                        request_context
+                            .telegram
+                            .send_markdown(
+                                msg.chat.id,
+                                Markdown::escaped(format!(
+                                    "Creating tag: {}\nExamples: {}",
+                                    tag_creator.tag_id,
+                                    tag_creator.example_sticker_id.len()
+                                )),
+                            )
+                            .reply_markup(Keyboard::tag_creator(&tag_creator))
+                            .await?;
+                    }
                 }
-                DialogState::TagCreator(tag_creator) => {
-                    request_context
-                        .telegram
-                        .send_markdown(
-                            msg.chat.id,
-                            Markdown::escaped(format!(
-                                "Creating tag: {}\nExamples: {}",
-                                &tag_creator.tag_id,
-                                &tag_creator.example_sticker_id.len()
-                            )),
-                        )
-                        .reply_markup(Keyboard::tag_creator(&tag_creator))
-                        .await?;
-                }
-            }},
+            }
             Self::StickerRecommenderMode => {
-                let (positive_sticker_id, negative_sticker_id) =
-                    match request_context.dialog_state() {
-                        DialogState::Normal
-                        | DialogState::ContinuousTag { .. }
-                        | DialogState::TagCreator { .. } => {
-                            request_context
-                                .database
-                                .update_dialog_state(
-                                    request_context.user.id,
-                                    &DialogState::StickerRecommender {
-                                        positive_sticker_id: vec![],
-                                        negative_sticker_id: vec![],
-                                    },
-                                )
-                                .await?;
-                            (vec![], vec![])
-                        }
-                        DialogState::StickerRecommender {
-                            negative_sticker_id,
-                            positive_sticker_id,
-                        } => (positive_sticker_id, negative_sticker_id),
-                    };
+                let (positive_sticker_id, negative_sticker_id) = match request_context.dialog_state() {
+                    DialogState::Normal | DialogState::ContinuousTag { .. } | DialogState::TagCreator { .. } => {
+                        request_context
+                            .database
+                            .update_dialog_state(
+                                request_context.user.id,
+                                &DialogState::StickerRecommender {
+                                    positive_sticker_id: vec![],
+                                    negative_sticker_id: vec![],
+                                },
+                            )
+                            .await?;
+                        (vec![], vec![])
+                    }
+                    DialogState::StickerRecommender { negative_sticker_id, positive_sticker_id } => {
+                        (positive_sticker_id, negative_sticker_id)
+                    }
+                };
 
                 request_context
                     .telegram
                     .send_markdown(
                         msg.chat.id,
-                        Text::sticker_recommender_text(
-                            positive_sticker_id.len(),
-                            negative_sticker_id.len(),
-                        ),
+                        Text::sticker_recommender_text(positive_sticker_id.len(), negative_sticker_id.len()),
                     )
                     .reply_markup(KeyboardMarkup::new(
                         vec![
                             // TODO: move to keyboard struct
                             vec![KeyboardButton::new("/stickerrecommendermode")],
-                            vec![
-                                KeyboardButton::new("/random"),
-                                KeyboardButton::new("/autosuggest"),
-                            ],
+                            vec![KeyboardButton::new("/random"), KeyboardButton::new("/autosuggest")],
                             vec![KeyboardButton::new("/cancel")],
                         ],
                         "Sticker Recommender Mode",
@@ -306,10 +278,7 @@ impl RegularCommand {
                     .await?;
                 request_context
                     .telegram
-                    .send_markdown(
-                        msg.chat.id,
-                        Markdown::escaped("Cleared recently used stickers"),
-                    )
+                    .send_markdown(msg.chat.id, Markdown::escaped("Cleared recently used stickers"))
                     .reply_to_message_id(msg.message_id)
                     .allow_sending_without_reply(true)
                     .await?;
@@ -340,22 +309,14 @@ pub async fn send_sticker_with_tag_input<E: Env>(
             DialogState::Normal | DialogState::ContinuousTag { .. } => {
                 tagging_keyboard(&request_context, &sticker.id, request_context.is_continuous_tag_state()).await?
             }
-            DialogState::StickerRecommender {
-                positive_sticker_id,
-                negative_sticker_id,
-            } => {
+            DialogState::StickerRecommender { positive_sticker_id, negative_sticker_id } => {
                 let sticker_user = request_context
                     .database
                     .get_sticker_user(&sticker.id, request_context.user.id)
                     .await?;
-                let is_favorited = sticker_user.map_or(false, |su| su.is_favorite);
+                let is_favorited = sticker_user.is_some_and(|su| su.is_favorite);
 
-                Keyboard::recommender(
-                    &sticker.id,
-                    &positive_sticker_id,
-                    &negative_sticker_id,
-                    is_favorited,
-                )
+                Keyboard::recommender(&sticker.id, &positive_sticker_id, &negative_sticker_id, is_favorited)
             }
             DialogState::TagCreator(tag_creator) => Keyboard::tag_creator(&tag_creator),
         })
@@ -365,12 +326,12 @@ pub async fn send_sticker_with_tag_input<E: Env>(
     Ok(())
 }
 
-type ExportSteps = Vec<(&'static str, Instant, Option<Instant>)>;
+type ExportSteps = Vec<(&'static str, DateTime<Utc>, Option<DateTime<Utc>>)>;
 
-fn export_progress(steps: &ExportSteps) -> Markdown {
+fn export_progress(steps: &ExportSteps, now: DateTime<Utc>) -> Markdown {
     let lines = steps.iter().enumerate().map(|(i, (name, start, end))| {
-        let (mark, end) = end.map_or(("⏳", Instant::now()), |end| ("✅", end));
-        format!("{mark} {}/5 {name}, {} s", i + 1, (end - *start).as_secs())
+        let (mark, end) = end.map_or(("⏳", now), |end| ("✅", end));
+        format!("{mark} {}/5 {name}, {} s", i + 1, (end - *start).num_seconds())
     });
     Markdown::escaped(std::iter::once("Exporting…".to_owned()).chain(lines).join("\n"))
 }
@@ -389,28 +350,37 @@ pub async fn send_database_export_to_chat<E: Env>(
     telegram: &Telegram<E>,
 ) -> Result<(), BotError> {
     let steps: Arc<Mutex<ExportSteps>> = Arc::default();
-    let (ticker, weak) = (telegram.clone(), Arc::downgrade(&steps));
-    tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            let Some(steps) = weak.upgrade() else { break };
-            let text = export_progress(&steps.lock().unwrap_or_else(PoisonError::into_inner));
-            drop(steps);
-            send_export_progress(&ticker, chat_id, text).await;
-        }
-    });
+    if !env::single_threaded() {
+        let (ticker, weak) = (telegram.clone(), Arc::downgrade(&steps));
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let Some(steps) = weak.upgrade() else { break };
+                let text =
+                    export_progress(&steps.lock().unwrap_or_else(PoisonError::into_inner), ticker.env().clock().now());
+                drop(steps);
+                send_export_progress(&ticker, chat_id, text).await;
+            }
+        });
+    }
     let progress = |name: &'static str| {
-        let now = Instant::now();
+        let now = telegram.env().clock().now();
         let mut steps = steps.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(last) = steps.last_mut() {
             last.2 = Some(now);
         }
         steps.push((name, now, None));
-        send_export_progress(telegram, chat_id, export_progress(&steps))
+        let text = export_progress(&steps, now);
+        drop(steps);
+        send_export_progress(telegram, chat_id, text)
     };
     let data = export_database(database, progress).await?;
-    let packs = data.sets.keys().map(|pack| format!("https://t.me/addstickers/{pack}")).join("\n");
-    let data = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<u8>> {
+    let packs = data
+        .sets
+        .keys()
+        .map(|pack| format!("https://t.me/addstickers/{pack}"))
+        .join("\n");
+    let data = env::blocking(move || -> anyhow::Result<Vec<u8>> {
         let mut gz = GzEncoder::new(Vec::new(), Compression::best());
         serde_json::to_writer(&mut gz, &data)?;
         Ok(gz.finish()?)
@@ -419,16 +389,22 @@ pub async fn send_database_export_to_chat<E: Env>(
     .map_err(anyhow::Error::from)??;
     tracing::info!("{} KiB exported", data.len() / 1024);
     progress("uploading").await;
-    let export = InputFile { name: "stickers.json.gz".to_owned(), bytes: data.into() };
+    let export = InputFile {
+        name: "stickers.json.gz".to_owned(),
+        bytes: data.into(),
+    };
     match telegram
         .send_document_markdown(chat_id, export, Some(Markdown::escaped("all sticker sets, stickers, and tags")))
         .await
     {
-        Err(telegram::Error::TooLarge { .. }) => return Err(UserError::ExportTooLarge.into()),
+        Err(telegram::TelegramError::TooLarge { .. }) => return Err(UserError::ExportTooLarge.into()),
         result => result?,
     };
 
-    let packs = InputFile { name: "sticker_sets.txt".to_owned(), bytes: packs.into() };
+    let packs = InputFile {
+        name: "sticker_sets.txt".to_owned(),
+        bytes: packs.into(),
+    };
     telegram
         .send_document_markdown(chat_id, packs, Some(Markdown::escaped("list of all sticker pack links")))
         .await?;

@@ -1,7 +1,7 @@
 mod auth;
+mod page;
 pub(super) mod service;
 mod setup;
-mod page;
 
 pub use auth::*;
 pub use setup::*;

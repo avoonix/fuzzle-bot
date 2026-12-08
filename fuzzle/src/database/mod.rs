@@ -2,16 +2,19 @@ mod error;
 mod export;
 mod model;
 mod queries;
-mod util;
 mod schema;
 mod schema_model;
-mod sqlite_mapping;
 mod sql;
+mod sqlite_mapping;
+mod util;
 
 pub use error::*;
-pub use model::*;
-pub use queries::{Database, E621Checksums, TagSnapshot, Job, JobKind, Priority, MAX_ATTEMPTS, retry_delay, PublicRule, TagInput, TagScorer, ModerationLabel, FeedRow, FoundSet, PreviewFile, TriageRow};
-pub use util::*;
 pub use export::*;
+pub use model::*;
+pub use queries::{
+    Database, E621Checksums, FeedRow, Job, JobKind, MAX_ATTEMPTS, PreviewFile, Priority, PublicRule, Random, TagInput,
+    TagScorer, TagSnapshot, retry_delay,
+};
 pub use schema_model::*;
 pub use sql::*;
+pub use util::*;

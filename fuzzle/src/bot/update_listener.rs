@@ -1,16 +1,16 @@
 use crate::bot::config::Config;
 use crate::callback::callback_handler_wrapper;
-use crate::database::Database;
+use crate::database::{Database, Random};
 use crate::inline::{inline_query_handler_wrapper, inline_result_handler_wrapper};
 use crate::message::{list_visible_admin_commands, list_visible_user_commands, message_handler_wrapper};
 use crate::qdrant::VectorDatabase;
 
-use crate::background_tasks::{start_periodic_tasks, TagManagerService, LiftService};
-use crate::services::{ExternalTelegramService, Services};
+use crate::background_tasks::{LiftService, TagManagerService, start_periodic_tasks};
+use crate::services::Services;
 use crate::tags::TagSync;
 use e621::Cutoff;
+use env::{Clock as _, Env, RealEnv, Rng as _};
 use search::EdgeIndex;
-use env::{Env, RealEnv};
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -38,7 +38,13 @@ pub struct BotDeps<E: Env> {
 impl<E: Env> BotDeps<E> {
     pub async fn new(config: Config, env: E, vector_db: VectorDatabase) -> Result<Self, anyhow::Error> {
         let telegram = Telegram::new(env.clone(), &config.telegram_api_url, &config.telegram_bot_token);
-        let mut database = Database::with_pool_size(config.db(), config.public_tag_min_votes, config.db_pool_size).await?;
+        let random: Random = Arc::new({
+            let env = env.clone();
+            move || env.rng().next_u64()
+        });
+        let mut database =
+            Database::with_pool_size(config.db(), config.public_tag_min_votes, config.db_pool_size, Some(random))
+                .await?;
         database.set_model_votes(config.tag_model_votes, config.tag_model_sure_no_votes);
         let edge = EdgeIndex::open(config.edge_dir_path.as_ref().map(PathBuf::from))?;
         if edge.created() {
@@ -47,9 +53,17 @@ impl<E: Env> BotDeps<E> {
         let config = Arc::new(config);
         let tag_manager = TagManagerService::new(database.clone()).await?;
         tracing::info!("set up tag manager");
-        let services = Services::new(config.clone(), env, database.clone(), vector_db.clone(), telegram.clone(), edge, tag_manager.clone());
+        let services = Services::new(
+            config.clone(),
+            env,
+            database.clone(),
+            vector_db.clone(),
+            telegram.clone(),
+            edge,
+            tag_manager.clone(),
+        );
         tracing::info!("set up services");
-        let lift = LiftService::new(database.clone(), tag_manager.clone()).await;
+        let lift = LiftService::new(database.clone(), telegram.env().clock().now());
         tracing::info!("set up lift");
         Ok(Self {
             config,
@@ -92,7 +106,7 @@ impl<E: Env> Poller<E> {
         }
     }
 
-    pub async fn poll(&mut self, timeout: u32) -> Result<(), telegram::Error> {
+    pub async fn poll(&mut self, timeout: u32) -> Result<(), telegram::TelegramError> {
         for update in self.deps.telegram.get_updates(self.offset, timeout).await? {
             let id = update["update_id"].as_i64().unwrap_or_default();
             self.offset = self.offset.max(id + 1);
@@ -104,7 +118,7 @@ impl<E: Env> Poller<E> {
         Ok(())
     }
 
-    pub async fn confirm(&self) -> Result<(), telegram::Error> {
+    pub async fn confirm(&self) -> Result<(), telegram::TelegramError> {
         self.deps.telegram.get_updates(self.offset, 0).await.map(drop)
     }
 
@@ -147,7 +161,7 @@ pub struct UpdateListener {
 }
 
 impl UpdateListener {
-    #[tracing::instrument(name="UpdateListener::new", skip(config), err(Debug))]
+    #[tracing::instrument(name = "UpdateListener::new", skip(config), err(Debug))]
     pub async fn new(config: Config) -> Result<Self, anyhow::Error> {
         let env = RealEnv::new()?;
         if config.inference_url.is_none() {
@@ -165,16 +179,16 @@ impl UpdateListener {
     }
 
     pub async fn setup_buttons(&self) -> anyhow::Result<()> {
-        self.deps.telegram
-            .set_my_commands(list_visible_user_commands())
-            .await?;
-        self.deps.telegram
+        self.deps.telegram.set_my_commands(list_visible_user_commands()).await?;
+        self.deps
+            .telegram
             .set_my_commands(list_visible_admin_commands())
             .scope(telegram::BotCommandScope::Chat {
                 chat_id: self.deps.config.get_admin_user_id().private_chat(),
             })
             .await?;
-        self.deps.telegram
+        self.deps
+            .telegram
             .set_chat_menu_button(telegram::MenuButton::Commands)
             .await?;
 
@@ -206,7 +220,6 @@ impl UpdateListener {
             deps.database.clone(),
             deps.tag_manager.clone(),
             deps.lift.clone(),
-            deps.vector_db.clone(),
             deps.services.clone(),
         );
 
@@ -215,7 +228,6 @@ impl UpdateListener {
             deps.database.clone(),
             deps.tag_manager.clone(),
             deps.lift.clone(),
-            deps.vector_db.clone(),
             deps.services.clone(),
         );
 
@@ -241,7 +253,10 @@ impl UpdateListener {
             _ = tokio::signal::ctrl_c() => info!("SIGINT, stopping"),
             () = poll => {}
         }
-        if tokio::time::timeout(Duration::from_secs(8), poller.idle()).await.is_err() {
+        if tokio::time::timeout(Duration::from_secs(8), poller.idle())
+            .await
+            .is_err()
+        {
             warn!("handlers still running at shutdown");
         }
         poller.confirm().await?;

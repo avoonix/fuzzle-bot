@@ -1,6 +1,5 @@
-use std::any::Any;
+use std::sync::LazyLock;
 
-use itertools::Itertools;
 use qdrant_client::QdrantError;
 use thiserror::Error;
 
@@ -21,17 +20,20 @@ pub trait SensibleQdrantErrorExt<T> {
     fn convert_to_sensible_error(self) -> Result<Option<T>, VectorDatabaseError>;
 }
 
+static NOT_FOUND: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::RegexBuilder::new(r"No point with id .+ found")
+        .case_insensitive(true)
+        .build()
+        .expect("static regex to compile")
+});
+
 impl<T> SensibleQdrantErrorExt<T> for Result<T, QdrantError> {
     fn convert_to_sensible_error(self) -> Result<Option<T>, VectorDatabaseError> {
         match self {
             Ok(value) => Ok(Some(value)),
             Err(err) => {
                 let error_message = err.to_string(); // TODO: is there some way to downcast this instead???
-                let not_found_re = regex::RegexBuilder::new(r"No point with id .+ found")
-                    .case_insensitive(true)
-                    .build()
-                    .expect("static regex to compile");
-                if not_found_re.is_match(&error_message) {
+                if NOT_FOUND.is_match(&error_message) {
                     tracing::info!("treating not found error as optional");
                     Ok(None)
                 } else {
@@ -78,10 +80,16 @@ mod tests {
     #[test]
     fn timeouts_and_an_unreachable_server_answer_empty_other_errors_stay() {
         let response = |status| Err::<Vec<f32>, _>(QdrantError::ResponseError { status });
-        for status in [tonic::Status::cancelled("Timeout expired"), tonic::Status::deadline_exceeded(""), tonic::Status::unavailable("")] {
-            assert_eq!(response(status).empty_on_timeout().unwrap(), Vec::<f32>::new());
+        for status in [
+            tonic::Status::cancelled("Timeout expired"),
+            tonic::Status::deadline_exceeded(""),
+            tonic::Status::unavailable(""),
+        ] {
+            assert_eq!(response(status).empty_on_timeout().expect("empty"), Vec::<f32>::new());
         }
-        assert!(response(tonic::Status::invalid_argument("")).empty_on_timeout().is_err());
-        assert_eq!(Ok::<_, QdrantError>(vec![1.0]).empty_on_timeout().unwrap(), vec![1.0]);
+        response(tonic::Status::invalid_argument(""))
+            .empty_on_timeout()
+            .expect_err("kept error");
+        assert_eq!(Ok::<_, QdrantError>(vec![1.0]).empty_on_timeout().expect("ok"), vec![1.0]);
     }
 }

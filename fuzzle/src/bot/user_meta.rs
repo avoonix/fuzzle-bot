@@ -1,12 +1,9 @@
 use env::Env;
 use std::sync::Arc;
 
-use crate::background_tasks::{TagManagerService, LiftService};
 use crate::bot::config::Config;
 use crate::database::{Database, User};
 use crate::fmetrics::TracedMessage;
-use crate::qdrant::VectorDatabase;
-use crate::services::Services;
 use tracing::Instrument;
 
 use telegram::{Update, UserId};
@@ -24,13 +21,7 @@ pub async fn handle_incoming_telegram_update<E: Env>(
         "inject_request_context",
     );
     async move {
-        match get_user(
-            update.clone(),
-            deps.config.clone(),
-            deps.database.clone(),
-        )
-        .await
-        {
+        match get_user(update.clone(), deps.config.clone(), deps.database.clone()).await {
             Ok(user) => Some(TracedMessage {
                 message: RequestContext {
                     telegram: deps.telegram,
@@ -55,11 +46,7 @@ pub async fn handle_incoming_telegram_update<E: Env>(
 }
 
 #[tracing::instrument(skip(config, database, update), err(Debug))]
-async fn get_user(
-    update: Update,
-    config: Arc<Config>,
-    database: Database,
-) -> Result<User, BotError> {
+async fn get_user(update: Update, config: Arc<Config>, database: Database) -> Result<User, BotError> {
     let Some(user_id) = (match (update.from(), update.chat()) {
         (Some(user), _) => Some(user.id),
         (None, Some(chat)) => chat.id.as_user(),
@@ -71,11 +58,7 @@ async fn get_user(
     get_or_create_user(user_id, config, database).await
 }
 
-pub async fn get_or_create_user(
-    user_id: UserId,
-    config: Arc<Config>,
-    database: Database,
-) -> Result<User, BotError> {
+pub async fn get_or_create_user(user_id: UserId, config: Arc<Config>, database: Database) -> Result<User, BotError> {
     let user = database.get_user_by_id(user_id).await?;
     let user = match user {
         Some(user) => user,

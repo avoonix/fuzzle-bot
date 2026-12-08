@@ -1,11 +1,10 @@
-#![allow(clippy::disallowed_methods)]
+#![expect(clippy::disallowed_methods)]
 
 use diesel::{
     QueryResult,
-    backend::Backend,
     connection::SimpleConnection,
     expression::{SqlLiteral, TypedExpressionType},
-    query_builder::{BoxedSqlQuery, SqlQuery},
+    query_builder::SqlQuery,
 };
 
 pub fn sql_query(query: &'static str) -> SqlQuery {
@@ -23,16 +22,5 @@ pub trait BatchExecute {
 impl<C: SimpleConnection> BatchExecute for C {
     fn batch_execute(&mut self, query: &'static str) -> QueryResult<()> {
         SimpleConnection::batch_execute(self, query)
-    }
-}
-
-pub trait PushSql {
-    #[must_use]
-    fn push_sql(self, sql: &'static str) -> Self;
-}
-
-impl<DB: Backend, Query> PushSql for BoxedSqlQuery<'_, DB, Query> {
-    fn push_sql(self, sql: &'static str) -> Self {
-        self.sql(sql)
     }
 }

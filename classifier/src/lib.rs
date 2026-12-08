@@ -14,7 +14,7 @@ impl Rng {
         Self(seed)
     }
 
-    pub fn next_u64(&mut self) -> u64 {
+    pub const fn next_u64(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = self.0;
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -28,7 +28,7 @@ impl Rng {
 
     pub fn shuffle<T>(&mut self, items: &mut [T]) {
         for i in (1..items.len()).rev() {
-            items.swap(i, (self.next_u64() % (i as u64 + 1)) as usize);
+            items.swap(i, usize::try_from(self.next_u64() % (i as u64 + 1)).expect("below i + 1"));
         }
     }
 }
@@ -67,7 +67,16 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Self { hidden: 1024, dropout: 0.3, learning_rate: 1e-3, weight_decay: 1e-4, batch: 128, max_epochs: 300, patience: 10, seed: 0 }
+        Self {
+            hidden: 1024,
+            dropout: 0.3,
+            learning_rate: 1e-3,
+            weight_decay: 1e-4,
+            batch: 128,
+            max_epochs: 300,
+            patience: 10,
+            seed: 0,
+        }
     }
 }
 
@@ -82,15 +91,31 @@ pub fn standardization(x: &[f32], dims: usize) -> (Vec<f32>, Vec<f32>) {
     for row in x.chunks_exact(dims) {
         for ((s, q), &v) in sum.iter_mut().zip(&mut sq).zip(row) {
             *s += f64::from(v);
-            *q += f64::from(v) * f64::from(v);
+            *q = f64::mul_add(f64::from(v), f64::from(v), *q);
         }
     }
+    #[expect(clippy::cast_possible_truncation)]
     let shift = sum.iter().map(|s| (s / n) as f32).collect();
-    let scale = sum.iter().zip(&sq).map(|(s, q)| (1.0 / ((q / n - (s / n).powi(2)).max(0.0).sqrt() + 1e-6)) as f32).collect();
+    #[expect(clippy::cast_possible_truncation)]
+    let scale = sum
+        .iter()
+        .zip(&sq)
+        .map(|(s, q)| (1.0 / ((s / n).mul_add(-(s / n), q / n).max(0.0).sqrt() + 1e-6)) as f32)
+        .collect();
     (shift, scale)
 }
 
-fn gemm(m: usize, k: usize, n: usize, a: &[f32], a_strides: (usize, usize), b: &[f32], b_strides: (usize, usize), beta: f32, c: &mut [f32]) {
+fn gemm(
+    m: usize,
+    k: usize,
+    n: usize,
+    a: &[f32],
+    a_strides: (usize, usize),
+    b: &[f32],
+    b_strides: (usize, usize),
+    beta: f32,
+    c: &mut [f32],
+) {
     fn view(rows: usize, cols: usize, data: &[f32], strides: (usize, usize)) -> ArrayView2<'_, f32> {
         ArrayView2::from_shape((rows, cols).strides(strides), data).expect("matrix fits its slice")
     }
@@ -110,11 +135,23 @@ impl Mlp {
         let inputs = shift.len();
         let mut init = |len: usize, fan_in: usize| {
             let bound = 1.0 / (fan_in as f32).sqrt();
-            (0..len).map(|_| (rng.uniform() * 2.0 - 1.0) * bound).collect::<Vec<_>>()
+            (0..len)
+                .map(|_| rng.uniform().mul_add(2.0, -1.0) * bound)
+                .collect::<Vec<_>>()
         };
         let (w1, b1) = (init(hidden * inputs, inputs), init(hidden, inputs));
         let (w2, b2) = (init(outputs * hidden, hidden), init(outputs, hidden));
-        Self { inputs, hidden, outputs, shift, scale, w1, b1, w2, b2 }
+        Self {
+            inputs,
+            hidden,
+            outputs,
+            shift,
+            scale,
+            w1,
+            b1,
+            w2,
+            b2,
+        }
     }
 
     fn standardize(&self, x: &mut [f32]) {
@@ -156,8 +193,12 @@ impl Mlp {
         let total: f32 = mask.iter().sum();
         let mut loss = 0.0;
         for ((z, &t), &m) in dz.iter_mut().zip(y).zip(mask) {
-            loss += m * (z.max(0.0) - *z * t + (-z.abs()).exp().ln_1p());
-            *z = if total > 0.0 { m * (sigmoid(*z) - t) / total } else { 0.0 };
+            loss = f32::mul_add(m, f32::mul_add(*z, -t, z.max(0.0)) + (-z.abs()).exp().ln_1p(), loss);
+            *z = if total > 0.0 {
+                m * (sigmoid(*z) - t) / total
+            } else {
+                0.0
+            };
         }
         let mut w2 = vec![0.0; self.outputs * self.hidden];
         gemm(self.outputs, n, self.hidden, &dz, (1, self.outputs), &h, (self.hidden, 1), 0.0, &mut w2);
@@ -175,11 +216,16 @@ impl Mlp {
             }
             sums
         };
-        let grads = Grads { b1: column_sums(&dh, self.hidden), b2: column_sums(&dz, self.outputs), w1, w2 };
+        let grads = Grads {
+            b1: column_sums(&dh, self.hidden),
+            b2: column_sums(&dz, self.outputs),
+            w1,
+            w2,
+        };
         (if total > 0.0 { loss / total } else { 0.0 }, grads)
     }
 
-    fn params_mut(&mut self) -> [&mut Vec<f32>; 4] {
+    const fn params_mut(&mut self) -> [&mut Vec<f32>; 4] {
         [&mut self.w1, &mut self.b1, &mut self.w2, &mut self.b2]
     }
 }
@@ -192,7 +238,11 @@ struct Batch {
 
 impl Batch {
     fn fill(samples: &dyn Samples, mlp: &Mlp, rows: &[usize], rng: &mut Rng) -> Self {
-        let mut batch = Self { x: vec![0.0; rows.len() * mlp.inputs], y: vec![0.0; rows.len() * mlp.outputs], mask: vec![0.0; rows.len() * mlp.outputs] };
+        let mut batch = Self {
+            x: vec![0.0; rows.len() * mlp.inputs],
+            y: vec![0.0; rows.len() * mlp.outputs],
+            mask: vec![0.0; rows.len() * mlp.outputs],
+        };
         samples.fill(rows, rng, &mut batch.x, &mut batch.y, &mut batch.mask);
         mlp.standardize(&mut batch.x);
         batch
@@ -206,16 +256,30 @@ fn validation_loss(mlp: &Mlp, val: &dyn Samples, seed: u64) -> f32 {
     for chunk in rows.chunks(1024) {
         let batch = Batch::fill(val, mlp, chunk, &mut rng);
         let weight: f32 = batch.mask.iter().sum();
-        loss += mlp.loss_and_grads(&batch.x, &batch.y, &batch.mask, None).0 * weight;
+        loss = mlp
+            .loss_and_grads(&batch.x, &batch.y, &batch.mask, None)
+            .0
+            .mul_add(weight, loss);
         total += weight;
     }
     if total > 0.0 { loss / total } else { 0.0 }
 }
 
-pub fn train(fit: &dyn Samples, val: &dyn Samples, shift: Vec<f32>, scale: Vec<f32>, outputs: usize, options: &Options) -> Mlp {
+pub fn train(
+    fit: &dyn Samples,
+    val: &dyn Samples,
+    shift: Vec<f32>,
+    scale: Vec<f32>,
+    outputs: usize,
+    options: &Options,
+) -> Mlp {
     let mut rng = Rng::new(options.seed);
     let mut mlp = Mlp::new(shift, scale, options.hidden, outputs, &mut rng);
-    let mut moments: Vec<(Vec<f32>, Vec<f32>)> = mlp.params_mut().iter().map(|p| (vec![0.0; p.len()], vec![0.0; p.len()])).collect();
+    let mut moments: Vec<(Vec<f32>, Vec<f32>)> = mlp
+        .params_mut()
+        .iter()
+        .map(|p| (vec![0.0; p.len()], vec![0.0; p.len()]))
+        .collect();
     let (beta1, beta2, eps) = (0.9f32, 0.999f32, 1e-8f32);
     let val_seed = options.seed ^ 0x5EED;
     let (mut best, mut best_loss, mut bad, mut step) = (mlp.clone(), validation_loss(&mlp, val, val_seed), 0, 0);
@@ -225,7 +289,13 @@ pub fn train(fit: &dyn Samples, val: &dyn Samples, shift: Vec<f32>, scale: Vec<f
         for chunk in rows.chunks(options.batch) {
             let batch = Batch::fill(fit, &mlp, chunk, &mut rng);
             let keep: Vec<f32> = (0..chunk.len() * mlp.hidden)
-                .map(|_| if rng.uniform() < options.dropout { 0.0 } else { 1.0 / (1.0 - options.dropout) })
+                .map(|_| {
+                    if rng.uniform() < options.dropout {
+                        0.0
+                    } else {
+                        1.0 / (1.0 - options.dropout)
+                    }
+                })
                 .collect();
             let (_, grads) = mlp.loss_and_grads(&batch.x, &batch.y, &batch.mask, Some(&keep));
             step += 1;
@@ -233,9 +303,9 @@ pub fn train(fit: &dyn Samples, val: &dyn Samples, shift: Vec<f32>, scale: Vec<f
             let grads = [grads.w1, grads.b1, grads.w2, grads.b2];
             for ((param, grad), (m, v)) in mlp.params_mut().into_iter().zip(&grads).zip(&mut moments) {
                 for (((p, g), m), v) in param.iter_mut().zip(grad).zip(m.iter_mut()).zip(v.iter_mut()) {
-                    *p -= options.learning_rate * options.weight_decay * *p;
-                    *m = beta1 * *m + (1.0 - beta1) * g;
-                    *v = beta2 * *v + (1.0 - beta2) * g * g;
+                    *p = (options.learning_rate * options.weight_decay).mul_add(-*p, *p);
+                    *m = f32::mul_add(beta1, *m, (1.0 - beta1) * g);
+                    *v = f32::mul_add(beta2, *v, (1.0 - beta2) * g * g);
                     *p -= options.learning_rate * (*m / c1) / ((*v / c2).sqrt() + eps);
                 }
             }
@@ -262,10 +332,16 @@ mod tests {
         let mut rng = Rng::new(7);
         let (inputs, hidden, outputs, n) = (5, 6, 3, 4);
         let mlp = Mlp::new(vec![0.0; inputs], vec![1.0; inputs], hidden, outputs, &mut rng);
-        let x: Vec<f32> = (0..n * inputs).map(|_| rng.uniform() * 2.0 - 1.0).collect();
-        let y: Vec<f32> = (0..n * outputs).map(|_| if rng.uniform() < 0.5 { 1.0 } else { 0.0 }).collect();
-        let mask: Vec<f32> = (0..n * outputs).map(|_| if rng.uniform() < 0.7 { 1.0 } else { 0.0 }).collect();
-        let keep: Vec<f32> = (0..n * hidden).map(|_| if rng.uniform() < 0.3 { 0.0 } else { 1.0 / 0.7 }).collect();
+        let x: Vec<f32> = (0..n * inputs).map(|_| rng.uniform().mul_add(2.0, -1.0)).collect();
+        let y: Vec<f32> = (0..n * outputs)
+            .map(|_| if rng.uniform() < 0.5 { 1.0 } else { 0.0 })
+            .collect();
+        let mask: Vec<f32> = (0..n * outputs)
+            .map(|_| if rng.uniform() < 0.7 { 1.0 } else { 0.0 })
+            .collect();
+        let keep: Vec<f32> = (0..n * hidden)
+            .map(|_| if rng.uniform() < 0.3 { 0.0 } else { 1.0 / 0.7 })
+            .collect();
         let (_, grads) = mlp.loss_and_grads(&x, &y, &mask, Some(&keep));
         let analytic = [grads.w1, grads.b1, grads.w2, grads.b2];
         for (p, grad) in analytic.iter().enumerate() {
@@ -277,7 +353,10 @@ mod tests {
                 };
                 let numeric = (loss_at(1e-2) - loss_at(-1e-2)) / 2e-2;
                 let diff = (numeric - f64::from(g)).abs();
-                assert!(diff < 1e-3 + 1e-2 * numeric.abs(), "parameter {p}[{i}]: analytic {g} numeric {numeric}");
+                assert!(
+                    diff < 1e-2f64.mul_add(numeric.abs(), 1e-3),
+                    "parameter {p}[{i}]: analytic {g} numeric {numeric}"
+                );
             }
         }
     }
