@@ -1,6 +1,5 @@
-use telegram::TelegramFileId;
-
 use crate::bot::{InternalError, Telegram};
+use telegram::TelegramFileId;
 
 #[derive(Debug, Clone, Copy)]
 pub enum FileKind {
@@ -19,7 +18,6 @@ impl From<&str> for FileKind {
             Self::Tgs
         } else {
             Self::Unknown
-            // Err(anyhow::anyhow!("unknown file type"))
         }
     }
 }

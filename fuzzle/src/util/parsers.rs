@@ -5,7 +5,7 @@ use nom::combinator::{fail, opt, recognize, success};
 use nom::multi::{many1, many1_count, separated_list1};
 use nom::{IResult, Parser};
 
-use super::{Emoji, parse_first_emoji};
+use db::{Emoji, parse_first_emoji};
 
 pub fn sticker_id_literal(input: &str) -> IResult<&str, &str> {
     let (input, result) = recognize(many1(alt((alphanumeric1, tag("-"), tag("_"))))).parse(input)?;
@@ -39,7 +39,6 @@ pub fn parse_emoji(input: &str) -> IResult<&str, Emoji> {
 
 #[cfg(test)]
 mod tests {
-    // use crate::tags::get_default_tag_manager;
 
     use super::*;
 
@@ -55,13 +54,4 @@ mod tests {
         }
         Ok(())
     }
-
-    // #[tokio::test]
-    // async fn parse_tag_literals_from_tag_manager() -> anyhow::Result<()> {
-    //     let tag_manager = get_default_tag_manager(std::env::temp_dir()).await?;
-    //     for tag in tag_manager.get_tags() {
-    //         assert_eq!(Ok(("", tag.as_str())), tag_literal(&tag));
-    //     }
-    //     Ok(())
-    // }
 }

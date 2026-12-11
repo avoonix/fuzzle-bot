@@ -12,28 +12,13 @@ use actix_web::{
 use crate::{
     Config,
     background_tasks::{LiftService, TagManagerService},
-    database::Database,
     services::Services,
     web::shared::AppState,
 };
 
-use super::service;
+use db::Database;
 
-// // The function signature must match the internal middleware requirements
-// async fn cors_middleware<S, B>(
-//     req: ServiceRequest,
-//     srv: &S,
-// ) -> Result<ServiceResponse<B>, actix_web::Error>
-// where
-//     S: Service<ServiceRequest, Response = ServiceResponse<B>, Error = actix_web::Error>,
-// {
-//     let mut res = srv.call(req).await?;
-//     res.headers_mut().insert(
-//         actix_web::http::header::ACCESS_CONTROL_ALLOW_ORIGIN,
-//         actix_web::http::header::HeaderValue::from_static("*"),
-//     );
-//     Ok(res)
-// }
+use super::service;
 
 fn cors_middleware<S, B>(
     req: ServiceRequest,
@@ -78,7 +63,6 @@ pub fn setup_admin_server(
     database: Database,
     tag_manager: TagManagerService,
     lift_service: LiftService,
-    // tag_worker: TagWorker,
     services: Services<env::RealEnv>,
 ) {
     tokio::spawn(async move {
@@ -93,7 +77,6 @@ pub fn setup_admin_server(
                     database: database.clone(),
                     tag_manager: tag_manager.clone(),
                     lift_service: lift_service.clone(),
-                    // tag_worker: tag_worker.clone(),
                     services: services.clone(),
                 }))
                 .service(service::get_banned_sticker_thumbnail)

@@ -1,3 +1,6 @@
+use std::future::Future;
+
+use tracing::{Instrument, Span};
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
 use super::{BotError, InternalError};
@@ -8,10 +11,6 @@ pub fn report_periodic_task_error<T>(result: Result<T, InternalError>) {
         Ok(_) => {}
         Err(err) => tracing::error!("periodic task error: {err:?}"),
     }
-}
-
-pub fn report_internal_error(result: &InternalError) {
-    tracing::error!("handler error: {result:?}");
 }
 
 pub fn report_bot_error(result: &BotError) {
@@ -32,4 +31,19 @@ pub fn report_internal_error_result<T>(result: Result<T, BotError>) {
         Err(BotError::InternalError(error)) => tracing::error!("handler error: {error:?}"),
         Err(BotError::UserError(_)) => {}
     }
+}
+
+pub async fn run_handler<F: Future<Output = Result<(), BotError>>>(
+    span: Span,
+    handler: impl Future<Output = Result<(), BotError>>,
+    show_error: impl FnOnce(BotError) -> F,
+) {
+    async move {
+        if let Err(error) = handler.await {
+            report_bot_error(&error);
+            report_internal_error_result(show_error(error).await);
+        }
+    }
+    .instrument(span)
+    .await;
 }

@@ -15,14 +15,14 @@ use qdrant_edge::{
     IsEmptyCondition, JsonPath, KeywordIndexParamsBuilder, Match, Memory, NamedQuery, OperationError, OrderBy, Payload,
     PayloadFieldSchema, PayloadOps, PayloadSchemaParams, PayloadSelector, PayloadSelectorInclude, PointId,
     PointInsertOperations, PointOperations, PointStructPersisted, PointVectorsPersisted, QuantizationConfig, QueryEnum,
-    QueryRequest, Range, RetrieveRequest, ScoredPoint, ScoringQuery, ScrollRequest, SetPayloadOp, StartFrom,
-    UpdateOperation, UpdateVectorsOp, ValueVariants, VectorInternal, VectorNameConfig, VectorNameOperations,
+    QueryRequest, Range, RecommendQuery, RetrieveRequest, ScoredPoint, ScoringQuery, ScrollRequest, SetPayloadOp,
+    StartFrom, UpdateOperation, UpdateVectorsOp, ValueVariants, VectorInternal, VectorNameConfig, VectorNameOperations,
     VectorOperations, VectorPersisted, VectorStructInternal, VectorStructPersisted, WithPayloadInterface, WithVector,
     external::ordered_float::OrderedFloat,
 };
 use serde_json::{Value, json};
 
-use crate::models::{self, EmbeddingModel, SIMILARITY_PREVIEW};
+use crate::models::{self, EmbeddingModel, SIMILARITY};
 
 const MAX_UNINDEXED_FOR_SIMILAR: usize = 100_000;
 
@@ -98,12 +98,21 @@ pub enum Order {
 }
 
 #[derive(Debug, Clone)]
+pub enum Like {
+    Text(Vec<f32>),
+    Stickers {
+        positive: Vec<String>,
+        negative: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone)]
 pub struct StickerQuery {
     pub tags: Vec<Vec<String>>,
     pub blacklist: Vec<String>,
     pub emojis: Vec<String>,
     pub order: Order,
-    pub similar_to: Option<String>,
+    pub like: Option<Like>,
     pub limit: usize,
     pub offset: usize,
 }
@@ -374,14 +383,18 @@ impl Edge {
         self.similar_ready.load(Ordering::Relaxed)
     }
 
+    pub fn set_similar_ready(&self, ready: bool) {
+        self.similar_ready.store(ready, Ordering::Relaxed);
+    }
+
     pub fn refresh_similar_ready(&self) -> Result<(), EdgeError> {
         let with_vector = self.stickers.count(CountRequest {
-            filter: Some(Filter::new_must(has_vector(SIMILARITY_PREVIEW.id))),
+            filter: Some(Filter::new_must(has_vector(SIMILARITY.id))),
             exact: true,
         })?;
         let ready =
             with_vector.saturating_sub(self.stickers.info()?.indexed_vectors_count) <= MAX_UNINDEXED_FOR_SIMILAR;
-        self.similar_ready.store(ready, Ordering::Relaxed);
+        self.set_similar_ready(ready);
         Ok(())
     }
 
@@ -399,16 +412,21 @@ impl Edge {
         if !query.blacklist.is_empty() {
             must_not.push(any("tags", &query.blacklist));
         }
-        if let Some(file_id) = &query.similar_to {
-            must_not.push(has_id(point_id(Collection::Stickers, file_id)));
-        } else if must.is_empty() {
+        if let Some(Like::Stickers { positive, negative }) = &query.like {
+            must_not.extend(
+                positive
+                    .iter()
+                    .chain(negative)
+                    .map(|file_id| has_id(point_id(Collection::Stickers, file_id))),
+            );
+        } else if query.like.is_none() && must.is_empty() {
             must_not.push(Condition::IsEmpty(IsEmptyCondition::from(path("tags"))));
         }
         filter.must = (!must.is_empty()).then_some(must);
         filter.must_not = Some(must_not);
 
-        let ids = match (&query.similar_to, query.order) {
-            (Some(file_id), _) => self.nearest(filter, file_id, query.offset, query.limit)?,
+        let ids = match (&query.like, query.order) {
+            (Some(like), _) => self.like(filter, like, query.offset, query.limit)?,
             (None, Order::Newest) => {
                 self.ordered(filter, NEWEST_FIELD, Direction::Desc, None, query.offset, query.limit)?
             }
@@ -438,7 +456,9 @@ impl Edge {
                 ids
             }
         };
-        let kind = if query.similar_to.is_some() {
+        let kind = if let Some(Like::Text(_)) = query.like {
+            "text"
+        } else if query.like.is_some() {
             "similar"
         } else if query.tags.is_empty() && !query.emojis.is_empty() {
             "emoji"
@@ -472,25 +492,45 @@ impl Edge {
         Ok(file_ids(points))
     }
 
-    fn nearest(&self, filter: Filter, file_id: &str, offset: usize, limit: usize) -> Result<Vec<String>, EdgeError> {
-        let model = SIMILARITY_PREVIEW.id;
-        let found = self.stickers.retrieve(RetrieveRequest {
-            point_ids: vec![point_id(Collection::Stickers, file_id)],
-            with_payload: Some(WithPayloadInterface::Bool(false)),
-            with_vector: Some(WithVector::Selector(vec![model.to_owned()])),
-        })?;
-        let Some(VectorStructInternal::Named(mut vectors)) = found.into_iter().next().and_then(|record| record.vector)
-        else {
-            return Ok(vec![]);
-        };
-        let Some(vector) = vectors.remove(model) else {
-            return Ok(vec![]);
+    fn like(&self, filter: Filter, like: &Like, offset: usize, limit: usize) -> Result<Vec<String>, EdgeError> {
+        let using = Some(SIMILARITY.id.to_owned());
+        let query = match like {
+            Like::Text(vector) => QueryEnum::Nearest(NamedQuery {
+                query: VectorInternal::Dense(vector.clone()),
+                using,
+            }),
+            Like::Stickers { positive, negative } => {
+                let names = positive.iter().chain(negative).cloned().collect::<Vec<_>>();
+                let mut vectors: HashMap<String, Vec<f32>> = self
+                    .vectors(Collection::Stickers, &SIMILARITY, &names)?
+                    .into_iter()
+                    .collect();
+                let positives = positive
+                    .iter()
+                    .filter_map(|name| vectors.remove(name))
+                    .collect::<Vec<_>>();
+                let negatives = negative
+                    .iter()
+                    .filter_map(|name| vectors.remove(name))
+                    .collect::<Vec<_>>();
+                match (positives.as_slice(), negatives.is_empty()) {
+                    ([], _) => return Ok(vec![]),
+                    ([vector], true) => QueryEnum::Nearest(NamedQuery {
+                        query: VectorInternal::Dense(vector.clone()),
+                        using,
+                    }),
+                    _ => QueryEnum::RecommendBestScore(NamedQuery {
+                        query: RecommendQuery::new(
+                            positives.into_iter().map(VectorInternal::Dense).collect(),
+                            negatives.into_iter().map(VectorInternal::Dense).collect(),
+                        ),
+                        using,
+                    }),
+                }
+            }
         };
         let points = self.stickers.query(QueryRequest {
-            query: Some(ScoringQuery::Vector(QueryEnum::Nearest(NamedQuery {
-                query: vector,
-                using: Some(model.to_owned()),
-            }))),
+            query: Some(ScoringQuery::Vector(query)),
             filter: Some(filter),
             with_payload: include("file_id"),
             offset,

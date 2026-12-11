@@ -11,6 +11,7 @@ workspace = true
 
 [dependencies]
 classifier = { path = "../classifier" }
+db = { path = "../db" }
 
 
 actix-web = { version = "4", features = ["macros"] }
@@ -28,33 +29,19 @@ image = { version = "0.25.9", features = ["webp", "png", "jpeg", "rayon"], defau
 blake2 = { version = "0.11" }
 url = { version = "2.5.8" }
 base64 = { version = "0.23" }
-unicode-segmentation = { version = "1.12.0" }
 rand = { version = "0.10" }
 regex = { version = "1.12.2" }
-diesel = { version = "2.3.6", default-features = false, features = ["sqlite", "chrono", "returning_clauses_for_sqlite_3_35"] }
-libsqlite3-sys = { version = "0.40.0", features = ["bundled"] }
 tikv-jemallocator = { version = "0.7", features = ["profiling"] }
-emojis = { version = "0.9" }
 thiserror = { version = "2.0.18" }
 hex = { version = "0.4.3" }
 ring = { version = "0.17.14" }
-actix-web-lab = { version = "0.29" }
-once_cell = { version = "1.21.3" }
-serde_repr = "0.1.20"
-qdrant-client = { version = "1.20.0" }
-uuid = { version = "1.20.0", features = ["v5"] }
 dedupe = { path = "../dedupe" }
 env = { path = "../env" }
 bytes = "1"
 e621 = { path = "../e621" }
-telegram = { path = "../telegram", features = ["diesel"] }
+telegram = { path = "../telegram" }
 search = { path = "../search" }
-config = { version = "0.15.19", default-features = false, features = ["json"] }
-enum-primitive-derive = "0.3.0"
-num-traits = "0.2.19"
-diesel_migrations = "2.3.1"
 rust-embed = "8.11.0"
-mime_guess = "2.0.5"
 maud = { version = "0.27.0", features = ["actix-web"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "registry"] }
 tracing-actix-web = { version = "0.7" }
@@ -66,12 +53,8 @@ tracing-opentelemetry = "0.34"
 opentelemetry-appender-tracing = "0.33"
 tokio-metrics = { version = "0.5", features = ["metrics-rs-integration"] }
 metrics = "0.24.3"
-sysinfo = "0.40"
 metrics-util = "0.20.1"
-scc = "3.5.4"
-portable-atomic = { version = "1.13.1", features = ["float"] }
 pyroscope = { version = "2", features = ["backend-pprof-rs", "backend-jemalloc"] }
-deadpool = { version = "0.13", features = ["rt_tokio_1"] }
 
 
 
@@ -80,6 +63,5 @@ deadpool = { version = "0.13", features = ["rt_tokio_1"] }
 
 [dev-dependencies]
 env = { path = "../env", features = ["testing"] }
-tonic = "0.14.9"
 
 # the docker build script will add the bin-target-triple option below this line

@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use crate::util::Emoji;
+use db::Emoji;
 
 use super::ScoredTagSuggestion;
 

@@ -1,21 +1,23 @@
+use crate::bot::BotError;
+use crate::bot::not_found;
 use std::collections::HashSet;
 
+use actix_web::web::{Path, Query};
 use actix_web::{
     HttpResponse, Responder,
     http::header,
     web::{self, Json},
 };
-use actix_web_lab::extract::{Path, Query};
 use itertools::Itertools;
 use serde::Deserialize;
 
 use crate::{
     services::{Decision, Feed, PreviewKind, PreviewSettings, Side, TagFeed},
     sticker::fetch_sticker_file,
-    tags::Category,
-    util::{Required, StickerId},
     web::shared::{AppState, thumbnail_cache_control_header},
 };
+
+use db::{Category, StickerId};
 use web::Data;
 
 #[derive(Deserialize)]
@@ -42,7 +44,7 @@ impl TagPub {
 
 #[actix_web::get("/api/tags")]
 #[tracing::instrument(skip(data, query))]
-async fn get_tags(data: Data<AppState>, Query(query): Query<TagQuery>) -> actix_web::Result<impl Responder> {
+async fn get_tags(data: Data<AppState>, Query(query): Query<TagQuery>) -> Result<impl Responder, BotError> {
     let suggested_tags = data
         .tag_manager
         .find_tags(&query.search.split(" ").map(|s| s.to_string()).collect_vec())
@@ -73,7 +75,7 @@ struct FeedBody {
 
 #[actix_web::post("/api/feed/next")]
 #[tracing::instrument(skip(data, body))]
-async fn feed_next(body: Json<FeedBody>, data: Data<AppState>) -> actix_web::Result<impl Responder> {
+async fn feed_next(body: Json<FeedBody>, data: Data<AppState>) -> Result<impl Responder, BotError> {
     let body = body.into_inner();
     Ok(Json(
         data.services
@@ -85,7 +87,8 @@ async fn feed_next(body: Json<FeedBody>, data: Data<AppState>) -> actix_web::Res
 
 #[actix_web::get("/api/feed/item/{file}")]
 #[tracing::instrument(skip(data))]
-async fn feed_item(Path(file): Path<String>, data: Data<AppState>) -> actix_web::Result<impl Responder> {
+async fn feed_item(file: Path<String>, data: Data<AppState>) -> Result<impl Responder, BotError> {
+    let file = file.into_inner();
     Ok(Json(data.services.import.feed_file(&file).await?))
 }
 
@@ -96,17 +99,18 @@ struct SetQuery {
 
 #[actix_web::get("/api/feed/set")]
 #[tracing::instrument(skip(data))]
-async fn feed_set(Query(query): Query<SetQuery>, data: Data<AppState>) -> actix_web::Result<impl Responder> {
+async fn feed_set(Query(query): Query<SetQuery>, data: Data<AppState>) -> Result<impl Responder, BotError> {
     Ok(Json(data.services.import.feed_set(&query.name).await?))
 }
 
 #[actix_web::post("/api/feed/{file}/similar")]
 #[tracing::instrument(skip(data, body))]
 async fn feed_similar(
-    Path(file): Path<String>,
+    file: Path<String>,
     body: Json<SimilarBody>,
     data: Data<AppState>,
-) -> actix_web::Result<impl Responder> {
+) -> Result<impl Responder, BotError> {
+    let file = file.into_inner();
     let body = body.into_inner();
     Ok(Json(
         data.services
@@ -123,7 +127,7 @@ struct ConfirmBody {
 
 #[actix_web::post("/api/feed/confirm")]
 #[tracing::instrument(skip(data, body))]
-async fn feed_confirm(body: Json<ConfirmBody>, data: Data<AppState>) -> actix_web::Result<impl Responder> {
+async fn feed_confirm(body: Json<ConfirmBody>, data: Data<AppState>) -> Result<impl Responder, BotError> {
     data.services.import.confirm_triage(body.into_inner().decisions).await?;
     Ok(Json(()))
 }
@@ -139,7 +143,7 @@ struct PreviewQuery {
 
 #[actix_web::get("/api/model-preview")]
 #[tracing::instrument(skip(data))]
-async fn model_preview(data: Data<AppState>, Query(query): Query<PreviewQuery>) -> actix_web::Result<impl Responder> {
+async fn model_preview(data: Data<AppState>, Query(query): Query<PreviewQuery>) -> Result<impl Responder, BotError> {
     let settings = PreviewSettings {
         model_votes: query.model_votes,
         sure_no: query.sure_no,
@@ -162,7 +166,7 @@ struct TagFeedBody {
 
 #[actix_web::post("/api/tag-feed/next")]
 #[tracing::instrument(skip(data, body))]
-async fn tag_feed_next(body: Json<TagFeedBody>, data: Data<AppState>) -> actix_web::Result<impl Responder> {
+async fn tag_feed_next(body: Json<TagFeedBody>, data: Data<AppState>) -> Result<impl Responder, BotError> {
     let body = body.into_inner();
     Ok(Json(
         data.services
@@ -174,7 +178,8 @@ async fn tag_feed_next(body: Json<TagFeedBody>, data: Data<AppState>) -> actix_w
 
 #[actix_web::get("/api/tag-feed/item/{file}")]
 #[tracing::instrument(skip(data))]
-async fn tag_feed_item(Path(file): Path<String>, data: Data<AppState>) -> actix_web::Result<impl Responder> {
+async fn tag_feed_item(file: Path<String>, data: Data<AppState>) -> Result<impl Responder, BotError> {
+    let file = file.into_inner();
     Ok(Json(
         data.services
             .import
@@ -192,10 +197,11 @@ struct TagVoteBody {
 #[actix_web::post("/api/tag-feed/{file}/vote")]
 #[tracing::instrument(skip(data, body))]
 async fn tag_feed_vote(
-    Path(file): Path<String>,
+    file: Path<String>,
     body: Json<TagVoteBody>,
     data: Data<AppState>,
-) -> actix_web::Result<impl Responder> {
+) -> Result<impl Responder, BotError> {
+    let file = file.into_inner();
     let body = body.into_inner();
     Ok(Json(
         data.services
@@ -207,7 +213,7 @@ async fn tag_feed_vote(
 
 #[actix_web::post("/api/retrain")]
 #[tracing::instrument(skip(data))]
-async fn retrain(data: Data<AppState>) -> actix_web::Result<impl Responder> {
+async fn retrain(data: Data<AppState>) -> Result<impl Responder, BotError> {
     if !data.services.model.request_retrain() {
         return Ok(HttpResponse::Conflict().body("a training run is going"));
     }
@@ -216,23 +222,26 @@ async fn retrain(data: Data<AppState>) -> actix_web::Result<impl Responder> {
 
 #[actix_web::get("/api/retrain")]
 #[tracing::instrument(skip(data))]
-async fn retrain_status(data: Data<AppState>) -> actix_web::Result<impl Responder> {
+async fn retrain_status(data: Data<AppState>) -> Result<impl Responder, BotError> {
     Ok(Json(data.services.model.retrain_status()))
 }
 
 #[actix_web::get("/api/banned-sticker/{sticker_id}/thumbnail.png")]
 #[tracing::instrument(skip(data))]
 async fn get_banned_sticker_thumbnail(
-    Path(sticker_id): Path<StickerId>,
+    sticker_id: Path<StickerId>,
     data: Data<AppState>,
-) -> actix_web::Result<impl Responder> {
+) -> Result<impl Responder, BotError> {
+    let sticker_id = sticker_id.into_inner();
     // TODO: deduplicate from other public service
     let sticker = data
         .database
         .get_banned_sticker_by_sticker_id(&sticker_id)
         .await?
-        .required()?;
-    let file_id = sticker.thumbnail_file_id.required()?;
+        .ok_or_else(|| not_found(format!("banned sticker {sticker_id}")))?;
+    let file_id = sticker
+        .thumbnail_file_id
+        .ok_or_else(|| not_found(format!("thumbnail of banned sticker {sticker_id}")))?;
     let (buf, _) = fetch_sticker_file(file_id, &data.services.bot_api).await?;
     Ok(HttpResponse::Ok()
         .insert_header(thumbnail_cache_control_header())

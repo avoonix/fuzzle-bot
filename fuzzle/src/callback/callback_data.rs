@@ -8,16 +8,15 @@ use nom::sequence::{preceded, terminated};
 use nom::{IResult, Parser};
 
 use nom::{branch::alt, combinator::opt};
-use num_traits::{FromPrimitive, ToPrimitive};
 use serde::{Deserialize, Serialize};
 use std::fmt::Display;
 use telegram::UserId;
 
-use crate::database::{ModerationTaskStatus, StickerOrder};
-
 use crate::message::PrivacyPolicy;
-use crate::tags::Category;
-use crate::util::{StickerId, StickerSetId, sticker_id_literal, tag_literal};
+use crate::util::{sticker_id_literal, tag_literal};
+use db::Category;
+use db::{ModerationTaskStatus, StickerOrder};
+use db::{StickerId, StickerSetId};
 
 fn parse_tag_operation(input: &str) -> IResult<&str, TagOperation> {
     alt((
@@ -161,6 +160,51 @@ impl CallbackData {
 
     pub const fn user_info(user_id: UserId) -> Self {
         Self::UserInfo(user_id)
+    }
+
+    pub const fn replaceable(&self) -> bool {
+        match self {
+            Self::NoAction
+            | Self::Start
+            | Self::Help
+            | Self::Info
+            | Self::Settings
+            | Self::Privacy(_)
+            | Self::Blacklist
+            | Self::PopularTags
+            | Self::GeneralStats
+            | Self::PersonalStats
+            | Self::UserStats
+            | Self::LatestSets
+            | Self::LatestStickers
+            | Self::StickerSetPage { .. }
+            | Self::OwnerPage { .. }
+            | Self::StickerExplorePage { .. }
+            | Self::Sticker { operation: None, .. } => true,
+            Self::Sticker { operation: Some(_), .. }
+            | Self::RemoveLinkedChannel
+            | Self::RemoveLinkedUser
+            | Self::LinkSelf
+            | Self::CreateTag
+            | Self::FeatureOverview
+            | Self::ExitDialog
+            | Self::RemoveBlacklistedTag(_)
+            | Self::RemoveContinuousTag(_)
+            | Self::RemoveAlias(_)
+            | Self::UserInfo(_)
+            | Self::SetOrder(_)
+            | Self::SetCategory(_)
+            | Self::DownloadSticker { .. }
+            | Self::ToggleExampleSticker { .. }
+            | Self::ApplyTags { .. }
+            | Self::FavoriteSticker { .. }
+            | Self::SetLock { .. }
+            | Self::ToggleRecommendSticker { .. }
+            | Self::ChangeSetBannedStatus { .. }
+            | Self::TagListAction { .. }
+            | Self::ChangeModerationTaskStatus { .. }
+            | Self::CreateTagForUser { .. } => false,
+        }
     }
 }
 
@@ -335,14 +379,15 @@ fn parse_order_data(input: &str) -> IResult<&str, CallbackData> {
 
 fn parse_set_category(input: &str) -> IResult<&str, CallbackData> {
     alt((
-        map(preceded(tag("cat;"), u8), |cat| CallbackData::SetCategory(Category::from_u8(cat))),
+        map(preceded(tag("cat;"), u8), |cat| CallbackData::SetCategory(Category::try_from(i64::from(cat)).ok())),
         map(tag("cat;none"), |_| CallbackData::SetCategory(None)),
     ))
     .parse(input)
 }
 
 fn parse_privacy_policy(input: &str) -> IResult<&str, CallbackData> {
-    map(preceded(tag("ppolicy;"), u8), |p| CallbackData::Privacy(PrivacyPolicy::from_u8(p))).parse(input)
+    map(preceded(tag("ppolicy;"), u8), |p| CallbackData::Privacy(PrivacyPolicy::try_from(i64::from(p)).ok()))
+        .parse(input)
 }
 
 fn parse_remove_alias(input: &str) -> IResult<&str, CallbackData> {
@@ -376,7 +421,7 @@ fn parse_moderation_task_tatus(input: &str) -> IResult<&str, CallbackData> {
     let (input, task_id) = i64(input)?;
     let (input, _) = tag(";")(input)?;
     let (input, status) = i64(input)?;
-    let Some(status) = ModerationTaskStatus::from_i64(status) else {
+    let Some(status) = ModerationTaskStatus::try_from(status).ok() else {
         return fail().parse(input);
     };
     Ok((input, CallbackData::ChangeModerationTaskStatus { status, task_id }))
@@ -467,7 +512,7 @@ impl Display for CallbackData {
                 write!(f, "b{moderation_task_id}{action}{set_name}")
             }
             Self::ChangeModerationTaskStatus { status, task_id } => {
-                write!(f, "modtask;{task_id};{}", status.to_i64().unwrap_or_default())
+                write!(f, "modtask;{task_id};{}", i64::from(*status))
             }
             Self::Info => write!(f, "info"),
             Self::UserInfo(user_id) => write!(f, "userinfo;{user_id}"),
@@ -478,13 +523,13 @@ impl Display for CallbackData {
             Self::SetCategory(category) => {
                 let category = category
                     .as_ref()
-                    .map_or_else(|| "none".to_string(), |category| category.to_u8().unwrap_or_default().to_string());
+                    .map_or_else(|| "none".to_string(), |category| i64::from(*category).to_string());
                 write!(f, "cat;{category}")
             }
             Self::Privacy(pp) => {
                 let pp = pp
                     .as_ref()
-                    .map_or_else(|| "0".to_string(), |pp| pp.to_u8().unwrap_or_default().to_string());
+                    .map_or_else(|| "0".to_string(), |pp| i64::from(*pp).to_string());
                 write!(f, "ppolicy;{pp}")
             }
             Self::SetLock { lock, sticker_id } => {

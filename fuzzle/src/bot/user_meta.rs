@@ -1,21 +1,22 @@
+use crate::bot::config::Config;
+use crate::fmetrics::TracedMessage;
+use db::{Database, User};
 use env::Env;
 use std::sync::Arc;
-
-use crate::bot::config::Config;
-use crate::database::{Database, User};
-use crate::fmetrics::TracedMessage;
 use tracing::Instrument;
 
 use telegram::{Update, UserId};
 
 use super::{BotDeps, BotError, RequestContext};
 
-// TODO: this should be refactored; we dont need that many separate service structs
 pub async fn handle_incoming_telegram_update<E: Env>(
     update: Update,
     deps: BotDeps<E>,
+    kind: &'static str,
+    wait_ms: i64,
 ) -> Option<TracedMessage<RequestContext<E>>> {
-    let root_span = tracing::info_span!("handle_incoming_telegram_update");
+    let root_span =
+        tracing::info_span!("handle_incoming_telegram_update", update.kind = kind, update.queue_wait_ms = wait_ms);
     let span = tracing::info_span!(
         parent: root_span.clone(),
         "inject_request_context",
@@ -30,7 +31,6 @@ pub async fn handle_incoming_telegram_update<E: Env>(
                     tag_manager: deps.tag_manager,
                     user: Arc::new(user),
                     lift: deps.lift,
-                    vector_db: deps.vector_db,
                     services: deps.services,
                 },
                 span: root_span,
@@ -47,11 +47,7 @@ pub async fn handle_incoming_telegram_update<E: Env>(
 
 #[tracing::instrument(skip(config, database, update), err(Debug))]
 async fn get_user(update: Update, config: Arc<Config>, database: Database) -> Result<User, BotError> {
-    let Some(user_id) = (match (update.from(), update.chat()) {
-        (Some(user), _) => Some(user.id),
-        (None, Some(chat)) => chat.id.as_user(),
-        (None, None) => None,
-    }) else {
+    let Some(user_id) = update.sender() else {
         return Err(anyhow::anyhow!("user missing from telegram update").into());
     };
 

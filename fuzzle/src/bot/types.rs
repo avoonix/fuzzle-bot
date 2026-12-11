@@ -1,7 +1,6 @@
+use crate::text::Markdown;
 use env::Env;
 use telegram::{Call, ChatId, EditMessageText, InputFile, MessageId, SendDocument, SendMessage, SendMessageDraft};
-
-use crate::text::Markdown;
 
 pub type Telegram<E> = telegram::Client<E>;
 

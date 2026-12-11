@@ -1,6 +1,5 @@
-use itertools::Itertools;
-
 use crate::{background_tasks::TagManagerService, bot::InternalError};
+use itertools::Itertools;
 
 use super::tag_suggestion::ScoredTagSuggestion;
 

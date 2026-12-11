@@ -29,3 +29,23 @@ jobs:
           platforms: linux/arm64
           push: true
           tags: ghcr.io/avoonix/fuzzle-admin-ui:latest
+
+  admin_ui_lint:
+    needs: [admin_ui_docker_image]
+    runs-on: ubuntu-24.04-arm
+    defaults:
+      run:
+        working-directory: admin-ui
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 26
+      - name: Install
+        run: npm ci
+      - name: Oxlint
+        run: npx oxlint .
+      - name: Oxfmt
+        run: npx oxfmt --check src/

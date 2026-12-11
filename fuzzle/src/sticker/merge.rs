@@ -1,3 +1,4 @@
+use crate::bot::not_found;
 use dedupe::same_image;
 use itertools::Itertools;
 
@@ -5,10 +6,10 @@ use search::{Collection, EdgeIndex};
 
 use crate::{
     bot::{InternalError, Telegram},
-    database::{Database, StickerType},
     embedding_models,
-    util::{Required, StickerFileId, StickerId},
 };
+
+use db::{Database, Priority, StickerFileId, StickerId, StickerType};
 
 use super::download::fetch_sticker_file;
 
@@ -18,19 +19,23 @@ async fn get_sticker_file<E: env::Env>(
     telegram: &Telegram<E>,
     sticker_id: &StickerId,
 ) -> Result<Vec<u8>, InternalError> {
-    let sticker_a = database.get_sticker_by_id(sticker_id).await?.required()?;
+    let sticker_a = database
+        .get_sticker_by_id(sticker_id)
+        .await?
+        .ok_or_else(|| not_found(format!("sticker {sticker_id}")))?;
     let (buf, _) = fetch_sticker_file(sticker_a.telegram_file_identifier.clone(), telegram).await?;
     Ok(buf)
 }
 
 /// bump when `same_image` changes, so automerge judges the older pairs again
-const DEDUPE_VERSION: u32 = 1;
+const DEDUPE_VERSION: u32 = 2;
 
 #[must_use]
 pub fn dedupe_method() -> String {
     format!("dedupe-{DEDUPE_VERSION}+{}", embedding_models::DUPLICATES.id)
 }
 
+/// false when Edge's index isn't ready and nothing was judged
 #[tracing::instrument(skip(vector, database, edge, telegram))]
 pub async fn automerge<E: env::Env>(
     sticker_id: &StickerId,
@@ -38,13 +43,13 @@ pub async fn automerge<E: env::Env>(
     database: Database,
     edge: &EdgeIndex,
     telegram: &Telegram<E>,
-) -> Result<(), InternalError> {
+) -> Result<bool, InternalError> {
     let Some(sticker) = database.get_sticker_by_id(sticker_id).await? else {
-        return Ok(());
+        return Ok(true);
     };
     if !edge.blocking(true, |edge| Ok(edge.similar_ready()))? {
-        tracing::info!("edge index not ready, skipping automerge");
-        return Ok(());
+        tracing::info!("edge index not ready, automerge postponed");
+        return Ok(false);
     }
     let model = &embedding_models::DUPLICATES;
     let similar = edge
@@ -66,12 +71,12 @@ pub async fn automerge<E: env::Env>(
         .await?;
 
     if result.is_empty() {
-        return Ok(());
+        return Ok(true);
     }
 
     let buf_a = get_sticker_file(database.clone(), telegram, sticker_id).await?;
     let Some(sticker_a_file) = database.get_sticker_file_by_sticker_id(sticker_id).await? else {
-        return Ok(());
+        return Ok(true);
     };
     for file_hash in most_similar {
         let Some(sticker) = result.iter().find(|r| r.sticker_file_id == file_hash) else {
@@ -92,14 +97,15 @@ pub async fn automerge<E: env::Env>(
             env::blocking(move || thread_span.in_scope(|| within_threshold(buf_a, buf_b))).await??;
 
         if within_thresholds {
-            return determine_canonical_sticker_and_merge(sticker_id.clone(), sticker_id_b, database).await;
+            determine_canonical_sticker_and_merge(sticker_id.clone(), sticker_id_b, database).await?;
+            return Ok(true);
         } else {
             database
                 .add_or_modify_potential_merge(&sticker_a_file.id, &sticker_b_file.id, &method)
                 .await?;
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 #[tracing::instrument(skip(buf_a, buf_b), err(Debug))]
@@ -121,11 +127,11 @@ pub async fn determine_canonical_sticker_and_merge(
     let sticker_file_a = database
         .get_sticker_file_by_sticker_id(&sticker_id_a)
         .await?
-        .required()?;
+        .ok_or_else(|| not_found(format!("file of sticker {sticker_id_a}")))?;
     let sticker_file_b = database
         .get_sticker_file_by_sticker_id(&sticker_id_b)
         .await?
-        .required()?;
+        .ok_or_else(|| not_found(format!("file of sticker {sticker_id_b}")))?;
     let (canonical_file_id, duplicate_file_id) = if sticker_file_a.created_at < sticker_file_b.created_at {
         (&sticker_file_a.id, &sticker_file_b.id)
     } else {
@@ -134,23 +140,14 @@ pub async fn determine_canonical_sticker_and_merge(
     database
         .merge_stickers(canonical_file_id, duplicate_file_id, None)
         .await?;
+    database
+        .queue_set_rescores(
+            vec![canonical_file_id.to_string()],
+            embedding_models::SIGLIP2_SO400M.id,
+            Priority::Maintenance,
+        )
+        .await?;
     Ok(())
 }
-
-// - after inserting new sticker in qdrant: check if inserted sticker is not animated + check if both histogram and embedding similarities are >.99
-//     - if they are, download both full sticker images
-//     - check if the dimensions are identical
-//     - iterate over all pixels and check if all differences are below <the green color in the merge image diff tool> and also count the
-//         number of pixels above that threshold - for now just output that number; then see how high that number for almost identical images is, and
-//         allow merge if it is below a threshold
-
-// pub async fn merge_stickers(canonical_sticker_id: String, duplicate_sticker_id: String) -> Result<(), BotError> {
-
-// // begin transaction
-// // insert file hashes in a "merged_stickers" table
-// // merge all tags
-// // delete one of the sticker files
-// // end transaction
-// }
 
 // TODO: when creating stickers: check if sticker hash is in merged stickers; if it is, change the hash (and check again in loop)

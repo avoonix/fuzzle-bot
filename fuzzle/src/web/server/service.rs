@@ -1,5 +1,6 @@
 #![expect(clippy::same_name_method)]
-
+use crate::bot::BotError;
+use crate::bot::not_found;
 use std::collections::HashSet;
 
 use actix_web::{
@@ -7,43 +8,37 @@ use actix_web::{
     cookie::{Cookie, SameSite, time::Duration},
     error::ErrorUnauthorized,
     get,
-    http::header,
-    web,
-};
-use actix_web_lab::{
-    extract::{Path, Query},
-    header::{CacheControl, CacheDirective},
+    http::header::{self, CacheControl, CacheDirective},
+    web::{self, Path, Query},
 };
 use itertools::Itertools;
 
 use crate::{
     sticker::{create_sticker_thumbnail, fetch_sticker_file},
-    util::{Required, StickerId, StickerSetId},
     web::{
         server::WebAppInitData,
         shared::{AppState, HOUR, thumbnail_cache_control_header},
     },
 };
-use web::Data;
 
 use crate::web::server::auth::AUTH_COOKIE_NAME;
 use crate::web::server::{AuthData, AuthenticatedUser};
+use db::{StickerId, StickerSetId};
+use web::Data;
 
 // TODO: serve static files like robots.txt and favicon.ico
 
 #[actix_web::get("/files/stickers/{sticker_id}/thumbnail.png")]
-// #[tracing::instrument(skip(data, user))]
-async fn sticker_files(
-    Path(sticker_id): Path<StickerId>,
-    data: Data<AppState>,
-    // user: AuthenticatedUser,
-) -> actix_web::Result<impl Responder> {
+async fn sticker_files(sticker_id: Path<StickerId>, data: Data<AppState>) -> Result<impl Responder, BotError> {
+    let sticker_id = sticker_id.into_inner();
     let file = data
         .database
         .get_sticker_file_by_sticker_id(&sticker_id)
         .await?
-        .required()?;
-    let file_id = file.thumbnail_file_id.required()?;
+        .ok_or_else(|| not_found(format!("file of sticker {sticker_id}")))?;
+    let file_id = file
+        .thumbnail_file_id
+        .ok_or_else(|| not_found(format!("thumbnail of sticker {sticker_id}")))?;
     let (buf, _) = fetch_sticker_file(file_id, &data.services.bot_api).await?;
     Ok(HttpResponse::Ok()
         .insert_header(thumbnail_cache_control_header())
@@ -53,11 +48,13 @@ async fn sticker_files(
 
 #[actix_web::get("/thumbnails/sticker-set/{setId}/image.png")]
 #[tracing::instrument(skip(data))]
-async fn sticker_set_thumbnail(
-    Path(set_id): Path<StickerSetId>,
-    data: Data<AppState>,
-) -> actix_web::Result<impl Responder> {
-    let set = data.database.get_sticker_set_by_id(&set_id).await?.required()?;
+async fn sticker_set_thumbnail(set_id: Path<StickerSetId>, data: Data<AppState>) -> Result<impl Responder, BotError> {
+    let set_id = set_id.into_inner();
+    let set = data
+        .database
+        .get_sticker_set_by_id(&set_id)
+        .await?
+        .ok_or_else(|| not_found(format!("sticker set {set_id}")))?;
     if set.last_fetched.is_none() {
         return Ok(HttpResponse::InternalServerError().finish());
     }
@@ -76,9 +73,10 @@ async fn sticker_set_thumbnail(
 #[actix_web::get("/thumbnails/compare-sticker-sets/{setId1}/{setId2}/image.png")]
 #[tracing::instrument(skip(data))]
 async fn sticker_comparison_thumbnail(
-    Path((set_id_a, set_id_b)): Path<(StickerSetId, StickerSetId)>,
+    path: Path<(StickerSetId, StickerSetId)>,
     data: Data<AppState>,
-) -> actix_web::Result<impl Responder> {
+) -> Result<impl Responder, BotError> {
+    let (set_id_a, set_id_b) = path.into_inner();
     let stickers_a = data.database.get_all_stickers_in_set(&set_id_a).await?;
     let stickers_b = data.database.get_all_stickers_in_set(&set_id_b).await?;
     let file_hashes: HashSet<_> = stickers_a.into_iter().map(|s| s.sticker_file_id).collect();
@@ -101,8 +99,8 @@ fn assets_cache_control_header() -> CacheControl {
     } else {
         vec![
             CacheDirective::Public,
-            CacheDirective::StaleWhileRevalidate,
-            CacheDirective::StaleIfError,
+            CacheDirective::Extension("stale-while-revalidate".into(), None),
+            CacheDirective::Extension("stale-if-error".into(), None),
             CacheDirective::MaxAge(1 * HOUR),
         ]
     })
@@ -163,17 +161,26 @@ async fn login_webapp(
         .finish())
 }
 
-use mime_guess::from_path;
 use rust_embed::Embed;
 
 #[derive(Embed)]
 #[folder = "public-assets/"]
 struct Asset;
 
+fn content_type(path: &str) -> &'static str {
+    match path.rsplit_once('.').map(|(_, extension)| extension) {
+        Some("css") => "text/css",
+        Some("ico") => "image/x-icon",
+        Some("js") => "text/javascript",
+        Some("png") => "image/png",
+        _ => "application/octet-stream",
+    }
+}
+
 fn handle_embedded_file(path: &str) -> HttpResponse {
     match Asset::get(path) {
         Some(content) => HttpResponse::Ok()
-            .content_type(from_path(path).first_or_octet_stream().as_ref())
+            .content_type(content_type(path))
             .insert_header(assets_cache_control_header())
             .body(content.data.into_owned()),
         None => HttpResponse::NotFound().body("404 Not Found"),

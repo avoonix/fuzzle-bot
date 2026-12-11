@@ -1,18 +1,20 @@
 #![expect(clippy::future_not_send)]
 
+use crate::background_tasks::TagManagerService;
+use crate::bot::BotError;
+use crate::util::{format_relative_time, group_by_time};
+use crate::web::shared::AppState;
 use actix_web::web::Data;
 use actix_web::web::Form;
-use actix_web::{HttpRequest, Responder, Result as ActixResult, get, post};
-use actix_web_lab::extract::Path;
+use actix_web::web::Path;
+use actix_web::{HttpRequest, Responder, get, post};
 use chrono::DateTime;
+use db::{Emoji, StickerId, StickerSetId, parse_first_emoji};
+use db::{Order, Priority, Sticker, StickerSet};
 use itertools::Itertools;
 use maud::{DOCTYPE, Markup, PreEscaped, html};
+use search::Like;
 use serde::Deserialize;
-
-use crate::background_tasks::TagManagerService;
-use crate::database::{Order, Sticker, StickerSet};
-use crate::util::{Emoji, Required, StickerId, StickerSetId, parse_first_emoji};
-use crate::web::shared::AppState;
 
 use super::OptionalAuthenticatedUser;
 
@@ -22,7 +24,7 @@ pub async fn index(
     data: Data<AppState>,
 
     OptionalAuthenticatedUser { auth_data: _ }: OptionalAuthenticatedUser,
-) -> ActixResult<Markup> {
+) -> Result<Markup, BotError> {
     let host = format!("{}", req.uri());
     let title = "fuzzle bot";
     let desc = "Hi there";
@@ -39,16 +41,6 @@ pub async fn index(
             p {
                 "Furry Telegram Sticker Collector"
             }
-            // div {
-            //     @match auth_data {
-            //         Some(user) => div {
-            //             "user is logged in " (user.id)
-            //         },
-            //         None => div {
-            //             "not logged in"
-            //         }
-            //     }
-            // }
             p {
                 "I organize " (stats.sets) " furry sticker sets • " (stats.taggings) " taggings • " (stats.stickers) " stickers"
             }
@@ -133,7 +125,7 @@ pub fn emoji_list_item(emoji: &Emoji, counter: Option<String>) -> Markup {
 }
 
 #[post("/search-tags")]
-pub async fn search_tags(user_input: Form<SearchTagsForm>, data: Data<AppState>) -> ActixResult<Markup> {
+pub async fn search_tags(user_input: Form<SearchTagsForm>, data: Data<AppState>) -> Result<Markup, BotError> {
     let suggested_tags = data
         .tag_manager
         .find_tags(&user_input.name.split(" ").map(|s| s.to_string()).collect_vec())
@@ -184,12 +176,18 @@ pub fn sticker_set_list_item(set_id: &StickerSetId) -> Markup {
 
 #[get("/set/{setId}")]
 async fn sticker_set(
-    Path(set_id): Path<StickerSetId>,
+    set_id: Path<StickerSetId>,
     data: Data<AppState>,
     req: HttpRequest,
-) -> actix_web::Result<impl Responder> {
-    let set = data.database.get_sticker_set_by_id(&set_id).await?.required()?;
-    set.last_fetched.required()?; // TODO: better error
+) -> Result<impl Responder, BotError> {
+    let set_id = set_id.into_inner();
+    let set = data
+        .database
+        .get_sticker_set_by_id(&set_id)
+        .await?
+        .ok_or_else(|| crate::bot::not_found(format!("sticker set {set_id}")))?;
+    set.last_fetched
+        .ok_or_else(|| crate::bot::not_found(format!("fetched sticker set {set_id}")))?;
     let stickers = data.database.get_all_stickers_in_set(&set_id).await?;
     let overlapping_sets = data
         .database
@@ -198,10 +196,10 @@ async fn sticker_set(
         .into_iter()
         .take(20)
         .collect_vec();
-    let owner_sets = data
-        .database
-        .get_owned_sticker_sets(set.created_by_user_id.required()?, 20, 0)
-        .await?;
+    let owner_sets = match set.created_by_user_id {
+        Some(owner) => data.database.get_owned_sticker_sets(owner, 20, 0).await?,
+        None => vec![],
+    };
     let tags = data.database.get_all_sticker_set_tag_counts(&set_id).await?;
 
     let host = format!("{}", req.uri());
@@ -272,16 +270,21 @@ async fn sticker_set(
 
 #[get("/sticker/{stickerId}")]
 async fn sticker_page(
-    Path(sticker_id): Path<StickerId>,
+    sticker_id: Path<StickerId>,
     data: Data<AppState>,
     req: HttpRequest,
-) -> actix_web::Result<impl Responder> {
+) -> Result<impl Responder, BotError> {
+    let sticker_id = sticker_id.into_inner();
     let set = data
         .database
         .get_sticker_set_by_sticker_id(&sticker_id)
         .await?
-        .required()?;
-    let sticker = data.database.get_sticker_by_id(&sticker_id).await?.required()?;
+        .ok_or_else(|| crate::bot::not_found(format!("set of sticker {sticker_id}")))?;
+    let sticker = data
+        .database
+        .get_sticker_by_id(&sticker_id)
+        .await?
+        .ok_or_else(|| crate::bot::not_found(format!("sticker {sticker_id}")))?;
     let other_sets = data
         .database
         .get_sets_containing_file(&sticker.sticker_file_id)
@@ -293,25 +296,35 @@ async fn sticker_page(
         .database
         .get_sticker_file_by_sticker_id(&sticker_id)
         .await?
-        .required()?;
+        .ok_or_else(|| crate::bot::not_found(format!("file of sticker {sticker_id}")))?;
     let set_stickers = data.database.get_all_stickers_in_set(&set.id).await?;
     let tags = data.database.get_sticker_tags_by_file_id(&file.id).await?;
     let sticker_type = match file.sticker_type {
-        crate::database::StickerType::Animated => "yes (vector/tgs)",
-        crate::database::StickerType::Video => "yes (video)",
-        crate::database::StickerType::Static => "not animated",
+        db::StickerType::Animated => "yes (vector/tgs)",
+        db::StickerType::Video => "yes (video)",
+        db::StickerType::Static => "not animated",
     };
 
-    let similar_embedding = {
-        let (matches, _) = data
-            .services
-            .similarity
-            .find_similar_stickers(sticker_id.clone(), 20, 0)
-            .await?;
-        let stickers = data.services.similarity.matches_to_stickers(matches).await?;
-        stickers.into_iter().map(|(s, _)| s).collect_vec()
+    let file = sticker.sticker_file_id.clone();
+    let found = data
+        .services
+        .import
+        .wait_for_vectors(std::slice::from_ref(&file), Priority::Discovery, None)
+        .await?;
+    let similar_embedding = if found.is_empty() {
+        None
+    } else {
+        let like = Like::Stickers {
+            positive: vec![file.to_string()],
+            negative: vec![],
+        };
+        let blacklist = data.config.default_blacklist.clone();
+        data.services
+            .edge
+            .find_like(like, vec![], blacklist, vec![], 20, 0)
+            .await?
     };
-    let emoji = Emoji::new_from_string_single(sticker.emoji.required()?);
+    let emoji = sticker.emoji.clone().map(Emoji::new_from_string_single);
 
     let host = format!("{}", req.uri());
     let title = "fuzzle bot";
@@ -345,7 +358,9 @@ async fn sticker_page(
                 }
                 div {
                             "Emoji"
-                            (emoji_list_item(&emoji, None))
+                            @if let Some(emoji) = &emoji {
+                                (emoji_list_item(emoji, None))
+                            }
 
                 }
                 div {
@@ -372,10 +387,14 @@ async fn sticker_page(
                         "Similar Embedding"
             }
 
-            div class="grid" {
-                @for sticker in &similar_embedding {
-                    (sticker_list_item(&sticker.id))
+            @if let Some(similar_embedding) = &similar_embedding {
+                div class="grid" {
+                    @for sticker in similar_embedding {
+                        (sticker_list_item(&sticker.id))
+                    }
                 }
+            } @else {
+                p { "Similar stickers aren't ready yet, reload in a minute." }
             }
 
                         div {
@@ -412,33 +431,6 @@ pub async fn not_found() -> impl Responder {
         actix_web::http::StatusCode::NOT_FOUND,
     )
 }
-
-// #[get("/webapp")]
-// pub async fn webapp_entrypoint(start_form: Query<WebAppStart>) -> impl Responder {
-//     dbg!(&start_form.start_param);
-//     (
-//         html! {
-//             html lang="en" {
-//                 head {
-//                     meta charset=(strings::UTF8);
-//                     title { "Loading" }
-//                     script { (PreEscaped(strings::WEBAPP_LOGIN_SCRIPT)) }
-//                 }
-//                 body {
-//                     h1 { "Loading" }
-//                     p { "Loading" }
-//                 }
-//             }
-//         },
-//         actix_web::http::StatusCode::OK,
-//     )
-// }
-
-// #[derive(Deserialize)]
-// struct WebAppStart {
-//     #[serde(rename = "tgWebAppStartParam")]
-//     start_param: Option<WebAppStartParameter>,
-// }
 
 #[derive(Deserialize)]
 struct SearchTagsForm {
@@ -547,11 +539,8 @@ mod strings {
 }
 
 #[get("/tag/{tagId}")]
-async fn tag_page(
-    Path(tag_id): Path<String>,
-    data: Data<AppState>,
-    req: HttpRequest,
-) -> actix_web::Result<impl Responder> {
+async fn tag_page(tag_id: Path<String>, data: Data<AppState>, req: HttpRequest) -> Result<impl Responder, BotError> {
+    let tag_id = tag_id.into_inner();
     // TODO: show the tag type
     let stickers = data
         .services
@@ -600,12 +589,11 @@ async fn tag_page(
 }
 
 #[get("/emoji/{emoji}")]
-async fn emoji_page(
-    Path(emoji): Path<String>,
-    data: Data<AppState>,
-    req: HttpRequest,
-) -> actix_web::Result<impl Responder> {
-    let emoji = parse_first_emoji(&emoji).0.required()?;
+async fn emoji_page(emoji: Path<String>, data: Data<AppState>, req: HttpRequest) -> Result<impl Responder, BotError> {
+    let emoji = emoji.into_inner();
+    let emoji = parse_first_emoji(&emoji)
+        .0
+        .ok_or_else(|| crate::bot::not_found(format!("emoji {emoji}")))?;
     let stickers = data
         .services
         .edge
@@ -661,20 +649,21 @@ async fn emoji_page(
 
 #[get("/set/{setId}/timeline")]
 async fn sticker_set_timeline_page(
-    Path(set_id): Path<StickerSetId>,
+    set_id: Path<StickerSetId>,
     data: Data<AppState>,
     req: HttpRequest,
-) -> actix_web::Result<impl Responder> {
+) -> Result<impl Responder, BotError> {
+    let set_id = set_id.into_inner();
     let set = data // TODO: set is not required
         .database
         .get_sticker_set_by_id(&set_id)
         .await?
-        .required()?;
-    let groups = data
-        .services
-        .sticker
-        .get_sticker_set_timeline(&set_id, chrono::Utc::now().naive_utc())
-        .await?;
+        .ok_or_else(|| crate::bot::not_found(format!("sticker set {set_id}")))?;
+    let now = chrono::Utc::now().naive_utc();
+    let stickers = data.database.get_all_stickers_in_set(&set_id).await?;
+    let groups = group_by_time(stickers, |sticker| sticker.created_at, |at| format_relative_time(at, now))
+        .map(|(_, groups)| groups)
+        .unwrap_or_default();
     let r = groups
         .into_iter()
         .map(|(header, stickers)| TimelineItem {
@@ -786,17 +775,18 @@ pub fn infinite_scroll_trigger(url: impl Into<String>, swap_target: impl Into<St
 }
 
 #[get("/timeline/stickers")]
-async fn sticker_timeline_page(data: Data<AppState>, req: HttpRequest) -> actix_web::Result<impl Responder> {
+async fn sticker_timeline_page(data: Data<AppState>, req: HttpRequest) -> Result<impl Responder, BotError> {
     let host = format!("{}", req.uri());
     let title = "fuzzle bot";
     let desc = "Hi there";
     let lang = "en";
 
-    let Some((after, groups)) = data
-        .services
-        .sticker
-        .get_all_sticker_timeline(100, chrono::Utc::now().naive_utc())
-        .await?
+    let stickers = data
+        .database
+        .get_latest_stickers(100, chrono::Utc::now().naive_utc())
+        .await?;
+    let Some((after, groups)) =
+        group_by_time(stickers, |sticker| sticker.created_at, |at| at.format("%B %-d, %Y ~%l %P").to_string())
     else {
         return Ok(page(&host, title, desc, lang, html! {"End"}));
     };
@@ -818,13 +808,16 @@ async fn sticker_timeline_page(data: Data<AppState>, req: HttpRequest) -> actix_
 }
 
 #[get("/fragment/timeline/stickers/{after}")]
-async fn sticker_timeline_page_fragment(
-    Path(after): Path<i64>,
-    data: Data<AppState>,
-) -> actix_web::Result<impl Responder> {
-    let after = DateTime::from_timestamp(after, 0).required()?.naive_utc();
+async fn sticker_timeline_page_fragment(after: Path<i64>, data: Data<AppState>) -> Result<impl Responder, BotError> {
+    let after = after.into_inner();
+    let after = DateTime::from_timestamp(after, 0)
+        .ok_or_else(|| crate::bot::not_found(format!("time {after}")))?
+        .naive_utc();
     // TODO: fragments should be served with noindex header
-    let Some((after, groups)) = data.services.sticker.get_all_sticker_timeline(100, after).await? else {
+    let stickers = data.database.get_latest_stickers(100, after).await?;
+    let Some((after, groups)) =
+        group_by_time(stickers, |sticker| sticker.created_at, |at| at.format("%B %-d, %Y ~%l %P").to_string())
+    else {
         return Ok(html! {"End"});
     };
     let r = groups
@@ -843,7 +836,7 @@ async fn sticker_timeline_page_fragment(
 }
 
 #[get("/emojis")]
-async fn emojis_page(data: Data<AppState>, req: HttpRequest) -> actix_web::Result<impl Responder> {
+async fn emojis_page(data: Data<AppState>, req: HttpRequest) -> Result<impl Responder, BotError> {
     let emojis = data.database.get_most_used_emojis(300, 0).await?;
     if emojis.is_empty() {
         return Ok(html! {""});
@@ -873,7 +866,8 @@ async fn emojis_page(data: Data<AppState>, req: HttpRequest) -> actix_web::Resul
 }
 
 #[get("/fragment/emojis/{page}")]
-async fn emojis_page_fragment(Path(page): Path<i64>, data: Data<AppState>) -> actix_web::Result<impl Responder> {
+async fn emojis_page_fragment(page: Path<i64>, data: Data<AppState>) -> Result<impl Responder, BotError> {
+    let page = page.into_inner();
     let offset = page * 300; // TODO: higher limit, constant
     let emojis = data.database.get_most_used_emojis(300, offset).await?;
     if emojis.is_empty() {
@@ -892,12 +886,12 @@ async fn emojis_page_fragment(Path(page): Path<i64>, data: Data<AppState>) -> ac
 }
 
 #[get("/timeline/sets")]
-async fn set_timeline_page(data: Data<AppState>, req: HttpRequest) -> actix_web::Result<impl Responder> {
-    let Some((after, groups)) = data
-        .services
-        .sticker
-        .get_all_sticker_set_timeline(100, chrono::Utc::now().naive_utc())
-        .await?
+async fn set_timeline_page(data: Data<AppState>, req: HttpRequest) -> Result<impl Responder, BotError> {
+    let sets = data
+        .database
+        .get_latest_sticker_sets(100, chrono::Utc::now().naive_utc())
+        .await?;
+    let Some((after, groups)) = group_by_time(sets, |set| set.created_at, |at| at.format("%B %-d, %Y").to_string())
     else {
         return Ok(html! {"End"});
     };
@@ -927,10 +921,15 @@ async fn set_timeline_page(data: Data<AppState>, req: HttpRequest) -> actix_web:
 }
 
 #[get("/fragment/timeline/sets/{after}")]
-async fn set_timeline_page_fragment(Path(after): Path<i64>, data: Data<AppState>) -> actix_web::Result<impl Responder> {
-    let after = DateTime::from_timestamp(after, 0).required()?.naive_utc();
+async fn set_timeline_page_fragment(after: Path<i64>, data: Data<AppState>) -> Result<impl Responder, BotError> {
+    let after = after.into_inner();
+    let after = DateTime::from_timestamp(after, 0)
+        .ok_or_else(|| crate::bot::not_found(format!("time {after}")))?
+        .naive_utc();
     // TODO: fragments should be served with noindex header
-    let Some((after, groups)) = data.services.sticker.get_all_sticker_set_timeline(100, after).await? else {
+    let sets = data.database.get_latest_sticker_sets(100, after).await?;
+    let Some((after, groups)) = group_by_time(sets, |set| set.created_at, |at| at.format("%B %-d, %Y").to_string())
+    else {
         return Ok(html! {"End"});
     };
     let r = groups
@@ -952,7 +951,7 @@ async fn set_timeline_page_fragment(Path(after): Path<i64>, data: Data<AppState>
 }
 
 #[get("/tags")]
-async fn tags_page(data: Data<AppState>, req: HttpRequest) -> actix_web::Result<impl Responder> {
+async fn tags_page(data: Data<AppState>, req: HttpRequest) -> Result<impl Responder, BotError> {
     let tags = data.database.get_popular_tags(300, 0).await?;
     if tags.is_empty() {
         return Ok(html! {""});
@@ -982,7 +981,8 @@ async fn tags_page(data: Data<AppState>, req: HttpRequest) -> actix_web::Result<
 }
 
 #[get("/fragment/tags/{page}")]
-async fn tags_page_fragment(Path(page): Path<i64>, data: Data<AppState>) -> actix_web::Result<impl Responder> {
+async fn tags_page_fragment(page: Path<i64>, data: Data<AppState>) -> Result<impl Responder, BotError> {
+    let page = page.into_inner();
     let offset = page * 100; // TODO: higher limit, constant
     let tags = data.database.get_popular_tags(300, offset).await?;
     if tags.is_empty() {
@@ -999,18 +999,3 @@ async fn tags_page_fragment(Path(page): Path<i64>, data: Data<AppState>) -> acti
 
     Ok(content)
 }
-
-// #[derive(Debug)]
-// pub enum WebAppStartParameter {
-//     Home,
-//     StickerSetTimeline { set_id: String },
-//     AllStickerTimeline,
-//     AllStickerSetTimeline,
-//     EmojiList,
-//     TagList,
-// }
-
-// impl WebAppStartParameter {
-//     // fn validate(db: Database)
-//     // impl parse + tostring/display
-// }

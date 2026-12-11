@@ -1,11 +1,5 @@
 // https://github.com/palindrom615/metrics-exporter-otel/blob/otel-publish/metrics-exporter-otel/src
 
-// mod instruments;
-// mod metadata;
-// mod storage;
-// /// FIXME this module is for temporary patch of [metrics]
-// mod metrics_ext;
-
 use metrics::{Counter, Gauge, Histogram, Key, KeyName, Recorder, SharedString, Unit};
 use metrics_util::MetricKind;
 use metrics_util::registry::Registry;
@@ -64,7 +58,7 @@ impl Recorder for OpenTelemetryRecorder {
     }
 }
 
-use scc::HashMap;
+use std::{collections::HashMap, sync::RwLock};
 
 /// A metric description containing unit and textual description.
 ///
@@ -91,28 +85,15 @@ impl MetricDescription {
     }
 }
 
-/// Stores all metric metadata including descriptions and histogram bounds.
-///
-/// This structure maintains a centralized store of metadata for all metrics, providing
-/// lock-free concurrent access through SCC (Scalable Concurrent Collections) HashMaps.
-/// It stores both metric descriptions (with units) and custom histogram bucket boundaries.
-///
-/// # Thread Safety
-///
-/// This structure is designed for high-performance concurrent access. Multiple threads
-/// can safely read and write metadata simultaneously with minimal contention.
+/// Metric descriptions (with units), shared across threads.
 #[derive(Clone, Default)]
 pub struct MetricMetadata {
-    descriptions: Arc<HashMap<(KeyName, MetricKind), MetricDescription>>,
-    histogram_bounds: Arc<HashMap<KeyName, Vec<f64>>>,
+    descriptions: Arc<RwLock<HashMap<(KeyName, MetricKind), MetricDescription>>>,
 }
 
 impl MetricMetadata {
     pub fn new() -> Self {
-        Self {
-            descriptions: Arc::new(HashMap::new()),
-            histogram_bounds: Arc::new(HashMap::new()),
-        }
+        Self::default()
     }
 
     pub fn set_description(
@@ -123,16 +104,19 @@ impl MetricMetadata {
         description: SharedString,
     ) {
         let new_entry = MetricDescription { unit, description };
-        _ = self.descriptions.insert_sync((key_name, metric_kind), new_entry);
+        _ = self
+            .descriptions
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert((key_name, metric_kind), new_entry);
     }
 
     pub fn get_description(&self, key_name: &KeyName, metric_kind: MetricKind) -> Option<MetricDescription> {
         self.descriptions
-            .read_sync(&(key_name.clone(), metric_kind), |_, v| v.clone())
-    }
-
-    pub fn get_histogram_bounds(&self, key_name: &KeyName) -> Option<Vec<f64>> {
-        self.histogram_bounds.read_sync(key_name, |_, v| v.clone())
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&(key_name.clone(), metric_kind))
+            .cloned()
     }
 }
 
@@ -262,13 +246,8 @@ impl Storage<Key> for OtelMetricStorage {
             builder
         };
 
-        // Apply histogram bounds if they exist
-        let bounds = self
-            .metadata
-            .get_histogram_bounds(&key_name)
-            .or_else(|| key_name.as_str().ends_with("_seconds").then(|| SECONDS_BOUNDS.to_vec()));
-        let builder = if let Some(bounds) = bounds {
-            builder.with_boundaries(bounds)
+        let builder = if key_name.as_str().ends_with("_seconds") {
+            builder.with_boundaries(SECONDS_BOUNDS.to_vec())
         } else {
             builder
         };
@@ -285,8 +264,7 @@ const SECONDS_BOUNDS: [f64; 21] = [
 
 use metrics::{CounterFn, GaugeFn, HistogramFn};
 use opentelemetry::metrics::{Histogram as OHistogram, ObservableCounter, ObservableGauge};
-use portable_atomic::{AtomicF64, Ordering};
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub struct OtelCounter {
     #[expect(dead_code)] // prevent from drop
@@ -323,16 +301,16 @@ impl CounterFn for OtelCounter {
 pub struct OtelGauge {
     #[expect(dead_code)] // prevent from drop
     gauge: ObservableGauge<f64>,
-    value: Arc<AtomicF64>,
+    value: Arc<AtomicU64>,
 }
 
 impl OtelGauge {
     pub fn new(gauge_builder: AsyncInstrumentBuilder<ObservableGauge<f64>, f64>, attributes: Vec<KeyValue>) -> Self {
-        let value = Arc::new(AtomicF64::new(0.0));
+        let value = Arc::new(AtomicU64::new(0.0_f64.to_bits()));
         let value_moved = value.clone();
         let otel_gauge = gauge_builder
             .with_callback(move |observer| {
-                observer.observe(value_moved.load(Ordering::Relaxed), &attributes);
+                observer.observe(f64::from_bits(value_moved.load(Ordering::Relaxed)), &attributes);
             })
             .build();
         Self { gauge: otel_gauge, value }
@@ -341,15 +319,15 @@ impl OtelGauge {
 
 impl GaugeFn for OtelGauge {
     fn increment(&self, value: f64) {
-        self.value.fetch_add(value, Ordering::Relaxed);
+        GaugeFn::increment(&*self.value, value);
     }
 
     fn decrement(&self, value: f64) {
-        self.value.fetch_sub(value, Ordering::Relaxed);
+        GaugeFn::decrement(&*self.value, value);
     }
 
     fn set(&self, value: f64) {
-        self.value.store(value, Ordering::Relaxed);
+        GaugeFn::set(&*self.value, value);
     }
 }
 

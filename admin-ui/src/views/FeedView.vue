@@ -17,12 +17,15 @@ interface Item {
   ban: number | null
   visible: number | null
   hide: number | null
+  shadow?: Thresholds
   trained_on: boolean
   pick: Pick | null
   added: boolean
 }
 
 type Pick = 'near_miss' | 'disagreement'
+// ban, visible and hide
+type Thresholds = [number | null, number | null, number | null]
 
 interface SetInfo {
   set: string
@@ -74,24 +77,41 @@ const open = computed(() => decided.value.filter((d) => !d.submitted))
 const sideOf = (decision: Decision) => (decision === 'allow' ? 'allow' : 'ban')
 const column = (side: Decision) => decided.value.filter((d) => sideOf(d.decision) === side).reverse()
 
-const hidOutput = (item: Item) => item.hide_score !== null && item.hide !== null && item.hide_score >= item.hide
-const says = (item: Item, banShift = 0, hideShift = 0): Says | undefined => {
-  if (item.score === null || item.ban === null || item.visible === null) return undefined
-  if (item.score >= item.ban + banShift) return 'ban'
-  if (hidOutput(item)) return 'hide'
-  return item.score >= item.visible + hideShift ? 'hide' : 'visible'
+const hidOutput = (item: Item, hide = item.hide) => item.hide_score !== null && hide !== null && item.hide_score >= hide
+const saysWith = ([ban, visible, hide]: Thresholds, item: Item, banShift = 0, hideShift = 0): Says | undefined => {
+  if (item.score === null || ban === null || visible === null) return undefined
+  if (item.score >= ban + banShift) return 'ban'
+  if (hidOutput(item, hide)) return 'hide'
+  return item.score >= visible + hideShift ? 'hide' : 'visible'
 }
-const modelBans = (item: Item) => says(item) === 'ban' || (hideAsBan.value && says(item) === 'hide')
-const modelRight = (d: Decided) => (says(d.item) && d.decision !== 'hide' ? modelBans(d.item) === (d.decision === 'ban') : undefined)
+const says = (item: Item, banShift = 0, hideShift = 0) =>
+  saysWith([item.ban, item.visible, item.hide], item, banShift, hideShift)
+const shadowSays = (item: Item, banShift = 0, hideShift = 0) =>
+  item.shadow ? saysWith(item.shadow, item, banShift, hideShift) : undefined
+const bansBy = (said: Says | undefined) => said === 'ban' || (hideAsBan.value && said === 'hide')
+const modelBans = (item: Item) => bansBy(says(item))
+const rightBy = (said: (item: Item) => Says | undefined) => (d: Decided) =>
+  said(d.item) && d.decision !== 'hide' ? bansBy(said(d.item)) === (d.decision === 'ban') : undefined
+const modelRight = rightBy(says)
+const shadowRight = rightBy(shadowSays)
 
-const counted = computed(() => decided.value.filter((d) => d.decision !== 'hide' && !d.item.added && !d.item.pick && !d.item.trained_on))
+const counted = computed(() =>
+  decided.value.filter((d) => d.decision !== 'hide' && !d.item.added && !d.item.pick && !d.item.trained_on),
+)
 const hides = computed(() => {
   const list = decided.value.filter((d) => d.decision === 'hide' && !d.item.trained_on)
   return {
     of: list.length,
     hidden: list.filter((d) => says(d.item) === 'hide').length,
     output: list.filter((d) => hidOutput(d.item)).length,
-    band: list.filter((d) => d.item.score !== null && d.item.visible !== null && d.item.ban !== null && d.item.score >= d.item.visible && d.item.score < d.item.ban).length,
+    band: list.filter(
+      (d) =>
+        d.item.score !== null &&
+        d.item.visible !== null &&
+        d.item.ban !== null &&
+        d.item.score >= d.item.visible &&
+        d.item.score < d.item.ban,
+    ).length,
   }
 })
 const added = computed(() => decided.value.filter((d) => d.item.added && !d.item.trained_on))
@@ -100,7 +120,8 @@ const agreed = (list: Decided[], right: (d: Decided) => boolean | undefined) => 
   const judged = list.filter((d) => right(d) !== undefined)
   return { right: judged.filter((d) => right(d)).length, of: judged.length }
 }
-const share = ({ right, of }: { right: number; of: number }) => `${right} / ${of}` + (of ? ` (${Math.round((100 * right) / of)}%)` : '')
+const share = ({ right, of }: { right: number; of: number }) =>
+  `${right} / ${of}` + (of ? ` (${Math.round((100 * right) / of)}%)` : '')
 
 const whatIf = (bansAt: (item: Item, shift: number) => boolean | undefined) =>
   OFFSETS.map((offset) => ({
@@ -109,17 +130,38 @@ const whatIf = (bansAt: (item: Item, shift: number) => boolean | undefined) =>
   }))
 const best = (cells: { wrong: number; missed: number }[]) =>
   cells.reduce((best, cell, i) => (cell.wrong + cell.missed < cells[best]!.wrong + cells[best]!.missed ? i : best), 2)
-const banRow = computed(() => whatIf((item, shift) => (says(item) ? says(item, shift) === 'ban' : undefined)))
-const hideRow = computed(() => whatIf((item, shift) => (says(item) ? says(item, 0, shift) !== 'visible' : undefined)))
+const banRow = (said: typeof says) => whatIf((item, shift) => (said(item) ? said(item, shift) === 'ban' : undefined))
+const hideRow = (said: typeof says) =>
+  whatIf((item, shift) => (said(item) ? said(item, 0, shift) !== 'visible' : undefined))
 const latest = computed(() => [...decided.value].reverse().find((d) => d.item.ban !== null)?.item)
+const latestShadow = computed(() => [...decided.value].reverse().find((d) => d.item.shadow?.[0] != null)?.item)
 const rows = computed(() => [
-  { title: 'model, ban threshold', now: latest.value?.ban, cells: banRow.value, labels: ['wrong bans', 'missed'] },
-  { title: 'model, hide threshold', now: latest.value?.visible, cells: hideRow.value, labels: ['hid allowed', 'left visible'] },
+  { title: 'model, ban threshold', now: latest.value?.ban, cells: banRow(says), labels: ['wrong bans', 'missed'] },
+  {
+    title: 'model, hide threshold',
+    now: latest.value?.visible,
+    cells: hideRow(says),
+    labels: ['hid allowed', 'left visible'],
+  },
+  {
+    title: 'shadow rule, ban threshold',
+    now: latestShadow.value?.shadow?.[0],
+    cells: banRow(shadowSays),
+    labels: ['wrong bans', 'missed'],
+  },
+  {
+    title: 'shadow rule, hide threshold',
+    now: latestShadow.value?.shadow?.[1],
+    cells: hideRow(shadowSays),
+    labels: ['hid allowed', 'left visible'],
+  },
 ])
 const counts = computed(() => ({
   bans: counted.value.filter((d) => d.decision === 'ban').length,
   ban: counted.value.filter((d) => says(d.item) === 'ban').length,
   hide: counted.value.filter((d) => says(d.item) === 'hide').length,
+  shadowBan: counted.value.filter((d) => shadowSays(d.item) === 'ban').length,
+  shadowHide: counted.value.filter((d) => shadowSays(d.item) === 'hide').length,
   trained: decided.value.filter((d) => d.item.trained_on).length,
 }))
 
@@ -131,7 +173,8 @@ const request = async (url: string, init?: RequestInit) => {
   }
   return response.json()
 }
-const post = (url: string, body: unknown) => request(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+const post = (url: string, body: unknown) =>
+  request(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
 const onPage = () => [...queue.value, ...open.value.map((d) => d.item)].map((item) => item.file).concat(toAdd.value)
 
 // added stickers go after the next few, behind earlier additions, so nothing changes under a key on its way
@@ -163,7 +206,10 @@ const load = async (started: number) => {
 const fill = () => {
   const started = generation
   const parallel = feed.value === 'banned' ? PARALLEL : 1
-  while (running.value < parallel && (toAdd.value.length > 0 || (queue.value.length + running.value < AHEAD && !exhausted.value))) {
+  while (
+    running.value < parallel &&
+    (toAdd.value.length > 0 || (queue.value.length + running.value < AHEAD && !exhausted.value))
+  ) {
     running.value++
     load(started).then((ok) => {
       running.value--
@@ -189,7 +235,10 @@ const submit = async (list: Decided[] = open.value) => {
 
 const similar = async (item: Item, side: 'banned' | 'live') => {
   try {
-    const files: string[] = await post(`/api/feed/${encodeURIComponent(item.file)}/similar`, { side, exclude: onPage() })
+    const files: string[] = await post(`/api/feed/${encodeURIComponent(item.file)}/similar`, {
+      side,
+      exclude: onPage(),
+    })
     toAdd.value.push(...files.filter((file) => !onPage().includes(file)))
     fill()
   } catch {
@@ -204,7 +253,8 @@ const decide = (decision: Decision | 'skip') => {
   if (decision !== 'skip') {
     decided.value.push({ item, decision, submitted: false })
     const modelSaid = says(item) ? modelBans(item) : undefined
-    if (feed.value !== 'set' && decision !== 'hide' && modelSaid !== undefined && modelSaid !== (decision === 'ban')) similar(item, modelSaid ? 'banned' : 'live')
+    if (feed.value !== 'set' && decision !== 'hide' && modelSaid !== undefined && modelSaid !== (decision === 'ban'))
+      similar(item, modelSaid ? 'banned' : 'live')
     const older = (['allow', 'ban'] as Decision[]).flatMap((side) => {
       const list = open.value.filter((o) => sideOf(o.decision) === side)
       return list.slice(0, Math.max(0, list.length - OPEN))
@@ -218,7 +268,10 @@ const undo = () => {
   const last = undoable.value.pop()
   if (!last) return
   if (last.decision !== 'skip') {
-    decided.value.splice(decided.value.findIndex((d) => !d.submitted && d.item.file === last.item.file), 1)
+    decided.value.splice(
+      decided.value.findIndex((d) => !d.submitted && d.item.file === last.item.file),
+      1,
+    )
   }
   queue.value.unshift(last.item)
 }
@@ -311,53 +364,86 @@ const signed = (value: number) => (value > 0 ? `+${value.toFixed(2)}` : value.to
       <span v-if="error" class="text-error">{{ error }}</span>
     </div>
 
-    <v-alert v-if="setInfo?.queued" type="info" density="compact" class="my-2">Not imported yet, queued; try again in a minute</v-alert>
+    <v-alert v-if="setInfo?.queued" type="info" density="compact" class="my-2"
+      >Not imported yet, queued; try again in a minute</v-alert
+    >
     <v-alert v-if="setInfo?.removed" type="warning" density="compact" class="my-2">
       Set removed ({{ setInfo.removed[0] === 0 ? 'manual' : 'automatic' }}, {{ setInfo.removed[1] }})
     </v-alert>
 
     <div class="d-flex ga-4 flex-wrap">
       <v-card class="pa-3 flex-grow-1">
-        <div class="text-subtitle-1">
-          Model: agreed {{ share(agreed(counted, modelRight)) }} · would ban {{ counts.ban }}, hide {{ counts.hide }}, you banned {{ counts.bans }}
+        <div class="text-body-large">
+          Model: agreed {{ share(agreed(counted, modelRight)) }} · would ban {{ counts.ban }}, hide {{ counts.hide }},
+          you banned {{ counts.bans }}
         </div>
-        <div class="text-body-2">
-          Added and one-set stickers (not counted): model {{ share(agreed(added, modelRight)) }} ·
-          near misses: model {{ share(agreed(picked('near_miss'), modelRight)) }} ·
-          disagreements: model {{ share(agreed(picked('disagreement'), modelRight)) }} ·
-          {{ counts.trained }} trained on (not counted) · hides (not counted): the model would have hidden {{ hides.hidden }} of {{ hides.of }}
-          (hide output {{ hides.output }}, ban output's band {{ hides.band }})
+        <div class="text-body-large">
+          Shadow rule: agreed {{ share(agreed(counted, shadowRight)) }} · would ban {{ counts.shadowBan }}, hide
+          {{ counts.shadowHide }}
+        </div>
+        <div class="text-body-medium">
+          Added and one-set stickers (not counted): model {{ share(agreed(added, modelRight)) }} · near misses: model
+          {{ share(agreed(picked('near_miss'), modelRight)) }} · disagreements: model
+          {{ share(agreed(picked('disagreement'), modelRight)) }} · {{ counts.trained }} trained on (not counted) ·
+          hides (not counted): the model would have hidden {{ hides.hidden }} of {{ hides.of }} (hide output
+          {{ hides.output }}, ban output's band {{ hides.band }})
         </div>
       </v-card>
       <v-card v-for="row in rows" :key="row.title" class="pa-3 flex-grow-1">
-        <div class="text-body-2">What if the {{ row.title }} were different ({{ row.labels[0] }} · {{ row.labels[1] }}):</div>
+        <div class="text-body-medium">
+          What if the {{ row.title }} were different ({{ row.labels[0] }} · {{ row.labels[1] }}):
+        </div>
         <div class="d-flex ga-1 mt-1">
           <div v-for="(cell, i) in row.cells" :key="i" :class="{ now: i === 2 }" class="cell">
-            <div class="text-caption">{{ i === 2 ? `now ${row.now?.toFixed(2) ?? ''}` : signed(OFFSETS[i]! * STEP) }}</div>
-            <div :class="{ 'text-success font-weight-bold': i === best(row.cells) }">{{ cell.wrong }} · {{ cell.missed }}</div>
+            <div class="text-body-small">
+              {{ i === 2 ? `now ${row.now?.toFixed(2) ?? ''}` : signed(OFFSETS[i]! * STEP) }}
+            </div>
+            <div :class="{ 'text-success font-weight-bold': i === best(row.cells) }">
+              {{ cell.wrong }} · {{ cell.missed }}
+            </div>
           </div>
         </div>
       </v-card>
     </div>
 
     <div class="columns mt-4">
-      <div v-for="decision in ['allow', 'ban'] as Decision[]" :key="decision" :style="{ order: decision === 'allow' ? 0 : 2 }">
+      <div
+        v-for="decision in ['allow', 'ban'] as Decision[]"
+        :key="decision"
+        :style="{ order: decision === 'allow' ? 0 : 2 }"
+      >
         <h3 :class="decision === 'allow' ? 'text-success' : 'text-error'">
           {{ decision === 'allow' ? `← Allowed (${column('allow').length})` : `Banned (${column('ban').length}) →` }}
         </h3>
-        <div v-for="(d, i) in column(decision).slice(0, SHOWN)" :key="`${d.item.file}-${column(decision).length - i}`" :class="{ submitted: d.submitted }" class="decided">
+        <div
+          v-for="(d, i) in column(decision).slice(0, SHOWN)"
+          :key="`${d.item.file}-${column(decision).length - i}`"
+          :class="{ submitted: d.submitted }"
+          class="decided"
+        >
           <img :src="d.item.thumbnail" loading="lazy" width="80" height="80" />
           <div>
             <div>
-              Model: <b :class="mark(modelRight(d))">{{ says(d.item) ? says(d.item) + tick(modelRight(d)) : 'no score' }}</b>
-              <span v-if="d.item.score !== null" class="text-caption"> score {{ d.item.score.toFixed(2) }}</span>
+              Model:
+              <b :class="mark(modelRight(d))">{{ says(d.item) ? says(d.item) + tick(modelRight(d)) : 'no score' }}</b>
+              <span v-if="d.item.score !== null" class="text-body-small"> score {{ d.item.score.toFixed(2) }}</span>
             </div>
-            <div class="text-caption">
-              <span v-if="d.decision === 'hide'">hidden · </span><span v-if="d.item.added">added · </span><span v-if="d.item.pick">{{ d.item.pick.replace('_', ' ') }} · </span><span v-if="d.item.trained_on">trained on · </span><span v-if="d.submitted">submitted</span>
+            <div>
+              Shadow rule:
+              <b :class="mark(shadowRight(d))">{{
+                shadowSays(d.item) ? shadowSays(d.item) + tick(shadowRight(d)) : 'unjudged'
+              }}</b>
+            </div>
+            <div class="text-body-small">
+              <span v-if="d.decision === 'hide'">hidden · </span><span v-if="d.item.added">added · </span
+              ><span v-if="d.item.pick">{{ d.item.pick.replace('_', ' ') }} · </span
+              ><span v-if="d.item.trained_on">trained on · </span><span v-if="d.submitted">submitted</span>
             </div>
           </div>
         </div>
-        <div v-if="column(decision).length > SHOWN" class="text-caption">+ {{ column(decision).length - SHOWN }} more</div>
+        <div v-if="column(decision).length > SHOWN" class="text-body-small">
+          + {{ column(decision).length - SHOWN }} more
+        </div>
       </div>
 
       <div style="order: 1">
@@ -367,13 +453,15 @@ const signed = (value: number) => (value > 0 ? `+${value.toFixed(2)}` : value.to
           <div>
             <div v-if="item.added && feed !== 'set'" class="text-warning">added</div>
             <a href="#" @click.prevent="showSet(item.set)">{{ item.title ?? item.set }}</a>
-            <a :href="`https://t.me/addstickers/${item.set}`" target="_blank" class="ml-1 text-caption">↗</a>
-            <div v-if="feed === 'set' && (item.allowed || item.hide_marked)" class="text-caption">{{ item.allowed ? 'allowed' : 'hidden' }}</div>
-            <div v-if="item.reason !== null" class="text-caption">{{ reasons[item.reason] }} {{ item.at }}</div>
-            <div v-if="i === 0" class="text-caption font-italic">verdicts hidden until you decide</div>
+            <a :href="`https://t.me/addstickers/${item.set}`" target="_blank" class="ml-1 text-body-small">↗</a>
+            <div v-if="feed === 'set' && (item.allowed || item.hide_marked)" class="text-body-small">
+              {{ item.allowed ? 'allowed' : 'hidden' }}
+            </div>
+            <div v-if="item.reason !== null" class="text-body-small">{{ reasons[item.reason] }} {{ item.at }}</div>
+            <div v-if="i === 0" class="text-body-small font-italic">verdicts hidden until you decide</div>
           </div>
         </div>
-        <div class="text-caption font-italic">
+        <div class="text-body-small font-italic">
           {{ running ? 'loading next sticker…' : exhausted && !queue.length ? 'no more stickers' : '' }}
         </div>
       </div>

@@ -1,10 +1,13 @@
+use std::borrow::Cow;
+
 use image::DynamicImage;
 
 const STICKER_SIZE: u32 = 512;
-const SIGMA: f32 = 3.0;
+const CHANNELS: [(f32, f32, f32); 4] = [(1.0, 4.0, 7.0), (3.0, 1.0, 8.0), (3.0, 1.0, 8.0), (1.0, 4.0, 7.0)];
 const MAX_NOISE: f32 = 20.0;
-const NOISE_FLOOR: f32 = 8.0;
-const MAX_PEAK_RATIO: f32 = 0.82;
+const MAX_PEAK_RATIO: f32 = 6.5;
+const BLOCK: usize = 4;
+const WIDE_SIGMA: f32 = 2.0;
 
 #[derive(Debug, thiserror::Error)]
 #[error("sticker image is {width}x{height}, expected 512 px on its longer side")]
@@ -25,9 +28,12 @@ pub fn same_image(a: &DynamicImage, b: &DynamicImage) -> Result<bool, Unexpected
     let (w, h) = (a.width() as usize, a.height() as usize);
     let (a, b) = (planes(a), planes(b));
     let visible: Vec<bool> = a[3].iter().zip(&b[3]).map(|(x, y)| x.max(*y) > 0.0).collect();
-    Ok((0..4).all(|c| {
+    Ok(CHANNELS.iter().enumerate().all(|(c, &(sigma, floor, wide))| {
         let d: Vec<f32> = a[c].iter().zip(&b[c]).map(|(x, y)| x - y).collect();
-        let mut v: Vec<f32> = blur(&d, w, h)
+        if wide_peak(&d, &visible, w, h) >= wide {
+            return false;
+        }
+        let mut v: Vec<f32> = blur(&d, w, h, sigma)
             .into_iter()
             .zip(&visible)
             .filter(|(_, v)| **v)
@@ -36,58 +42,89 @@ pub fn same_image(a: &DynamicImage, b: &DynamicImage) -> Result<bool, Unexpected
         if v.is_empty() {
             return true;
         }
-        let p99 = (v.len() - 1) * 99 / 100;
-        let (_, noise, above) = v.select_nth_unstable_by(p99, f32::total_cmp);
+        let p90 = (v.len() - 1) * 9 / 10;
+        let (_, noise, above) = v.select_nth_unstable_by(p90, f32::total_cmp);
         let noise = *noise;
         let peak = above.iter().copied().fold(noise, f32::max);
-        noise < MAX_NOISE && peak / (noise + NOISE_FLOOR) < MAX_PEAK_RATIO
+        noise < MAX_NOISE && peak / (noise + floor) < MAX_PEAK_RATIO
     }))
 }
 
 fn planes(img: &DynamicImage) -> [Vec<f32>; 4] {
-    let img = img.to_rgba8();
-    let mut p: [Vec<f32>; 4] = Default::default();
-    for px in img.pixels() {
-        let a = f32::from(px.0[3]) / 255.0;
-        let (r, g, b) = (f32::from(px.0[0]) * a, f32::from(px.0[1]) * a, f32::from(px.0[2]) * a);
-        p[0].push(0.114f32.mul_add(b, 0.587f32.mul_add(g, 0.299 * r)));
-        p[1].push(0.5f32.mul_add(b, 0.3313f32.mul_add(-g, -0.1687 * r)));
-        p[2].push(0.0813f32.mul_add(-b, 0.4187f32.mul_add(-g, 0.5 * r)));
-        p[3].push(f32::from(px.0[3]));
+    let img = img.as_rgba8().map_or_else(|| Cow::Owned(img.to_rgba8()), Cow::Borrowed);
+    let n = img.len() / 4;
+    let [mut y, mut cb, mut cr, mut al] = std::array::from_fn(|_| vec![0.0; n]);
+    let out = y.iter_mut().zip(&mut cb).zip(&mut cr).zip(&mut al);
+    for (px, (((y, cb), cr), al)) in img.as_raw().as_chunks::<4>().0.iter().zip(out) {
+        let a = f32::from(px[3]) / 255.0;
+        let (r, g, b) = (f32::from(px[0]) * a, f32::from(px[1]) * a, f32::from(px[2]) * a);
+        *y = 0.114f32.mul_add(b, 0.587f32.mul_add(g, 0.299 * r));
+        *cb = 0.5f32.mul_add(b, 0.3313f32.mul_add(-g, -0.1687 * r));
+        *cr = 0.0813f32.mul_add(-b, 0.4187f32.mul_add(-g, 0.5 * r));
+        *al = f32::from(px[3]);
     }
-    p
+    [y, cb, cr, al]
 }
 
-fn blur(v: &[f32], w: usize, h: usize) -> Vec<f32> {
-    #[expect(clippy::cast_possible_truncation)]
-    let r = (3.0 * SIGMA).ceil() as isize;
-    let k: Vec<f32> = (-r..=r)
-        .map(|i| (-(i * i) as f32 / (2.0 * SIGMA * SIGMA)).exp())
-        .collect();
-    let sum: f32 = k.iter().sum();
-    let k: Vec<f32> = k.iter().map(|x| x / sum).collect();
-    let pass = |v: &[f32], horizontal: bool| {
-        let mut out = vec![0.0; w * h];
-        for y in 0..h {
-            for x in 0..w {
-                out[y * w + x] = k
-                    .iter()
-                    .enumerate()
-                    .map(|(j, kj)| {
-                        let o = j.cast_signed() - r;
-                        let (xx, yy) = if horizontal {
-                            (x.saturating_add_signed(o).min(w - 1), y)
-                        } else {
-                            (x, y.saturating_add_signed(o).min(h - 1))
-                        };
-                        kj * v[yy * w + xx]
-                    })
-                    .sum();
-            }
+#[expect(clippy::cast_possible_truncation)]
+fn wide_peak(d: &[f32], visible: &[bool], w: usize, h: usize) -> f32 {
+    let (bw, bh) = (w.div_ceil(BLOCK), h.div_ceil(BLOCK));
+    let (mut sum, mut count, mut seen) = (vec![0.0; bw * bh], vec![0u8; bw * bh], vec![false; bw * bh]);
+    for (y, (row, vis)) in d.chunks_exact(w).zip(visible.chunks_exact(w)).enumerate() {
+        let i = y / BLOCK * bw;
+        let blocks = sum[i..i + bw]
+            .iter_mut()
+            .zip(&mut count[i..i + bw])
+            .zip(&mut seen[i..i + bw]);
+        for (((sum, count), seen), (row, vis)) in blocks.zip(row.chunks(BLOCK).zip(vis.chunks(BLOCK))) {
+            *sum += row.iter().sum::<f32>();
+            *count += row.len() as u8;
+            *seen |= vis.contains(&true);
         }
-        out
-    };
-    pass(&pass(v, true), false)
+    }
+    let mean: Vec<f32> = sum.iter().zip(&count).map(|(s, n)| s / f32::from(*n)).collect();
+    blur(&mean, bw, bh, WIDE_SIGMA)
+        .into_iter()
+        .zip(&seen)
+        .filter(|(_, s)| **s)
+        .fold(0.0, |m, (x, _)| x.abs().max(m))
+}
+
+fn blur(v: &[f32], w: usize, h: usize, sigma: f32) -> Vec<f32> {
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let r = (3.0 * sigma).ceil() as usize;
+    #[expect(clippy::cast_precision_loss)]
+    let k: Vec<f32> = (0..=r)
+        .map(|i| (-((i * i) as f32) / (2.0 * sigma * sigma)).exp())
+        .collect();
+    let sum = 2.0f32.mul_add(k[1..].iter().sum::<f32>(), k[0]);
+    let k: Vec<f32> = k.iter().map(|x| x / sum).collect();
+    let mut tmp = vec![0.0; w * h];
+    let mut row = vec![0.0; w + 2 * r];
+    for (src, dst) in v.chunks_exact(w).zip(tmp.chunks_exact_mut(w)) {
+        row[..r].fill(src[0]);
+        row[r..r + w].copy_from_slice(src);
+        row[r + w..].fill(src[w - 1]);
+        add_pair(dst, &row[r..r + w], &row[r..r + w], k[0] / 2.0);
+        for (j, kj) in k.iter().enumerate().skip(1) {
+            add_pair(dst, &row[r - j..r - j + w], &row[r + j..r + j + w], *kj);
+        }
+    }
+    let mut out = vec![0.0; w * h];
+    let line = |y: usize| &tmp[y * w..(y + 1) * w];
+    for (y, dst) in out.chunks_exact_mut(w).enumerate() {
+        add_pair(dst, line(y), line(y), k[0] / 2.0);
+        for (j, kj) in k.iter().enumerate().skip(1) {
+            add_pair(dst, line(y.saturating_sub(j)), line((y + j).min(h - 1)), *kj);
+        }
+    }
+    out
+}
+
+fn add_pair(dst: &mut [f32], a: &[f32], b: &[f32], k: f32) {
+    for ((d, a), b) in dst.iter_mut().zip(a).zip(b) {
+        *d = (a + b).mul_add(k, *d);
+    }
 }
 
 #[cfg(test)]
@@ -190,14 +227,7 @@ mod tests {
     #[test]
     fn detects_same_stickers() {
         let stats = test_case_iter("same", true);
-        assert!(
-            stats.successful >= 394,
-            "{} detected as same, pairs detected as different: {:?}",
-            stats.successful,
-            stats.not_successful_pairs
-        );
-        // ideally, this would be 0, but we'll need to do something more sophisticated for that ._.
-        // assert_eq!(stats.not_successful, 0);
+        assert_eq!(stats.not_successful, 0, "pairs detected as different: {:?}", stats.not_successful_pairs);
     }
 
     #[test]

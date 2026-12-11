@@ -1,15 +1,14 @@
-use env::Env;
-use itertools::Itertools;
-use search::models::{SIGLIP2_SO400M, Store};
-use serde::{Deserialize, Serialize};
-
 use crate::background_tasks::{LiftService, TagManagerService};
 use crate::bot::InternalError;
 use crate::classifiers::tag_model::{LIKELY_YES_TARGETS, Levels, SURE_YES_TARGETS};
-use crate::database::FeedRow;
 use crate::message::shown_suggestions;
 use crate::tags::suggest_tags;
-use crate::util::{StickerFileId, StickerId};
+use db::{FeedRow, Priority};
+use db::{StickerFileId, StickerId};
+use env::Env;
+use itertools::Itertools;
+use search::models::SIGLIP2_SO400M;
+use serde::{Deserialize, Serialize};
 use telegram::UserId;
 
 use super::{ImportService, triage::thumbnail};
@@ -180,8 +179,8 @@ impl<E: Env> ImportService<E> {
         if self.model.tag_model().is_none() {
             return Ok(None);
         }
-        if self.store_configured(Store::Edge) {
-            self.embed_file(&row.file, &SIGLIP2_SO400M).await?;
+        if self.edge.index().is_configured() {
+            self.embed_file(&row.file, &SIGLIP2_SO400M, Priority::Person).await?;
         }
         if self
             .database
@@ -239,7 +238,6 @@ impl<E: Env> ImportService<E> {
             tag_manager,
             self.database.clone(),
             lift,
-            None,
             self.model.suggestions(&file).await?,
         )
         .await

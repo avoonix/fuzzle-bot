@@ -5,6 +5,7 @@ use std::{future::Future, sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
+use tracing::Instrument as _;
 
 pub struct Request {
     pub url: String,
@@ -81,13 +82,13 @@ pub struct RealEnv {
 }
 
 impl RealEnv {
-    pub fn new() -> Result<Self, reqwest::Error> {
+    pub fn new(trace_headers: fn() -> Vec<(&'static str, String)>) -> Result<Self, reqwest::Error> {
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(20))
             .timeout(Duration::from_mins(10))
             .build()?;
         Ok(Self {
-            transport: Arc::new(ReqwestTransport(client)),
+            transport: Arc::new(ReqwestTransport { client, trace_headers }),
         })
     }
 }
@@ -108,10 +109,27 @@ impl Env for RealEnv {
     }
 }
 
-pub struct ReqwestTransport(reqwest::Client);
+pub struct ReqwestTransport {
+    client: reqwest::Client,
+    trace_headers: fn() -> Vec<(&'static str, String)>,
+}
+
+fn host(url: &str) -> String {
+    reqwest::Url::parse(url)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_owned))
+        .unwrap_or_default()
+}
 
 impl Transport for ReqwestTransport {
     async fn send(&self, request: Request) -> Result<Response, TransportError> {
+        let span = tracing::info_span!("http request", otel.kind = "client", peer.service = host(&request.url));
+        self.send_traced(request).instrument(span).await
+    }
+}
+
+impl ReqwestTransport {
+    async fn send_traced(&self, request: Request) -> Result<Response, TransportError> {
         let map_err = |err: reqwest::Error| {
             if err.is_timeout() {
                 TransportError::Timeout
@@ -121,13 +139,13 @@ impl Transport for ReqwestTransport {
         };
         let mut builder = match request.body {
             Some(body) => self
-                .0
+                .client
                 .post(request.url)
                 .header("content-type", body.content_type)
                 .body(body.bytes),
-            None => self.0.get(request.url),
+            None => self.client.get(request.url),
         };
-        for (name, value) in request.headers {
+        for (name, value) in request.headers.into_iter().chain((self.trace_headers)()) {
             builder = builder.header(name, value);
         }
         if let Some(timeout) = request.timeout {
@@ -177,7 +195,7 @@ mod tests {
 
     #[tokio::test]
     async fn errors_leave_out_the_url_with_the_bot_token() {
-        let transport = &RealEnv::new().expect("real env").transport;
+        let transport = &RealEnv::new(Vec::new).expect("real env").transport;
         let error = transport
             .send(Request::get("http://127.0.0.1:1/bot123:SECRET/sendMessage"))
             .await
@@ -185,5 +203,11 @@ mod tests {
             .expect("port 1 answered");
         assert!(matches!(error, TransportError::Failed(_)));
         assert!(!error.to_string().contains("SECRET"), "{error}");
+    }
+
+    #[test]
+    fn spans_name_only_the_host() {
+        assert_eq!(host("https://api.telegram.org/bot123:SECRET/sendMessage"), "api.telegram.org");
+        assert_eq!(host("http://onnx-inference:8000/models/m/texts"), "onnx-inference");
     }
 }

@@ -8,7 +8,9 @@ use nom::sequence::{preceded, terminated};
 use nom::{IResult, branch::alt};
 use telegram::UserId;
 
-use crate::util::{Emoji, StickerId, parse_emoji, sticker_id_literal, tag_literal};
+use db::{Emoji, StickerId};
+
+use crate::util::{parse_emoji, sticker_id_literal, tag_literal};
 
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub(super) enum InlineQueryResultId {

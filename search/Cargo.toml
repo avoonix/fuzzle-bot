@@ -8,6 +8,7 @@ rust-version.workspace = true
 ahash = "0.8"
 bytes = "1"
 env = { path = "../env" }
+image = { version = "0.25.9", features = ["webp", "png", "jpeg"], default-features = false }
 metrics = "0.24.3"
 qdrant-edge = "=0.9.0"
 serde = { version = "1.0.228", features = ["derive"] }

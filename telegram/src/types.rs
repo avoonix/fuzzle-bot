@@ -281,6 +281,9 @@ impl Sticker {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PhotoSize {
     pub file_id: TelegramFileId,
+    pub file_unique_id: String,
+    pub width: u32,
+    pub height: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

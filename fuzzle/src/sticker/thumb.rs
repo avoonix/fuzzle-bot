@@ -4,10 +4,9 @@ use futures::stream::FuturesUnordered;
 use image::{GenericImage, ImageBuffer, Rgba};
 use itertools::Itertools;
 
-use crate::{
-    bot::{BotError, Telegram},
-    database::StickerFile,
-};
+use crate::bot::{BotError, Telegram};
+
+use db::StickerFile;
 
 use super::fetch_sticker_file;
 

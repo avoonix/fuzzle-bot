@@ -1,0 +1,26 @@
+[package]
+name = "db"
+version = "0.1.0"
+edition = "2024"
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+e621 = { path = "../e621" }
+env = { path = "../env" }
+telegram = { path = "../telegram", features = ["diesel"] }
+chrono = { version = "0.4.43", features = ["serde"] }
+deadpool = { version = "0.13", features = ["rt_tokio_1"] }
+diesel = { version = "2.3.6", default-features = false, features = ["sqlite", "chrono", "returning_clauses_for_sqlite_3_35"] }
+diesel_migrations = "2.3.1"
+emojis = { version = "0.9" }
+itertools = "0"
+libsqlite3-sys = { version = "0.40.0", features = ["bundled"] }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.149"
+thiserror = { version = "2.0.18" }
+tokio = { version = "1.49.0", features = ["rt"] }
+tracing = "0.1"
+unicode-segmentation = { version = "1.12.0" }

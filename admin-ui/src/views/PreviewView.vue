@@ -1,6 +1,5 @@
 <script setup lang="ts">
-import { useFetch } from '@vueuse/core'
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 
 interface PreviewItem {
   file: string
@@ -41,7 +40,19 @@ const url = computed(() => {
   if (kind.value) params.set('kind', kind.value)
   return `/api/model-preview?${params}`
 })
-const { data, error, execute } = useFetch(url, { refetch: true }).json<{ items: PreviewItem[]; tag?: TagInfo }>()
+const data = ref<{ items: PreviewItem[]; tag?: TagInfo } | null>(null)
+const error = ref<string | null>(null)
+async function execute() {
+  try {
+    const response = await fetch(url.value)
+    if (!response.ok) throw new Error(response.statusText)
+    data.value = await response.json()
+    error.value = null
+  } catch (e) {
+    error.value = String(e)
+  }
+}
+watch(url, execute, { immediate: true })
 const percent = (value?: number) => (value === undefined || value === null ? '–' : `${(100 * value).toFixed(1)}%`)
 </script>
 
@@ -59,7 +70,8 @@ const percent = (value?: number) => (value === undefined || value === null ? '�
     </div>
     <p v-if="data?.tag">
       {{ data.tag.tag }}: held-out average precision {{ data.tag.average_precision?.toFixed(3) ?? '–' }}, sure yes from
-      {{ percent(data.tag.sure_yes) }}, likely yes from {{ percent(data.tag.likely_yes) }}, sure no up to {{ percent(data.tag.sure_no) }}
+      {{ percent(data.tag.sure_yes) }}, likely yes from {{ percent(data.tag.likely_yes) }}, sure no up to
+      {{ percent(data.tag.sure_no) }}
     </p>
     <div v-for="item in data?.items ?? []" :key="item.file" class="d-flex ga-4 my-2">
       <img :src="item.thumbnail" loading="lazy" width="128" height="128" />

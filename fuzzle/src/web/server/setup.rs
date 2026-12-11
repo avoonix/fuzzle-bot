@@ -1,15 +1,15 @@
-use std::sync::Arc;
-
 use crate::services::Services;
 use crate::web::shared::AppState;
 use actix_web::{App, HttpServer, middleware, web, web::route};
+use std::sync::Arc;
 
 use crate::{
     Config,
     background_tasks::{LiftService, TagManagerService},
-    database::Database,
     web::server::page,
 };
+
+use db::Database;
 
 use super::service;
 
@@ -18,7 +18,6 @@ pub fn setup_public_server(
     database: Database,
     tag_manager: TagManagerService,
     lift_service: LiftService,
-    // tag_worker: TagWorker,
     services: Services<env::RealEnv>,
 ) {
     tokio::spawn(async move {
@@ -32,12 +31,8 @@ pub fn setup_public_server(
                     database: database.clone(),
                     tag_manager: tag_manager.clone(),
                     lift_service: lift_service.clone(),
-                    // tag_worker: tag_worker.clone(),
                     services: services.clone(),
                 }))
-                // .service(Files::new("/pkg", format!("{site_root}/pkg")))
-                // .service(Files::new("/assets", site_root))
-                // .service(service::favicon)
                 .service(service::login)
                 .service(service::login_webapp)
                 .service(service::logout)
@@ -52,7 +47,6 @@ pub fn setup_public_server(
                 .service(page::sticker_page)
                 .service(page::tag_page)
                 .service(page::emoji_page)
-                // .service(page::webapp_entrypoint)
                 .service(page::sticker_set_timeline_page)
                 .service(page::sticker_timeline_page)
                 .service(page::sticker_timeline_page_fragment)

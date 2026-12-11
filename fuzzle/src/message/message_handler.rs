@@ -1,27 +1,28 @@
+use crate::bot::not_found;
 use env::{Clock as _, Env};
 use std::future::IntoFuture;
 use std::sync::LazyLock;
 
+use crate::callback::tagging_keyboard;
+use crate::{
+    bot::{BotError, RequestContext, TelegramExt, UserError},
+    embedding_models,
+    sticker::fetch_sticker_file,
+    text::{Markdown, Text},
+    util::parse_emoji,
+};
+use db::StickerId;
+use db::StickerSetId;
+use db::{DialogState, Emoji};
 use itertools::Itertools;
 use nom::Parser;
 use nom::combinator::eof;
 use nom::combinator::map;
 use nom::{Finish, character::complete::multispace0};
 use regex::Regex;
-use telegram::{ChatId, ChatShared, Message, MessageEntity, Sticker, UsersShared};
+use telegram::{ChatShared, Message, MessageEntity, PhotoSize, Sticker, UsersShared};
 use tracing::Instrument;
 use url::Url;
-
-use crate::callback::tagging_keyboard;
-use crate::fmetrics::TracedMessage;
-use crate::util::StickerId;
-use crate::util::StickerSetId;
-use crate::{
-    bot::{BotError, RequestContext, TelegramExt, UserError, report_bot_error, report_internal_error_result},
-    database::DialogState,
-    text::{Markdown, Text},
-    util::{Emoji, Required, parse_emoji},
-};
 
 use super::{
     Keyboard,
@@ -88,10 +89,6 @@ async fn handle_sticker_sets<E: Env>(
             .import
             .refetch_if_stale(set_name, Some(request_context.user_id()))
             .await?;
-    }
-
-    if handle_readonly(&request_context, msg).await? {
-        return Ok(());
     }
 
     request_context
@@ -170,24 +167,6 @@ async fn handle_text_message<E: Env>(
     }
 }
 
-pub async fn message_handler_wrapper<E: Env>(msg: Message, request_context: TracedMessage<RequestContext<E>>) {
-    let span = tracing::info_span!(
-        parent: &request_context.span,
-        "message_handler",
-    );
-    async move {
-        match message_handler(msg.clone(), request_context.message.clone()).await {
-            Ok(_) => {}
-            Err(error) => {
-                report_bot_error(&error);
-                report_internal_error_result(show_error(msg, request_context.message, error).await);
-            }
-        }
-    }
-    .instrument(span)
-    .await
-}
-
 #[tracing::instrument(skip(request_context, msg), err(Debug))]
 pub async fn show_error<E: Env>(
     msg: Message,
@@ -217,7 +196,7 @@ pub async fn message_handler<E: Env>(msg: Message, request_context: RequestConte
         if let Some(username) = &user.username {
             request_context
                 .database
-                .add_username_details(username, crate::database::UsernameKind::User, user.id.private_chat())
+                .add_username_details(username, db::UsernameKind::User, user.id.private_chat())
                 .await?;
         }
     }
@@ -225,7 +204,7 @@ pub async fn message_handler<E: Env>(msg: Message, request_context: RequestConte
         if let Some(username) = &chat.username {
             request_context
                 .database
-                .add_username_details(username, crate::database::UsernameKind::Channel, chat.id)
+                .add_username_details(username, db::UsernameKind::Channel, chat.id)
                 .await?;
         }
     }
@@ -259,11 +238,13 @@ pub async fn message_handler<E: Env>(msg: Message, request_context: RequestConte
         handle_text_message(text, request_context, msg.clone()).await
     } else if let Some(sticker) = msg.sticker.as_ref() {
         handle_sticker_message(sticker, request_context, msg.clone()).await
+    } else if let Some(photo) = photo_for_embedding(&msg.photo) {
+        handle_photo_message(photo, request_context, msg.clone()).await
     } else if let Some(shared_chat) = msg.chat_shared.as_ref() {
         if let Some(username) = &shared_chat.username {
             request_context
                 .database
-                .add_username_details(username, crate::database::UsernameKind::Channel, shared_chat.chat_id)
+                .add_username_details(username, db::UsernameKind::Channel, shared_chat.chat_id)
                 .await?;
         }
         handle_shared_chat(&request_context, &msg, shared_chat).await
@@ -272,7 +253,7 @@ pub async fn message_handler<E: Env>(msg: Message, request_context: RequestConte
             if let Some(username) = &user.username {
                 request_context
                     .database
-                    .add_username_details(username, crate::database::UsernameKind::User, user.user_id.private_chat())
+                    .add_username_details(username, db::UsernameKind::User, user.user_id.private_chat())
                     .await?;
             }
         }
@@ -282,49 +263,13 @@ pub async fn message_handler<E: Env>(msg: Message, request_context: RequestConte
     }
 }
 
-pub async fn handle_readonly<E: Env>(request_context: &RequestContext<E>, msg: &Message) -> Result<bool, BotError> {
-    if !request_context.config.is_readonly {
-        return Ok(false);
-    }
-    if let Some(sticker) = msg.sticker.as_ref()
-        && let Some(ref set_id) = sticker.set_name
-    {
-        request_context
-            .database
-            .upsert_sticker_set(&StickerSetId::from(set_id), Some(request_context.user.id))
-            .await?;
-    }
-
-    send_readonly_message(msg.chat.id, request_context.clone()).await?;
-    Ok(true)
-}
-
-pub async fn send_readonly_message<E: Env>(id: ChatId, request_context: RequestContext<E>) -> Result<(), BotError> {
-    request_context
-        .telegram
-        .send_markdown(
-            id,
-            Markdown::escaped("Hi, I am temporarily(?) semi-disabled (you can still search for stickers but not add new ones, nor tag any stickers) - programming was fun, but moderating not so much; not sure if or when I want to continue. 
-
-Thanks to everyone who submitted their sticker packs or helped tagging <3. All packs and taggings can be downloaded with /export and the source code can be found here https://github.com/avoonix/fuzzle-bot"),
-        )
-        .disable_link_preview()
-        .await?;
-    Ok(())
-}
-
 #[tracing::instrument(skip(request_context, msg))]
 async fn handle_shared_chat<E: Env>(
     request_context: &RequestContext<E>,
     msg: &Message,
     shared_chat: &ChatShared,
 ) -> Result<(), BotError> {
-    let mut state = match request_context.dialog_state() {
-        DialogState::TagCreator(state) => state,
-        DialogState::ContinuousTag { .. } | DialogState::Normal | DialogState::StickerRecommender { .. } => {
-            return Err(UserError::InvalidMode.into());
-        }
-    };
+    let mut state = request_context.tag_creator()?;
 
     let Some(ref username) = shared_chat.username else {
         return Err(UserError::ChannelWithoutUsername.into());
@@ -356,13 +301,8 @@ async fn handle_shared_users<E: Env>(
     msg: &Message,
     shared_chat: &UsersShared,
 ) -> Result<(), BotError> {
-    let mut state = match request_context.dialog_state() {
-        DialogState::TagCreator(state) => state,
-        DialogState::ContinuousTag { .. } | DialogState::Normal | DialogState::StickerRecommender { .. } => {
-            return Err(UserError::InvalidMode.into());
-        }
-    };
-    let user = shared_chat.users.first().required()?;
+    let mut state = request_context.tag_creator()?;
+    let user = shared_chat.users.first().ok_or_else(|| not_found("shared user"))?;
     let Some(ref username) = user.username else {
         return Err(UserError::ChannelWithoutUsername.into());
     };
@@ -387,6 +327,37 @@ async fn handle_shared_users<E: Env>(
     Ok(())
 }
 
+fn photo_for_embedding(sizes: &[PhotoSize]) -> Option<&PhotoSize> {
+    let side = embedding_models::SIMILARITY.image_size;
+    sizes
+        .iter()
+        .filter(|p| p.width.min(p.height) >= side)
+        .min_by_key(|p| p.width * p.height)
+        .or_else(|| sizes.iter().max_by_key(|p| p.width * p.height))
+}
+
+#[tracing::instrument(skip(request_context, photo, msg), fields(picture_id = photo.file_unique_id))]
+async fn handle_photo_message<E: Env>(
+    photo: &PhotoSize,
+    request_context: RequestContext<E>,
+    msg: Message,
+) -> Result<(), BotError> {
+    let (file, _) = fetch_sticker_file(photo.file_id.clone(), &request_context.telegram).await?;
+    request_context
+        .services
+        .edge
+        .embed_picture(photo.file_unique_id.clone(), file)
+        .await?;
+    request_context
+        .telegram
+        .send_markdown(msg.chat.id, Markdown::escaped("Stickers that look like this picture:"))
+        .reply_markup(Keyboard::picture(&photo.file_unique_id))
+        .allow_sending_without_reply(true)
+        .reply_to_message_id(msg.message_id)
+        .await?;
+    Ok(())
+}
+
 #[tracing::instrument(skip(request_context, sticker, msg), fields(sticker_id = sticker.file_unique_id, set_id = sticker.set_name))]
 async fn handle_sticker_message<E: Env>(
     sticker: &Sticker,
@@ -400,22 +371,6 @@ async fn handle_sticker_message<E: Env>(
         .import_individual_sticker_and_queue_set(sticker.clone(), request_context.user_id())
         .await?;
     // TODO: notify user that the set can't be added
-    // match result {
-    //     Err(BotError::Database(crate::database::DatabaseError::TryingToInsertRemovedSet)) => {
-    //         request_context
-    //             .bot
-    //             .send_markdown(msg.chat.id, Text::removed_set())
-    //             .reply_markup(Keyboard::removed_set(
-    //                 request_context.is_admin(),
-    //                 set_name.to_string(),
-    //             ))
-    //             .allow_sending_without_reply(true)
-    //             .reply_to_message_id(msg.id)
-    //             .await?;
-    //         return Ok(());
-    //     }
-    //     rest => rest?,
-    // };
     // TODO: make return value indicate if the set is new or not -> message admin + tell user that set is new
 
     let sticker_id = StickerId::from(&sticker.file_unique_id);
@@ -426,7 +381,7 @@ async fn handle_sticker_message<E: Env>(
                 .database
                 .get_sticker_file_by_sticker_id(&sticker_id)
                 .await?
-                .required()?;
+                .ok_or_else(|| not_found(format!("file of sticker {sticker_id}")))?;
             request_context
                 .database
                 .vote_on_files(
@@ -446,7 +401,7 @@ async fn handle_sticker_message<E: Env>(
                 .database
                 .get_sticker_by_id(&sticker_id)
                 .await?
-                .required()?;
+                .ok_or_else(|| not_found(format!("sticker {sticker_id}")))?;
             let sticker_user = request_context
                 .database
                 .get_sticker_user(&sticker.id, request_context.user.id)
@@ -473,12 +428,7 @@ async fn handle_sticker_message<E: Env>(
                 .database
                 .get_sticker_by_id(&sticker_id)
                 .await?
-                .required()?;
-            // let sticker_user = request_context
-            //     .database
-            //     .get_sticker_user(&sticker.id, request_context.user.id)
-            //     .await?;
-            // let is_favorited = sticker_user.map_or(false, |su| su.is_favorite); // TODO: duplicated code
+                .ok_or_else(|| not_found(format!("sticker {sticker_id}")))?;
 
             if !tag_creator.example_sticker_id.contains(&sticker.id) {
                 tag_creator.example_sticker_id.push(sticker.id.clone());

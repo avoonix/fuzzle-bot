@@ -3,10 +3,7 @@ use std::sync::{Arc, RwLock};
 
 use itertools::Itertools;
 
-use crate::{
-    database::{Database, DatabaseError, TagSnapshot},
-    tags::Category,
-};
+use db::{Category, Database, DatabaseError, TagSnapshot};
 
 const FOUND_TAGS_LIMIT: usize = 50;
 

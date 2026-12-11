@@ -8,10 +8,10 @@ use std::sync::{
 
 use crate::{
     bot::InternalError,
-    database::Database,
     tags::{EmojiTagLift, ScoredTagSuggestion},
-    util::Emoji,
 };
+
+use db::{Database, Emoji};
 
 #[derive(Clone)]
 pub struct LiftService {

@@ -22,46 +22,7 @@ pub fn with_enough_stack<T>(fut: impl Future<Output = T> + Send) -> T {
 }
 
 pub async fn init() -> Result<()> {
-    let settings = config::Config::builder()
-        // sticker from the set t.me/addstickers/FuzzleBot
-        .set_default("greeting_sticker_id", "AgADbRIAAhZaEFI")?
-        .set_default("e621_min_post_count", 300)?
-        .set_default("e621_min_post_count_character", 1000)?
-        .set_default("public_tag_min_votes", 1)?
-        .set_default("tag_model_votes", false)?
-        .set_default("tag_model_sure_no_votes", false)?
-        .set_default("tag_sure_yes_precision", 0.95)?
-        .set_default("tag_likely_yes_precision", 0.70)?
-        .set_default("tag_sure_no_precision", 0.99)?
-        .set_default("tag_negatives_min_yes_tags", 5)?
-        .set_default("held_out_set_share", 0.3)?
-        .set_default("training_hour_utc", 3)?
-        .set_default("classifier_hidden_size", 1024)?
-        .set_default("classifier_patience", 10)?
-        .set_default("classifier_max_epochs", 300)?
-        .set_default("ban_precision", 0.99)?
-        .set_default("visible_ban_recall", 0.98)?
-        .set_default("hide_precision", 0.9)?
-        .set_default("set_ban_share", 0.5)?
-        .set_default("set_early_ban_min_scored", 11)?
-        .set_default("set_early_ban_share", 0.85)?
-        .set_default("db_pool_size", 8)?
-        .set_default("telegram_api_url", "https://api.telegram.org")?
-        .set_default(
-            "default_blacklist",
-            vec![
-                "meta_sticker".to_string(),
-                "gore".to_string(),
-                "scat".to_string(),
-                "irrelevant_content".to_string(),
-            ],
-        )?
-        .set_default("is_readonly", false)?
-        .add_source(config::File::with_name("./config").required(false))
-        .add_source(config::Environment::with_prefix("FUZZLE"))
-        .build()?;
-
-    let config: Config = settings.try_deserialize()?;
+    let config = Config::from_env()?;
 
     let otlp_endpoint =
         std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT").unwrap_or_else(|_| "http://localhost:14317".to_string());

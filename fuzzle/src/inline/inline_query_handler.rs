@@ -1,27 +1,25 @@
 use crate::background_tasks::TagManagerService;
 use crate::bot::RequestContext;
-use crate::bot::{BotError, UserError, report_bot_error, report_internal_error_result};
-use crate::database::{self, DialogState, ReportReason, User, min_max};
-use crate::database::{Database, Sticker};
-use crate::fmetrics::TracedMessage;
+use crate::bot::not_found;
+use crate::bot::{BotError, UserError};
 use crate::inline::{InlineQueryData, SetOperation};
 use crate::message::StartParameter;
 use crate::services::EdgeService;
-use crate::sticker::{
-    Match, find_with_text_embedding, resolve_file_hashes_to_sticker_ids_and_clean_up_unreferenced_files,
-};
+use crate::sticker::recommend;
 use crate::text::{Markdown, Text, escape};
-use crate::util::{Emoji, Required, StickerFileId, StickerId, StickerSetId, create_tag_id};
+use crate::util::{create_tag_id, format_relative_time, group_by_time};
+use db::{Database, Priority, Sticker};
+use db::{DialogState, ReportReason, User, min_max};
+use db::{Emoji, StickerId, StickerSetId};
 use env::{Clock as _, Env, Rng as _};
 use itertools::Itertools;
-use num_traits::ToPrimitive;
+use search::Like;
 use std::convert::TryFrom;
-use std::future::IntoFuture;
 use std::sync::Arc;
 use telegram::InlineQuery;
 use telegram::UserId;
 use telegram::{InlineQueryResult, InlineQueryResultArticle};
-use tracing::{Instrument, warn};
+use tracing::warn;
 use url::Url;
 
 use super::TagKind;
@@ -36,7 +34,7 @@ const THUMBNAIL_SIZE: u32 = 200;
 #[tracing::instrument(skip(rng, set))]
 fn create_query_set(
     rng: &impl env::Rng,
-    set: &database::StickerSet,
+    set: &db::StickerSet,
     info: Option<String>,
     thumb_url: String,
 ) -> Result<InlineQueryResult, BotError> {
@@ -51,8 +49,6 @@ fn create_query_set(
         content,
     )
     .description(info.map_or_else(|| set.id.to_string(), |info| format!("{} • {}", set.id, info)));
-    // let thumbnail_url =
-    // format!("https://placehold.co/{THUMBNAIL_SIZE}/007f0e/black.png?text={thumb}");
     let thumbnail_url = Url::parse(&thumb_url)?;
     article = article.thumbnail(thumbnail_url, THUMBNAIL_SIZE);
 
@@ -147,13 +143,51 @@ async fn search_tags_for_sticker_set<E: Env>(
             create_query_article(request_context.tag_manager.clone(), &tag, &command, &description)
         })
         .collect::<Result<Vec<_>, _>>()?;
-    // .collect::<Result<Vec<_>, _>>()?;
-    require_some_results("tags", current_offset, results.len())?;
+    answer_page(&request_context, q.id, "tags", current_offset, results.len(), results, CACHE_MINUTE).await
+}
+
+const CACHE_NONE: u32 = 0;
+const CACHE_MINUTE: u32 = 60;
+const CACHE_FIVE_MINUTES: u32 = 300;
+
+async fn answer_page<E: Env>(
+    request_context: &RequestContext<E>,
+    query_id: String,
+    name: &str,
+    offset: QueryPage,
+    result_len: usize,
+    results: Vec<InlineQueryResult>,
+    cache_seconds: u32,
+) -> Result<(), BotError> {
+    require_some_results(name, offset, result_len)?;
     request_context
         .telegram
-        .answer_inline_query(q.id, results.clone())
-        .next_offset(current_offset.next_query_offset(results.len()))
-        .cache_time(60)
+        .answer_inline_query(query_id, results)
+        .next_offset(offset.next_query_offset(result_len))
+        .cache_time(cache_seconds)
+        .await?;
+    Ok(())
+}
+
+async fn answer_personal_page<E: Env>(
+    request_context: &RequestContext<E>,
+    query_id: String,
+    name: &str,
+    offset: QueryPage,
+    result_len: usize,
+    results: Vec<InlineQueryResult>,
+) -> Result<(), BotError> {
+    require_some_results(name, offset, result_len)?;
+    request_context
+        .telegram
+        .answer_inline_query(query_id, results)
+        .next_offset(offset.next_query_offset(result_len))
+        .cache_time(CACHE_NONE)
+        .start_button(
+            Text::switch_pm_text(request_context.telegram.env().rng().next_u64()),
+            StartParameter::Greeting.to_string(),
+        )
+        .is_personal(true)
         .await?;
     Ok(())
 }
@@ -178,7 +212,7 @@ async fn search_tags_for_sticker<E: Env>(
         .database
         .get_sticker_by_id(&unique_id)
         .await?
-        .required()?;
+        .ok_or_else(|| not_found(format!("sticker {unique_id}")))?;
     let sticker_tags = request_context
         .database
         .get_sticker_tags_by_file_id(&sticker.sticker_file_id)
@@ -205,14 +239,7 @@ async fn search_tags_for_sticker<E: Env>(
             )
         })
         .collect::<Result<Vec<_>, _>>()?;
-    require_some_results("tags", current_offset, results.len())?;
-    request_context
-        .telegram
-        .answer_inline_query(q.id, results.clone())
-        .next_offset(current_offset.next_query_offset(results.len()))
-        .cache_time(0)
-        .await?;
-    Ok(())
+    answer_page(&request_context, q.id, "tags", current_offset, results.len(), results, CACHE_NONE).await
 }
 
 #[tracing::instrument(skip(database, edge, user, tag_manager))]
@@ -226,15 +253,15 @@ pub async fn query_stickers<E: Env>(
     limit: usize,
     offset: usize,
     seed: i32,
-    similar_to: Option<&StickerFileId>,
+    like: Option<Like>,
 ) -> Result<Vec<Sticker>, BotError> {
     // TODO: fall back to default blacklist if blacklist is not set
     let query_empty = tags.is_empty() && emoji.is_empty();
 
     let order = user.settings.clone().unwrap_or_default().order();
     let order = match order {
-        crate::database::StickerOrder::LatestFirst => crate::database::Order::LatestFirst,
-        crate::database::StickerOrder::Random => crate::database::Order::Random { seed },
+        db::StickerOrder::LatestFirst => db::Order::LatestFirst,
+        db::StickerOrder::Random => db::Order::Random { seed },
     };
 
     let emoji = emoji
@@ -242,7 +269,7 @@ pub async fn query_stickers<E: Env>(
         .map(|emoji| emoji.to_string_without_variant())
         .collect_vec();
 
-    let stickers = if query_empty && similar_to.is_none() {
+    let stickers = if query_empty && like.is_none() {
         let stickers = database
             .get_recently_used_stickers(user.id, i64::try_from(limit)?, i64::try_from(offset)?)
             .await?;
@@ -266,18 +293,10 @@ pub async fn query_stickers<E: Env>(
 
         let blacklist = user.blacklist.iter().cloned().chain(query_blacklist).collect_vec();
 
-        // let empty_result_message = if query_empty {
-        //     "Tip: try \"hug\"".to_string()
-        // } else if tags_empty {
-        //     "No matching tags found".to_string()
-        // } else {
-        //     format!("No results for \"{}\"", tags.join(" "))
-        // };
-
         // TODO: if tags are empty -> show the user's recently used or favorited (if implemented alread) stickers
-        match similar_to {
-            Some(file_id) => edge
-                .find_similar(file_id, tags, blacklist, emoji, limit, offset)
+        match like {
+            Some(like) => edge
+                .find_like(like, tags, blacklist, emoji, limit, offset)
                 .await?
                 .ok_or(UserError::TryAgainLater)?,
             None => edge.find_stickers(tags, blacklist, emoji, limit, offset, order).await?,
@@ -287,50 +306,12 @@ pub async fn query_stickers<E: Env>(
     Ok(stickers)
 }
 
-#[tracing::instrument(skip(q, request_context))]
-async fn handle_similar_sticker_query<E: Env>(
-    current_offset: QueryPage,
-    sticker_unique_id: StickerId,
-    q: InlineQuery,
-    request_context: RequestContext<E>,
-) -> Result<(), BotError> {
-    // TODO: cache?
-    // TODO: blacklist?
-    let (result, original_len) = request_context
-        .services
-        .similarity
-        .find_similar_stickers(sticker_unique_id, current_offset.page_size() as u64, current_offset.skip() as u64)
-        .await?;
-    let stickers = request_context.services.similarity.matches_to_stickers(result).await?;
-
-    let sticker_result = stickers
-        .into_iter()
-        .map(|(sticker, _)| {
-            InlineQueryResult::sticker(
-                InlineQueryResultId::Sticker(sticker.id).to_string(),
-                sticker.telegram_file_identifier,
-            )
-        })
-        .collect_vec();
-
-    require_some_results("stickers", current_offset, original_len)?;
-    request_context
-        .telegram
-        .answer_inline_query(q.id, sticker_result.clone())
-        .next_offset(current_offset.next_query_offset(original_len))
-        .cache_time(0)
-        .start_button(Text::switch_pm_text(), StartParameter::Greeting.to_string())
-        .is_personal(true)
-        .await?;
-    Ok(())
-}
-
 #[tracing::instrument(skip(request_context, q))]
 async fn search_stickers<E: Env>(
     current_offset: QueryPage,
     tags: Vec<String>,
     emoji: Vec<Emoji>,
-    similar_to: Option<StickerFileId>,
+    like: Option<Like>,
     q: InlineQuery,
     request_context: RequestContext<E>,
 ) -> Result<(), BotError> {
@@ -344,7 +325,7 @@ async fn search_stickers<E: Env>(
         current_offset.page_size(),
         current_offset.skip(),
         current_offset.seed(),
-        similar_to.as_ref(),
+        like,
     )
     .await?;
 
@@ -358,20 +339,9 @@ async fn search_stickers<E: Env>(
         })
         .collect_vec();
 
-    require_some_results("stickers", current_offset, sticker_result.len())?;
-    request_context
-        .telegram
-        .answer_inline_query(q.id, sticker_result.clone())
-        .next_offset(current_offset.next_query_offset(sticker_result.len()))
-        .cache_time(0)
-        // TODO: this button could switch to a web app; or the blacklist start parameter
-        // also it should be possible to display the actually resolved tags
-        .start_button(Text::switch_pm_text(), StartParameter::Greeting.to_string())
-        .is_personal(true)
-        .into_future()
-        .instrument(tracing::info_span!("telegram_bot_answer_inline_query"))
-        .await?;
-    Ok(())
+    // TODO: this button could switch to a web app; or the blacklist start parameter
+    // also it should be possible to display the actually resolved tags
+    answer_personal_page(&request_context, q.id, "stickers", current_offset, sticker_result.len(), sticker_result).await
 }
 
 #[tracing::instrument(skip(q, request_context))]
@@ -398,15 +368,7 @@ async fn search_tags_for_blacklist<E: Env>(
         })
         .collect::<Result<Vec<_>, _>>()?;
 
-    require_some_results("tags", current_offset, results.len())?;
-    request_context
-        .telegram
-        .answer_inline_query(q.id, results.clone())
-        .next_offset(current_offset.next_query_offset(results.len()))
-        .cache_time(0) // in seconds // TODO: constant?
-        .await?;
-
-    Ok(())
+    answer_page(&request_context, q.id, "tags", current_offset, results.len(), results, CACHE_NONE).await
 }
 
 #[tracing::instrument(skip(q, request_context))]
@@ -435,34 +397,7 @@ async fn handle_continuous_tag_query<E: Env>(
         })
         .collect::<Result<Vec<_>, _>>()?;
 
-    require_some_results("tags", current_offset, results.len())?;
-    request_context
-        .telegram
-        .answer_inline_query(q.id, results.clone())
-        .next_offset(current_offset.next_query_offset(results.len()))
-        .cache_time(300) // in seconds // TODO: constant?
-        .await?;
-
-    Ok(())
-}
-
-#[tracing::instrument(skip(request_context))]
-pub async fn inline_query_handler_wrapper<E: Env>(q: InlineQuery, request_context: TracedMessage<RequestContext<E>>) {
-    let span = tracing::info_span!(
-        parent: &request_context.span,
-        "inline_query_handler",
-    );
-    async move {
-        match inline_query_handler(q.clone(), request_context.message.clone()).await {
-            Ok(_) => {}
-            Err(error) => {
-                report_bot_error(&error);
-                report_internal_error_result(show_error(q, request_context.message, error).await);
-            }
-        }
-    }
-    .instrument(span)
-    .await
+    answer_page(&request_context, q.id, "tags", current_offset, results.len(), results, CACHE_FIVE_MINUTES).await
 }
 
 #[tracing::instrument(skip(request_context, q), err(Debug))]
@@ -488,8 +423,11 @@ pub async fn show_error<E: Env>(
         .telegram
         .answer_inline_query(q.id, vec![error_message])
         .next_offset("")
-        .cache_time(0)
-        .start_button(Text::switch_pm_text(), StartParameter::Greeting.to_string())
+        .cache_time(CACHE_NONE)
+        .start_button(
+            Text::switch_pm_text(request_context.telegram.env().rng().next_u64()),
+            StartParameter::Greeting.to_string(),
+        )
         .is_personal(true)
         .await?;
     Ok(())
@@ -508,8 +446,12 @@ pub async fn inline_query_handler<E: Env>(q: InlineQuery, request_context: Reque
         InlineQueryData::SearchTagsForSticker { unique_id, tags } => {
             search_tags_for_sticker(current_offset, tags, unique_id, q, request_context).await
         }
-        InlineQueryData::SearchStickers { emoji, tags } => {
-            search_stickers(current_offset, tags, emoji, None, q, request_context).await
+        InlineQueryData::SearchStickers { emoji, tags, text } => {
+            let like = match text {
+                Some(text) => Some(request_context.services.edge.text_like(text).await?),
+                None => None,
+            };
+            search_stickers(current_offset, tags, emoji, like, q, request_context).await
         }
         InlineQueryData::SearchSimilarStickers { unique_id, tags, emoji } => {
             let file_id = request_context
@@ -518,15 +460,27 @@ pub async fn inline_query_handler<E: Env>(q: InlineQuery, request_context: Reque
                 .await?
                 .ok_or(UserError::NoSuitableStickerFound)?
                 .sticker_file_id;
-            if !request_context
+            let found = request_context
                 .services
                 .import
-                .has_similarity_vector_or_queue(&file_id, request_context.user.id)
-                .await?
-            {
+                .wait_for_vectors(std::slice::from_ref(&file_id), Priority::Person, Some(request_context.user.id))
+                .await?;
+            if found.is_empty() {
                 return Err(UserError::VectorNotFound.into());
             }
-            search_stickers(current_offset, tags, emoji, Some(file_id), q, request_context).await
+            let like = Like::Stickers {
+                positive: vec![file_id.to_string()],
+                negative: vec![],
+            };
+            search_stickers(current_offset, tags, emoji, Some(like), q, request_context).await
+        }
+        InlineQueryData::SearchLikePicture { picture_id, tags, emoji } => {
+            let like = request_context
+                .services
+                .edge
+                .picture_like(&picture_id)
+                .ok_or(UserError::PictureExpired)?;
+            search_stickers(current_offset, tags, emoji, Some(like), q, request_context).await
         }
         InlineQueryData::SearchTagsForBlacklist { tags } => {
             search_tags_for_blacklist(current_offset, tags, q, request_context).await
@@ -535,12 +489,6 @@ pub async fn inline_query_handler<E: Env>(q: InlineQuery, request_context: Reque
             handle_continuous_tag_query(current_offset, tags, operation, q, request_context).await
         }
         InlineQueryData::TagCreatorTagId { tag_id, kind } => handle_tag_creator(q, request_context, tag_id, kind).await,
-        InlineQueryData::ListSimilarStickers { unique_id } => {
-            handle_similar_sticker_query(current_offset, unique_id, q, request_context).await
-        }
-        InlineQueryData::SearchByEmbedding { query } => {
-            handle_embedding_query(current_offset, query, q, request_context).await
-        }
         InlineQueryData::ListMostDuplicatedStickers => {
             handle_most_duplicated_stickers(current_offset, q, request_context).await
         }
@@ -568,7 +516,7 @@ pub async fn inline_query_handler<E: Env>(q: InlineQuery, request_context: Reque
             handle_user_sets(current_offset, sticker_id, set_title, q, request_context).await
         }
         InlineQueryData::ReportSet { set_id } => handle_report(current_offset, set_id, q, request_context).await,
-        InlineQueryData::ListAllSets => list_all_sets(current_offset, q, request_context).await,
+        InlineQueryData::ListAllSets { text } => list_all_sets(current_offset, text, q, request_context).await,
     }
 }
 
@@ -583,7 +531,7 @@ async fn handle_sticker_contained_query<E: Env>(
         .database
         .get_sticker_file_by_sticker_id(&sticker_id)
         .await?
-        .required()?;
+        .ok_or_else(|| not_found(format!("file of sticker {sticker_id}")))?;
     let sets = request_context.database.get_sets_containing_file(&file.id).await?;
 
     let results = sets
@@ -600,15 +548,7 @@ async fn handle_sticker_contained_query<E: Env>(
         })
         .collect::<Result<Vec<_>, _>>()?;
 
-    require_some_results("sets", current_offset, results.len())?;
-    request_context
-        .telegram
-        .answer_inline_query(q.id, results.clone())
-        .next_offset(current_offset.next_query_offset(results.len()))
-        .cache_time(0) // in seconds // TODO: constant?
-        .await?;
-
-    Ok(())
+    answer_page(&request_context, q.id, "sets", current_offset, results.len(), results, CACHE_NONE).await
 }
 
 #[tracing::instrument(skip(q, request_context))]
@@ -622,7 +562,7 @@ async fn handle_all_set_tags<E: Env>(
         .database
         .get_sticker_set_by_sticker_id(&sticker_id)
         .await?
-        .required()?;
+        .ok_or_else(|| not_found(format!("set of sticker {sticker_id}")))?;
     let tags = request_context.database.get_all_sticker_set_tag_counts(&set.id).await?;
 
     let r = tags
@@ -639,15 +579,7 @@ async fn handle_all_set_tags<E: Env>(
         })
         .collect::<Result<Vec<_>, _>>()?;
 
-    require_some_results("tags", current_offset, r.len())?;
-    request_context
-        .telegram
-        .answer_inline_query(q.id, r.clone())
-        .next_offset(current_offset.next_query_offset(r.len()))
-        .cache_time(0) // in seconds // TODO: constant?
-        .await?;
-
-    Ok(())
+    answer_page(&request_context, q.id, "tags", current_offset, r.len(), r, CACHE_NONE).await
 }
 
 #[tracing::instrument(skip(q, request_context))]
@@ -661,7 +593,7 @@ async fn handle_overlapping_sets<E: Env>(
         .database
         .get_sticker_set_by_sticker_id(&sticker_id)
         .await?
-        .required()?;
+        .ok_or_else(|| not_found(format!("set of sticker {sticker_id}")))?;
     let set_sticker_count = request_context
         .database
         .get_all_stickers_in_set(&main_set.id)
@@ -681,7 +613,7 @@ async fn handle_overlapping_sets<E: Env>(
             .database
             .get_sticker_set_by_id(&set_id)
             .await?
-            .required()?;
+            .ok_or_else(|| not_found(format!("sticker set {set_id}")))?;
         r.push(create_query_set(
             request_context.telegram.env().rng(),
             &s,
@@ -704,62 +636,7 @@ async fn handle_overlapping_sets<E: Env>(
         )?);
     }
 
-    require_some_results("sets", current_offset, r.len())?;
-    request_context
-        .telegram
-        .answer_inline_query(q.id, r.clone())
-        .next_offset(current_offset.next_query_offset(r.len()))
-        .cache_time(0) // in seconds // TODO: constant?
-        .await?;
-
-    Ok(())
-}
-
-#[tracing::instrument(skip(q, request_context))]
-async fn handle_embedding_query<E: Env>(
-    current_offset: QueryPage,
-    query: String,
-    q: InlineQuery,
-    request_context: RequestContext<E>,
-) -> Result<(), BotError> {
-    // TODO: cache?
-    // TODO: blacklist?
-    let (matches, original_result_len) = find_with_text_embedding(
-        request_context.database.clone(),
-        query,
-        request_context.vector_db,
-        &request_context.services.inference,
-        current_offset.page_size(),
-        current_offset.skip(),
-    )
-    .await?;
-
-    let mut stickers = Vec::new();
-    for Match { sticker_id, .. } in matches {
-        stickers.push(request_context.database.get_sticker_by_id(&sticker_id).await?); // TODO: single query?
-    }
-
-    let sticker_result = stickers
-        .into_iter()
-        .flatten()
-        .map(|sticker| {
-            InlineQueryResult::sticker(
-                InlineQueryResultId::Sticker(sticker.id).to_string(),
-                sticker.telegram_file_identifier,
-            )
-        })
-        .collect_vec();
-
-    require_some_results("stickers", current_offset, original_result_len)?;
-    request_context
-        .telegram
-        .answer_inline_query(q.id, sticker_result.clone())
-        .next_offset(current_offset.next_query_offset(original_result_len))
-        .cache_time(0)
-        .start_button(Text::switch_pm_text(), StartParameter::Greeting.to_string())
-        .is_personal(true)
-        .await?;
-    Ok(())
+    answer_page(&request_context, q.id, "sets", current_offset, r.len(), r, CACHE_NONE).await
 }
 
 #[tracing::instrument(skip(q, request_context))]
@@ -794,16 +671,7 @@ async fn handle_most_used_emojis<E: Env>(
         })
         .collect::<Result<Vec<_>, _>>()?;
 
-    require_some_results("emojis", current_offset, articles.len())?;
-    request_context
-        .telegram
-        .answer_inline_query(q.id, articles.clone())
-        .next_offset(current_offset.next_query_offset(articles.len()))
-        .cache_time(0)
-        .start_button(Text::switch_pm_text(), StartParameter::Greeting.to_string())
-        .is_personal(true)
-        .await?;
-    Ok(())
+    answer_personal_page(&request_context, q.id, "emojis", current_offset, articles.len(), articles).await
 }
 
 #[tracing::instrument(skip(q, request_context))]
@@ -827,16 +695,7 @@ async fn handle_most_duplicated_stickers<E: Env>(
         })
         .collect_vec();
 
-    require_some_results("stickers", current_offset, sticker_result.len())?;
-    request_context
-        .telegram
-        .answer_inline_query(q.id, sticker_result.clone())
-        .next_offset(current_offset.next_query_offset(sticker_result.len()))
-        .cache_time(0)
-        .start_button(Text::switch_pm_text(), StartParameter::Greeting.to_string())
-        .is_personal(true)
-        .await?;
-    Ok(())
+    answer_personal_page(&request_context, q.id, "stickers", current_offset, sticker_result.len(), sticker_result).await
 }
 
 #[tracing::instrument(skip(q, request_context))]
@@ -854,41 +713,14 @@ async fn get_recommended_stickers_in_recommender_mode<E: Env>(
         }
         DialogState::TagCreator(_) => (vec![], vec![]), // TODO: use the example_sticker_id as positive, and don't have any negatives
     };
-    let positive_file_ids = request_context
-        .database
-        .get_sticker_file_ids_by_sticker_id(&positive_sticker_id)
-        .await?;
-    let negative_file_ids = request_context
-        .database
-        .get_sticker_file_ids_by_sticker_id(&negative_sticker_id)
-        .await?;
-    let recommended_file_hashes = request_context
-        .vector_db
-        .find_similar_stickers(
-            &positive_file_ids,
-            &negative_file_ids,
-            0.0,
-            current_offset.page_size() as u64,
-            current_offset.skip() as u64,
-        )
-        .await?
-        .required()?;
-    let original_result_len = recommended_file_hashes.len();
-
-    let recommended = resolve_file_hashes_to_sticker_ids_and_clean_up_unreferenced_files(
-        request_context.database.clone(),
-        request_context.vector_db.clone(),
-        recommended_file_hashes,
+    let stickers = recommend(
+        &request_context,
+        &positive_sticker_id,
+        &negative_sticker_id,
+        current_offset.page_size(),
+        current_offset.skip(),
     )
     .await?;
-
-    let sticker_ids = recommended.into_iter().map(|m| m.sticker_id).collect_vec();
-    let mut stickers = Vec::new();
-    for id in sticker_ids {
-        if let Some(sticker) = request_context.database.get_sticker_by_id(&id).await? {
-            stickers.push(sticker); // TODO: single query?
-        }
-    }
 
     let sticker_result = stickers
         .into_iter()
@@ -900,16 +732,7 @@ async fn get_recommended_stickers_in_recommender_mode<E: Env>(
         })
         .collect_vec();
 
-    require_some_results("stickers", current_offset, original_result_len)?;
-    request_context
-        .telegram
-        .answer_inline_query(q.id, sticker_result.clone())
-        .next_offset(current_offset.next_query_offset(original_result_len))
-        .cache_time(0)
-        .start_button(Text::switch_pm_text(), StartParameter::Greeting.to_string())
-        .is_personal(true)
-        .await?;
-    Ok(())
+    answer_personal_page(&request_context, q.id, "stickers", current_offset, sticker_result.len(), sticker_result).await
 }
 
 #[tracing::instrument(skip(request_context, q), err(Debug))]
@@ -924,7 +747,7 @@ pub async fn handle_tag_creator<E: Env>(
 
     let tag_id = create_tag_id(&tag_id);
 
-    let content = Markdown::escaped(format!("/settag {} {tag_id}", kind.to_u8().unwrap_or_default()));
+    let content = Markdown::escaped(format!("/settag {} {tag_id}", i64::from(kind)));
 
     let most_similar_tag = request_context.tag_manager.closest_matching_tag(&tag_id).await?;
     let existing_tag = request_context.database.get_tag_by_id(&tag_id).await?;
@@ -965,8 +788,11 @@ pub async fn handle_tag_creator<E: Env>(
         .telegram
         .answer_inline_query(q.id, articles)
         .next_offset("")
-        .cache_time(0)
-        .start_button(Text::switch_pm_text(), StartParameter::Greeting.to_string())
+        .cache_time(CACHE_NONE)
+        .start_button(
+            Text::switch_pm_text(request_context.telegram.env().rng().next_u64()),
+            StartParameter::Greeting.to_string(),
+        )
         .is_personal(true)
         .await?;
     Ok(())
@@ -988,7 +814,7 @@ async fn handle_user_sets<E: Env>(
         .database
         .get_sticker_file_by_sticker_id(&sticker_id)
         .await?
-        .required()?;
+        .ok_or_else(|| not_found(format!("file of sticker {sticker_id}")))?;
 
     let filter_term = &set_title.clone().unwrap_or_default().to_lowercase();
 
@@ -1061,7 +887,7 @@ async fn handle_user_sets<E: Env>(
         .telegram
         .answer_inline_query(q.id, articles)
         .next_offset("") // TODO: paginate
-        .cache_time(0) // in seconds // TODO: constant?
+        .cache_time(CACHE_NONE)
         .await?;
 
     Ok(())
@@ -1078,13 +904,13 @@ async fn handle_stickers_by_date<E: Env>(
         .database
         .get_sticker_set_by_sticker_id(&sticker_id)
         .await?
-        .required()?;
+        .ok_or_else(|| not_found(format!("set of sticker {sticker_id}")))?;
 
-    let groups = request_context
-        .services
-        .sticker
-        .get_sticker_set_timeline(&set.id, request_context.telegram.env().clock().now().naive_utc())
-        .await?;
+    let now = request_context.telegram.env().clock().now().naive_utc();
+    let stickers = request_context.database.get_all_stickers_in_set(&set.id).await?;
+    let groups = group_by_time(stickers, |sticker| sticker.created_at, |at| format_relative_time(at, now))
+        .map(|(_, groups)| groups)
+        .unwrap_or_default();
 
     let r = groups
         .into_iter()
@@ -1109,15 +935,7 @@ async fn handle_stickers_by_date<E: Env>(
         .take(current_offset.page_size())
         .collect_vec();
 
-    require_some_results("stickers", current_offset, r.len())?;
-    request_context
-        .telegram
-        .answer_inline_query(q.id, r.clone())
-        .next_offset(current_offset.next_query_offset(r.len()))
-        .cache_time(0) // in seconds // TODO: constant?
-        .await?;
-
-    Ok(())
+    answer_page(&request_context, q.id, "stickers", current_offset, r.len(), r, CACHE_NONE).await
 }
 
 #[tracing::instrument(skip(q, request_context))]
@@ -1146,15 +964,7 @@ async fn get_all_sticker_sets_owned_by_a_user<E: Env>(
         )?);
     }
 
-    require_some_results("sets", current_offset, r.len())?;
-    request_context
-        .telegram
-        .answer_inline_query(q.id, r.clone())
-        .next_offset(current_offset.next_query_offset(r.len()))
-        .cache_time(0) // in seconds // TODO: constant?
-        .await?;
-
-    Ok(())
+    answer_page(&request_context, q.id, "sets", current_offset, r.len(), r, CACHE_NONE).await
 }
 
 #[tracing::instrument(skip(q, request_context))]
@@ -1187,25 +997,12 @@ async fn handle_top_owners<E: Env>(
                     Markdown::escaped(format!("/user {}", stat.user_id)),
                 )
                 .description(Markdown::escaped(format!("Owns {} sets", stat.set_count)))
-                // .thumb_url(thumbnail_url)
-                // .thumb_width(THUMBNAIL_SIZE)
-                // .thumb_height(THUMBNAIL_SIZE)
-                // .hide_url(true)
                 .into(),
             )
         })
         .collect::<Result<Vec<_>, _>>()?;
 
-    require_some_results("emojis", current_offset, articles.len())?;
-    request_context
-        .telegram
-        .answer_inline_query(q.id, articles.clone())
-        .next_offset(current_offset.next_query_offset(articles.len()))
-        .cache_time(0)
-        .start_button(Text::switch_pm_text(), StartParameter::Greeting.to_string())
-        .is_personal(true)
-        .await?;
-    Ok(())
+    answer_personal_page(&request_context, q.id, "emojis", current_offset, articles.len(), articles).await
 }
 
 #[tracing::instrument(skip(q, request_context))]
@@ -1220,11 +1017,11 @@ async fn handle_report<E: Env>(
         .into_iter()
         .map(|reason| {
             let content = Markdown::escaped(
-                format!("/reportset {} {}", reason.to_i64().expect("report reason to fit i64"), set_id), // todo!
+                format!("/reportset {} {}", i64::from(reason), set_id), // todo!
             );
 
             InlineQueryResultArticle::new(
-                InlineQueryResultId::Other(reason.to_i64().expect("report reason to fit i64").to_string()).to_string(),
+                InlineQueryResultId::Other(i64::from(reason).to_string()).to_string(),
                 reason.get_title(),
                 content,
             )
@@ -1237,7 +1034,7 @@ async fn handle_report<E: Env>(
         .telegram
         .answer_inline_query(q.id, reasons)
         .next_offset("")
-        .cache_time(0)
+        .cache_time(CACHE_NONE)
         .await?;
 
     Ok(())
@@ -1246,13 +1043,19 @@ async fn handle_report<E: Env>(
 #[tracing::instrument(skip(q, request_context))]
 async fn list_all_sets<E: Env>(
     current_offset: QueryPage,
+    text: String,
     q: InlineQuery,
     request_context: RequestContext<E>,
 ) -> Result<(), BotError> {
-    let sets = request_context
-        .database
-        .get_sticker_sets(i64::try_from(current_offset.page_size())?, i64::try_from(current_offset.skip())?)
-        .await?;
+    let (limit, offset) = (i64::try_from(current_offset.page_size())?, i64::try_from(current_offset.skip())?);
+    let sets = if text.is_empty() {
+        request_context.database.get_sticker_sets(limit, offset).await?
+    } else {
+        request_context
+            .database
+            .search_sticker_sets(&text, limit, offset)
+            .await?
+    };
 
     let mut r = Vec::new();
     for set in sets {
@@ -1264,13 +1067,5 @@ async fn list_all_sets<E: Env>(
         )?);
     }
 
-    require_some_results("sets", current_offset, r.len())?;
-    request_context
-        .telegram
-        .answer_inline_query(q.id, r.clone())
-        .next_offset(current_offset.next_query_offset(r.len()))
-        .cache_time(60) // in seconds // TODO: constant?
-        .await?;
-
-    Ok(())
+    answer_page(&request_context, q.id, "sets", current_offset, r.len(), r, CACHE_MINUTE).await
 }

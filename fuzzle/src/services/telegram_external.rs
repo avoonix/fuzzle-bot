@@ -3,7 +3,7 @@ use std::sync::Arc;
 use env::{Body, Env, Request, Transport};
 use serde::{Deserialize, de::DeserializeOwned};
 
-use crate::{fmetrics::trace_headers, util::StickerSetId};
+use db::StickerSetId;
 
 #[derive(Clone)]
 pub struct ExternalTelegramService<E: Env> {
@@ -39,7 +39,6 @@ impl<E: Env> ExternalTelegramService<E> {
     async fn call<T: DeserializeOwned>(&self, path: &str, body: Option<Body>) -> Option<T> {
         let base_url = self.base_url.as_ref()?;
         let request = Request {
-            headers: trace_headers(),
             body,
             ..Request::get(format!("{base_url}{path}"))
         };

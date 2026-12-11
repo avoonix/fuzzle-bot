@@ -4,7 +4,42 @@ use bytes::Bytes;
 use env::{Body, Env, Request, Transport, TransportError};
 use serde::{Deserialize, Serialize};
 
+use image::{DynamicImage, RgbImage, RgbaImage, imageops::FilterType};
+
 use crate::models::EmbeddingModel;
+
+pub fn pixels(model: &EmbeddingModel, file: &[u8]) -> Result<Vec<u8>, image::ImageError> {
+    let image = image::load_from_memory(file)?;
+    let image = if image.color().has_alpha() {
+        DynamicImage::ImageRgb8(on_background(&image.to_rgba8()))
+    } else {
+        image
+    };
+    Ok(image
+        .resize_exact(model.image_size, model.image_size, FilterType::Triangle)
+        .to_rgb8()
+        .into_raw())
+}
+
+#[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn on_background(rgba: &RgbaImage) -> RgbImage {
+    let luminance = |p: &image::Rgba<u8>| {
+        0.114f32.mul_add(f32::from(p[2]), 0.587f32.mul_add(f32::from(p[1]), 0.299 * f32::from(p[0]))) / 255.0
+    };
+    let visible: Vec<_> = rgba.pixels().filter(|p| p[3] >= 128).collect();
+    let bright = visible.iter().filter(|p| luminance(p) >= 0.9).count();
+    // white content (text, logos) would vanish on white
+    let background = if !visible.is_empty() && bright * 10 >= visible.len() * 9 {
+        128.0
+    } else {
+        255.0
+    };
+    RgbImage::from_fn(rgba.width(), rgba.height(), |x, y| {
+        let p = rgba.get_pixel(x, y);
+        let alpha = f32::from(p[3]) / 255.0;
+        image::Rgb(std::array::from_fn(|c| f32::from(p[c]).mul_add(alpha, background * (1.0 - alpha)).round() as u8))
+    })
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum InferenceError {
@@ -34,7 +69,6 @@ impl InferenceError {
 pub struct Inference<E: Env> {
     env: E,
     url: Option<Arc<str>>,
-    trace_headers: fn() -> Vec<(&'static str, String)>,
 }
 
 #[derive(Deserialize)]
@@ -53,11 +87,10 @@ struct TextsResponse {
 }
 
 impl<E: Env> Inference<E> {
-    pub fn new(env: E, url: Option<&str>, trace_headers: fn() -> Vec<(&'static str, String)>) -> Self {
+    pub fn new(env: E, url: Option<&str>) -> Self {
         Self {
             env,
             url: url.map(|url| url.trim_end_matches('/').into()),
-            trace_headers,
         }
     }
 
@@ -65,11 +98,11 @@ impl<E: Env> Inference<E> {
         self.url.is_some()
     }
 
-    #[tracing::instrument(skip(self, image), fields(model = model.id), err(Debug))]
-    pub async fn image(&self, model: &EmbeddingModel, image: Bytes) -> Result<Vec<f32>, InferenceError> {
+    #[tracing::instrument(skip(self, pixels), fields(model = model.id), err(Debug))]
+    pub async fn image(&self, model: &EmbeddingModel, pixels: Bytes) -> Result<Vec<f32>, InferenceError> {
         let body = Body {
             content_type: "application/octet-stream".to_owned(),
-            bytes: image,
+            bytes: pixels,
         };
         let response: ImageResponse = self.post(model, "image", body).await?;
         Ok(response.vector)
@@ -97,7 +130,6 @@ impl<E: Env> Inference<E> {
     ) -> Result<T, InferenceError> {
         let url = self.url.as_ref().ok_or(InferenceError::NotConfigured)?;
         let request = Request {
-            headers: (self.trace_headers)(),
             body: Some(body),
             ..Request::get(format!("{url}/models/{}/{kind}", model.id))
         };
@@ -119,5 +151,33 @@ impl<E: Env> Inference<E> {
             metrics::counter!("fuzzle_inference_errors_total", &labels).increment(1);
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn corner_on_background(colour: [u8; 4]) -> [u8; 3] {
+        let image = RgbaImage::from_fn(64, 64, |x, y| {
+            image::Rgba(if (10..50).contains(&x) && y >= 40 {
+                colour
+            } else {
+                [0; 4]
+            })
+        });
+        on_background(&image).get_pixel(0, 0).0
+    }
+
+    #[test]
+    fn white_content_goes_on_grey() {
+        assert_eq!(corner_on_background([255, 255, 255, 255]), [128; 3]);
+    }
+
+    #[test]
+    fn other_content_goes_on_white() {
+        for colour in [[0, 0, 0, 255], [230, 120, 30, 255], [250, 250, 250, 100], [0; 4]] {
+            assert_eq!(corner_on_background(colour), [255; 3], "{colour:?}");
+        }
     }
 }

@@ -1,48 +1,40 @@
 use crate::background_tasks::{LiftService, TagManagerService};
+use crate::bot::not_found;
 use crate::bot::{BotError, InternalError};
-use crate::database::Database;
-
-use crate::qdrant::VectorDatabase;
-use crate::tags::Category;
-use crate::util::{Required, StickerId};
+use db::Category;
+use db::Database;
+use db::StickerId;
 use itertools::Itertools;
 
 use std::collections::{BTreeSet, HashMap};
 
 use super::ScoredTagSuggestion;
-use super::image_tag_similarity::suggest_closest_tags;
 use super::implied::suggest_tags_by_reverse_implication;
 use super::owner_tags::suggest_owners_tags;
 use super::same_set_tags::{
     suggest_tags_from_same_set, suggest_tags_from_sets_with_same_owner, suggest_tags_from_sets_with_same_sticker_file,
 };
-use super::similar_stickers_tags::suggest_tags_from_similar_stickers;
-use super::similar_tags::suggest_similar_tags;
-
-async fn empty_on_error(
-    suggestions: impl Future<Output = Result<Vec<ScoredTagSuggestion>, InternalError>>,
-) -> Result<Vec<ScoredTagSuggestion>, InternalError> {
-    Ok(suggestions.await.unwrap_or_else(|err| {
-        tracing::warn!("tag suggestions from vectors failed: {err}");
-        vec![]
-    }))
-}
 
 // TODO: refactor the whole module
 // - `TagSuggestions` should be a map
 // - each `Vec<ScoredTagSuggestion>` should also be a map
 
-#[tracing::instrument(skip(tag_manager, database, lift_service, vector_db))]
+#[tracing::instrument(skip(tag_manager, database, lift_service))]
 pub async fn suggest_tags(
     sticker_id: &StickerId,
     tag_manager: TagManagerService,
     database: Database,
     lift_service: LiftService,
-    vector_db: Option<VectorDatabase>,
     model: Option<(Vec<(String, f32)>, BTreeSet<String>)>,
 ) -> Result<Vec<String>, BotError> {
-    let sticker = database.get_sticker_by_id(sticker_id).await?.required()?;
-    let set = database.get_sticker_set_by_sticker_id(sticker_id).await?.required()?;
+    let sticker = database
+        .get_sticker_by_id(sticker_id)
+        .await?
+        .ok_or_else(|| not_found(format!("sticker {sticker_id}")))?;
+    let set = database
+        .get_sticker_set_by_sticker_id(sticker_id)
+        .await?
+        .ok_or_else(|| not_found(format!("set of sticker {sticker_id}")))?;
     let sticker_tags = database.get_sticker_tags_by_file_id(&sticker.sticker_file_id).await?;
     let emojis = database.get_sticker_emojis(sticker_id).await?;
 
@@ -65,136 +57,11 @@ pub async fn suggest_tags(
         }
         None => {
             suggestions.push(lift_service.suggest_tags_for_emojis(emojis)?);
-            if let Some(vector_db) = vector_db {
-                let vector_sources = tokio::try_join!(
-                    empty_on_error(suggest_tags_from_similar_stickers(
-                        &database,
-                        &vector_db,
-                        &sticker.sticker_file_id,
-                        0.7,
-                        200
-                    )),
-                    empty_on_error(suggest_tags_from_similar_stickers(
-                        &database,
-                        &vector_db,
-                        &sticker.sticker_file_id,
-                        0.9,
-                        30
-                    )),
-                    empty_on_error(suggest_similar_tags(&vector_db, tag_manager.clone(), sticker_tags.as_slice())),
-                    empty_on_error(suggest_closest_tags(&vector_db, tag_manager.clone(), &sticker.sticker_file_id)),
-                )?;
-                suggestions.extend([vector_sources.0, vector_sources.1, vector_sources.2, vector_sources.3]);
-            }
             BTreeSet::new()
         }
     };
     Ok(combine_suggestions_alt_1(suggestions, sticker_tags, &sure_no, tag_manager)?)
 }
-
-// #[tracing::instrument(skip(tag_manager))]
-// fn combine_suggestions(
-//     suggestions: TagSuggestions,
-//     sticker_tags: Vec<String>,
-//     tag_manager: TagManagerService,
-// ) -> Vec<String> {
-//     // TODO: weighting, etc:
-//     let suggested_tags = suggestions
-//         .db_based_sticker_tags_from_same_set
-//         .into_iter()
-//         .chain(suggestions.worker_based_tf_idf)
-//         .chain(suggestions.clip_and_db_based_tags_from_similar_stickers)
-//         .chain(suggestions.clip_text_embedding_based_on_existing_tags)
-//         .chain(suggestions.tag_manager_based_reverse_implications)
-//         .chain(suggestions.static_rule_based_emoji_and_set_name)
-//         .chain(suggestions.static_default_tags)
-//         .chain(suggestions.image_to_tag_similarity_based)
-//         .collect_vec();
-//     let suggested_tags = ScoredTagSuggestion::merge(suggested_tags, vec![]);
-
-//     let mut limits = HashMap::new();
-//     limits.insert(Category::General, 10);
-//     limits.insert(Category::Species, 4);
-//     limits.insert(Category::Meta, 5);
-
-//     let result = suggested_tags
-//         .into_iter()
-//         .filter(|suggestion| !sticker_tags.contains(&suggestion.tag))
-//         .filter(|suggestion| {
-//             tag_manager
-//                 .get_category(&suggestion.tag)
-//                 .map(|category| {
-//                     let entry = limits.entry(category).or_insert(2);
-//                     *entry -= 1;
-//                     *entry >= 0
-//                 })
-//                 .unwrap_or_default()
-//         })
-//         .take(16)
-//         .map(|suggestion| suggestion.tag)
-//         .collect_vec();
-//     result
-// }
-
-// #[tracing::instrument(skip(tag_manager))]
-// fn combine_suggestions_alt_1(
-//     suggestions: Vec<Vec<ScoredTagSuggestion>>,
-//     sticker_tags: Vec<String>,
-//     tag_manager: TagManagerService,
-// ) -> Vec<String> {
-//     let suggestion_vec = suggestions
-//         .into_iter()
-//         .map(|s| {
-//             let ranked: HashMap<_, _> = ScoredTagSuggestion::merge(
-//                 ScoredTagSuggestion::add_implications(s, tag_manager.clone()),
-//                 vec![],
-//             )
-//             .into_iter()
-//             .enumerate()
-//             .map(|(index, tag)| (tag.tag, index))
-//             .collect();
-//             ranked
-//         })
-//         .filter(|s| s.len() > 0)
-//         .collect_vec();
-
-//     let mut all_tags: HashMap<_, _> = suggestion_vec
-//         .iter()
-//         .flat_map(|s| s.iter().map(|(tag, _)| (tag.to_string(), 0)))
-//         .collect();
-//     for tags in suggestion_vec {
-//         for (tag, value) in all_tags.iter_mut() {
-//             let len = tags.len();
-//             let score = tags.get(tag).unwrap_or(&len); // score = index in the original suggestion, or the length of the original suggestion if it does not exist
-//             *value += (score * 100) / len; // every suggester can give a score between 0 and 100
-//         }
-//     }
-
-//     let mut limits = HashMap::new();
-//     limits.insert(Category::General, 15);
-//     limits.insert(Category::Species, 5);
-//     limits.insert(Category::Meta, 5);
-
-//     let result = all_tags
-//         .into_iter()
-//         .sorted_unstable_by_key(|it| it.1)
-//         .map(|it| it.0)
-//         .filter(|suggestion| !sticker_tags.contains(&suggestion))
-//         .filter(|suggestion| {
-//             tag_manager
-//                 .get_category(&suggestion)
-//                 .map(|category| {
-//                     let entry = limits.entry(category).or_insert(2);
-//                     *entry -= 1;
-//                     *entry >= 0
-//                 })
-//                 .unwrap_or_default()
-//         })
-//         .take(20)
-//         // .map(|suggestion| suggestion.tag)
-//         .collect_vec();
-//     result
-// }
 
 #[tracing::instrument(skip(tag_manager))]
 fn combine_suggestions_alt_1(

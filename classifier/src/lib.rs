@@ -80,6 +80,73 @@ impl Default for Options {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct Prior {
+    pub dims: usize,
+    pub vectors: Vec<f32>,
+    pub scale: f32,
+    pub bias: f32,
+}
+
+impl Prior {
+    pub fn cosines(&self, x: &[f32], stride: usize) -> Vec<f32> {
+        let units: Vec<f32> = x.chunks_exact(stride).flat_map(|row| unit(&row[..self.dims])).collect();
+        dot_rows(&units, &self.vectors, self.dims)
+    }
+
+    pub fn offsets(&self, x: &[f32], stride: usize) -> Vec<f32> {
+        let mut offsets = self.cosines(x, stride);
+        offsets.iter_mut().for_each(|c| *c = self.scale.mul_add(*c, self.bias));
+        offsets
+    }
+}
+
+pub fn unit(v: &[f32]) -> Vec<f32> {
+    let norm = v.iter().map(|a| a * a).sum::<f32>().sqrt().max(1e-12);
+    v.iter().map(|a| a / norm).collect()
+}
+
+/// every row of `a` times every row of `b`, both `k` wide: `a · bᵀ`
+pub fn dot_rows(a: &[f32], b: &[f32], k: usize) -> Vec<f32> {
+    let (m, n) = (a.len() / k, b.len() / k);
+    let mut c = vec![0.0; m * n];
+    if c.is_empty() {
+        return c;
+    }
+    gemm(m, k, n, a, (k, 1), b, (1, k), 0.0, &mut c);
+    c
+}
+
+pub fn fit_scale_bias(x: &[f32], labels: &[f32], weights: &[f32]) -> (f32, f32) {
+    let total: f64 = weights.iter().map(|w| f64::from(*w)).sum();
+    if total <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let base = (labels.iter().zip(weights).map(|(l, w)| f64::from(l * w)).sum::<f64>() / total).clamp(1e-6, 1.0 - 1e-6);
+    let (mut a, mut b) = (0.0f64, (base / (1.0 - base)).ln());
+    for _ in 0..50 {
+        let (mut ga, mut gb, mut haa, mut hab, mut hbb) = (0.0, 0.0, 0.0, 0.0, 0.0);
+        for ((&x, &y), &w) in x.iter().zip(labels).zip(weights) {
+            let (x, y, w) = (f64::from(x), f64::from(y), f64::from(w));
+            let p = 1.0 / (1.0 + (-a.mul_add(x, b)).exp());
+            let (d, h) = (w * (p - y), w * p * (1.0 - p));
+            ga = d.mul_add(x, ga);
+            gb += d;
+            haa = (h * x).mul_add(x, haa);
+            hab = h.mul_add(x, hab);
+            hbb += h;
+        }
+        let det = haa.mul_add(hbb, -hab * hab);
+        if det.abs() < 1e-12 {
+            break;
+        }
+        a -= hbb.mul_add(ga, -hab * gb) / det;
+        b -= haa.mul_add(gb, -hab * ga) / det;
+    }
+    #[expect(clippy::cast_possible_truncation)]
+    (a as f32, b as f32)
+}
+
 pub fn sigmoid(logit: f32) -> f32 {
     1.0 / (1.0 + (-logit).exp())
 }
@@ -183,13 +250,15 @@ impl Mlp {
         self.output_layer(&h, n)
     }
 
-    fn loss_and_grads(&self, x: &[f32], y: &[f32], mask: &[f32], keep: Option<&[f32]>) -> (f32, Grads) {
+    fn loss_and_grads(&self, batch: &Batch, keep: Option<&[f32]>) -> (f32, Grads) {
+        let (x, y, mask) = (&batch.x[..], &batch.y[..], &batch.mask[..]);
         let n = x.len() / self.inputs;
         let mut h = self.hidden_layer(x, n);
         for (i, v) in h.iter_mut().enumerate() {
             *v = if *v > 0.0 { *v * keep.map_or(1.0, |k| k[i]) } else { 0.0 };
         }
         let mut dz = self.output_layer(&h, n);
+        dz.iter_mut().zip(&batch.offset).for_each(|(z, o)| *z += o);
         let total: f32 = mask.iter().sum();
         let mut loss = 0.0;
         for ((z, &t), &m) in dz.iter_mut().zip(y).zip(mask) {
@@ -234,32 +303,32 @@ struct Batch {
     x: Vec<f32>,
     y: Vec<f32>,
     mask: Vec<f32>,
+    offset: Vec<f32>,
 }
 
 impl Batch {
-    fn fill(samples: &dyn Samples, mlp: &Mlp, rows: &[usize], rng: &mut Rng) -> Self {
+    fn fill(samples: &dyn Samples, mlp: &Mlp, prior: Option<&Prior>, rows: &[usize], rng: &mut Rng) -> Self {
         let mut batch = Self {
             x: vec![0.0; rows.len() * mlp.inputs],
             y: vec![0.0; rows.len() * mlp.outputs],
             mask: vec![0.0; rows.len() * mlp.outputs],
+            offset: vec![],
         };
         samples.fill(rows, rng, &mut batch.x, &mut batch.y, &mut batch.mask);
+        batch.offset = prior.map_or_else(|| vec![0.0; batch.y.len()], |prior| prior.offsets(&batch.x, mlp.inputs));
         mlp.standardize(&mut batch.x);
         batch
     }
 }
 
-fn validation_loss(mlp: &Mlp, val: &dyn Samples, seed: u64) -> f32 {
+fn validation_loss(mlp: &Mlp, val: &dyn Samples, prior: Option<&Prior>, seed: u64) -> f32 {
     let mut rng = Rng::new(seed);
     let rows: Vec<usize> = (0..val.len()).collect();
     let (mut loss, mut total) = (0.0, 0.0);
     for chunk in rows.chunks(1024) {
-        let batch = Batch::fill(val, mlp, chunk, &mut rng);
+        let batch = Batch::fill(val, mlp, prior, chunk, &mut rng);
         let weight: f32 = batch.mask.iter().sum();
-        loss = mlp
-            .loss_and_grads(&batch.x, &batch.y, &batch.mask, None)
-            .0
-            .mul_add(weight, loss);
+        loss = mlp.loss_and_grads(&batch, None).0.mul_add(weight, loss);
         total += weight;
     }
     if total > 0.0 { loss / total } else { 0.0 }
@@ -272,6 +341,7 @@ pub fn train(
     scale: Vec<f32>,
     outputs: usize,
     options: &Options,
+    prior: Option<&Prior>,
 ) -> Mlp {
     let mut rng = Rng::new(options.seed);
     let mut mlp = Mlp::new(shift, scale, options.hidden, outputs, &mut rng);
@@ -282,12 +352,12 @@ pub fn train(
         .collect();
     let (beta1, beta2, eps) = (0.9f32, 0.999f32, 1e-8f32);
     let val_seed = options.seed ^ 0x5EED;
-    let (mut best, mut best_loss, mut bad, mut step) = (mlp.clone(), validation_loss(&mlp, val, val_seed), 0, 0);
+    let (mut best, mut best_loss, mut bad, mut step) = (mlp.clone(), validation_loss(&mlp, val, prior, val_seed), 0, 0);
     let mut rows: Vec<usize> = (0..fit.len()).collect();
     for _ in 0..options.max_epochs {
         rng.shuffle(&mut rows);
         for chunk in rows.chunks(options.batch) {
-            let batch = Batch::fill(fit, &mlp, chunk, &mut rng);
+            let batch = Batch::fill(fit, &mlp, prior, chunk, &mut rng);
             let keep: Vec<f32> = (0..chunk.len() * mlp.hidden)
                 .map(|_| {
                     if rng.uniform() < options.dropout {
@@ -297,7 +367,7 @@ pub fn train(
                     }
                 })
                 .collect();
-            let (_, grads) = mlp.loss_and_grads(&batch.x, &batch.y, &batch.mask, Some(&keep));
+            let (_, grads) = mlp.loss_and_grads(&batch, Some(&keep));
             step += 1;
             let (c1, c2) = (1.0 - beta1.powi(step), 1.0 - beta2.powi(step));
             let grads = [grads.w1, grads.b1, grads.w2, grads.b2];
@@ -310,7 +380,7 @@ pub fn train(
                 }
             }
         }
-        let loss = validation_loss(&mlp, val, val_seed);
+        let loss = validation_loss(&mlp, val, prior, val_seed);
         if loss < best_loss - 1e-4 {
             (best, best_loss, bad) = (mlp.clone(), loss, 0);
         } else {
@@ -337,19 +407,21 @@ mod tests {
             .map(|_| if rng.uniform() < 0.5 { 1.0 } else { 0.0 })
             .collect();
         let mask: Vec<f32> = (0..n * outputs)
-            .map(|_| if rng.uniform() < 0.7 { 1.0 } else { 0.0 })
+            .map(|_| if rng.uniform() < 0.7 { 1.0 } else { 0.3 })
             .collect();
+        let offset: Vec<f32> = (0..n * outputs).map(|_| rng.uniform().mul_add(2.0, -1.0)).collect();
+        let batch = Batch { x, y, mask, offset };
         let keep: Vec<f32> = (0..n * hidden)
             .map(|_| if rng.uniform() < 0.3 { 0.0 } else { 1.0 / 0.7 })
             .collect();
-        let (_, grads) = mlp.loss_and_grads(&x, &y, &mask, Some(&keep));
+        let (_, grads) = mlp.loss_and_grads(&batch, Some(&keep));
         let analytic = [grads.w1, grads.b1, grads.w2, grads.b2];
         for (p, grad) in analytic.iter().enumerate() {
             for (i, &g) in grad.iter().enumerate() {
                 let loss_at = |delta: f32| {
                     let mut moved = mlp.clone();
                     moved.params_mut()[p][i] += delta;
-                    f64::from(moved.loss_and_grads(&x, &y, &mask, Some(&keep)).0)
+                    f64::from(moved.loss_and_grads(&batch, Some(&keep)).0)
                 };
                 let numeric = (loss_at(1e-2) - loss_at(-1e-2)) / 2e-2;
                 let diff = (numeric - f64::from(g)).abs();

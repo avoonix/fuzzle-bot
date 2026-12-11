@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{ChatId, MessageId, Sticker, UserId};
+use crate::{ChatId, MessageId, PhotoSize, Sticker, UserId};
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Update {
@@ -26,6 +26,10 @@ impl Update {
             UpdateKind::InlineQuery(query) => Some(&query.from),
             UpdateKind::ChosenInlineResult(result) => Some(&result.from),
         }
+    }
+
+    pub fn sender(&self) -> Option<UserId> {
+        self.from().map(|user| user.id).or_else(|| self.chat()?.id.as_user())
     }
 
     pub fn chat(&self) -> Option<&Chat> {
@@ -73,6 +77,8 @@ pub struct Message {
     pub caption_entities: Vec<MessageEntity>,
     #[serde(default)]
     pub sticker: Option<Sticker>,
+    #[serde(default)]
+    pub photo: Vec<PhotoSize>,
     #[serde(default)]
     pub users_shared: Option<UsersShared>,
     #[serde(default)]
@@ -216,6 +222,8 @@ pub struct CallbackQuery {
     pub from: User,
     #[serde(default)]
     pub message: Option<Message>,
+    #[serde(default)]
+    pub inline_message_id: Option<String>,
     #[serde(default)]
     pub data: Option<String>,
 }

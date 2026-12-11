@@ -4,14 +4,16 @@ use crate::{
     background_tasks::TagManagerService,
     bot::InternalError,
     callback::CallbackData,
-    database::{
-        ModerationTaskStatus, Sticker, StickerChange, Tag, TagCreator, UserSettings, UserStats, UserStickerStat,
-    },
     inline::{InlineQueryData, SetOperation, TagKind},
-    tags::{self, Category, all_count_tags, all_rating_tags, character_count, rating},
-    util::{Emoji, StickerId, StickerSetId, format_relative_time},
+    tags::{self, all_count_tags, all_rating_tags, character_count, rating},
+    util::format_relative_time,
 };
+
 use chrono::NaiveDateTime;
+use db::{
+    Category, Emoji, ModerationTaskStatus, Sticker, StickerChange, StickerId, StickerSetId, Tag, TagCreator,
+    UserSettings, UserStats, UserStickerStat,
+};
 use itertools::Itertools;
 use telegram::{ChatId, UserId};
 use telegram::{InlineKeyboardButton, InlineKeyboardMarkup};
@@ -80,10 +82,6 @@ impl Keyboard {
 
         let present_tags = current_tags
             .iter()
-            // .filter(|tag| {
-            //     character_count(&(*tag).to_string()).is_none()
-            //         && tags::rating(&(*tag).to_string()).is_none()
-            // })
             .filter(|tag| !button_layout.iter().flatten().any(|button| &button == tag))
             .cloned()
             .collect::<Vec<String>>();
@@ -106,9 +104,6 @@ impl Keyboard {
             .filter(|tag| !button_layout.iter().flatten().any(|button| button == tag))
             .collect::<Vec<String>>();
 
-        // for tags in &suggested_tags.into_iter().chunks(2) {
-        //     button_layout.push(tags.collect());
-        // }
         for tag in suggested_tags.into_iter() {
             if let Some(last) = button_layout.last_mut()
                 && can_insert_tag_in_column(last.as_slice(), &tag, 0)
@@ -160,12 +155,6 @@ impl Keyboard {
 
         Ok(InlineKeyboardMarkup::new(keyboard))
     }
-
-    // #[must_use]
-    // pub fn similarity(sticker_unique_id: &str) -> InlineKeyboardMarkup {
-    //     InlineKeyboardMarkup::new(vec![
-    //     ])
-    // }
 
     #[must_use]
     pub fn blacklist(current_blacklist: &[String]) -> InlineKeyboardMarkup {
@@ -475,8 +464,12 @@ impl Keyboard {
     #[must_use]
     pub fn embedding() -> InlineKeyboardMarkup {
         InlineKeyboardMarkup::new([[InlineKeyboardButton::switch_inline_query_current_chat(
-            "Semantic search (⚠️ ignores blacklist)",
-            InlineQueryData::embedding("stupid inside box".to_string()),
+            "Semantic search",
+            InlineQueryData::search_text(
+                vec!["cat".to_string(), "solo".to_string(), "-collar".to_string()],
+                vec![Emoji::new_from_string_single("🐱")],
+                "sitting inside a box".to_string(),
+            ),
         )]])
     }
 
@@ -506,12 +499,20 @@ impl Keyboard {
     }
 
     #[must_use]
+    pub fn picture(picture_id: &str) -> InlineKeyboardMarkup {
+        InlineKeyboardMarkup::new(vec![vec![InlineKeyboardButton::switch_inline_query_current_chat(
+            "🦄 Similar stickers".to_string(),
+            InlineQueryData::picture(picture_id.to_owned()),
+        )]])
+    }
+
+    #[must_use]
     pub fn general_stats() -> InlineKeyboardMarkup {
         InlineKeyboardMarkup::new(vec![
             stat_tabs(StatTab::General),
             vec![InlineKeyboardButton::switch_inline_query_current_chat(
-                "All Sets".to_string(),
-                InlineQueryData::ListAllSets,
+                "All sets (type to search)".to_string(),
+                InlineQueryData::ListAllSets { text: String::new() },
             )],
             vec![InlineKeyboardButton::switch_inline_query_current_chat(
                 "Stickers with most duplicates".to_string(),
@@ -601,13 +602,12 @@ impl Keyboard {
     #[must_use]
     pub fn make_settings_keyboard(settings: &UserSettings) -> InlineKeyboardMarkup {
         let order = match settings.order() {
-            crate::database::StickerOrder::LatestFirst => InlineKeyboardButton::callback(
-                "🔀 Change Ordering",
-                CallbackData::SetOrder(crate::database::StickerOrder::Random),
-            ),
-            crate::database::StickerOrder::Random => InlineKeyboardButton::callback(
+            db::StickerOrder::LatestFirst => {
+                InlineKeyboardButton::callback("🔀 Change Ordering", CallbackData::SetOrder(db::StickerOrder::Random))
+            }
+            db::StickerOrder::Random => InlineKeyboardButton::callback(
                 "🆕 Change Ordering",
-                CallbackData::SetOrder(crate::database::StickerOrder::LatestFirst),
+                CallbackData::SetOrder(db::StickerOrder::LatestFirst),
             ),
         };
 
@@ -850,12 +850,8 @@ impl Keyboard {
                 }),
                 vec![
                     vec![InlineKeyboardButton::switch_inline_query_current_chat(
-                        "🦄 Similar stickers v1 (⚠️ ignores blacklist)",
+                        "🦄 Similar stickers",
                         InlineQueryData::similar(sticker_id.clone()),
-                    )],
-                    vec![InlineKeyboardButton::switch_inline_query_current_chat(
-                        "🦄 Similar stickers v2 (preview, supports tags)",
-                        InlineQueryData::similar_v2(sticker_id.clone()),
                     )],
                     vec![
                         InlineKeyboardButton::switch_inline_query_current_chat(

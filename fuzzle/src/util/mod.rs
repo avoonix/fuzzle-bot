@@ -1,16 +1,29 @@
 mod bot;
-mod emoji;
 mod parsers;
-mod required;
-mod wrappers;
 
 pub use bot::*;
 use chrono::{Duration, NaiveDateTime, TimeDelta};
-pub use emoji::*;
+use db::StickerSetId;
+use itertools::Itertools;
 pub use parsers::*;
 use regex::Regex;
-pub use required::*;
-pub use wrappers::*;
+
+pub fn group_by_time<T>(
+    items: Vec<T>,
+    created_at: impl Fn(&T) -> NaiveDateTime,
+    label: impl Fn(NaiveDateTime) -> String,
+) -> Option<(NaiveDateTime, Vec<(String, Vec<T>)>)> {
+    let after = created_at(items.last()?);
+    let groups = items
+        .into_iter()
+        .sorted_by_key(|item| created_at(item))
+        .rev()
+        .chunk_by(|item| label(created_at(item)))
+        .into_iter()
+        .map(|(label, items)| (label, items.collect_vec()))
+        .collect_vec();
+    Some((after, groups))
+}
 
 pub fn format_relative_time(time: NaiveDateTime, now: NaiveDateTime) -> String {
     let duration = now - time;

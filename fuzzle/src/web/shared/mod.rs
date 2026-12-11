@@ -1,20 +1,20 @@
 pub mod errors;
-use actix_web_lab::header::{CacheControl, CacheDirective};
+use actix_web::http::header::{CacheControl, CacheDirective};
 use std::sync::Arc;
 
 use crate::{
     Config,
     background_tasks::{LiftService, TagManagerService},
-    database::Database,
     services::Services,
 };
+
+use db::Database;
 
 pub struct AppState {
     pub config: Arc<Config>,
     pub database: Database,
     pub tag_manager: TagManagerService,
     pub lift_service: LiftService,
-    // pub tag_worker: TagWorker,
     pub services: Services<env::RealEnv>,
 }
 
@@ -26,15 +26,15 @@ pub fn thumbnail_cache_control_header() -> CacheControl {
     CacheControl(if cfg!(debug_assertions) {
         vec![
             CacheDirective::Public,
-            CacheDirective::StaleWhileRevalidate,
-            CacheDirective::StaleIfError,
+            CacheDirective::Extension("stale-while-revalidate".into(), None),
+            CacheDirective::Extension("stale-if-error".into(), None),
             CacheDirective::MaxAge(7 * DAY),
         ]
     } else {
         vec![
             CacheDirective::Public,
-            CacheDirective::StaleWhileRevalidate,
-            CacheDirective::StaleIfError,
+            CacheDirective::Extension("stale-while-revalidate".into(), None),
+            CacheDirective::Extension("stale-if-error".into(), None),
             CacheDirective::MaxAge(30 * DAY),
         ]
     })

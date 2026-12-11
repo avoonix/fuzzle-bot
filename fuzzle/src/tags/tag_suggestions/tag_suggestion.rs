@@ -1,8 +1,7 @@
 use std::collections::HashMap;
 
-use itertools::Itertools;
-
 use crate::background_tasks::TagManagerService;
+use itertools::Itertools;
 
 #[derive(Debug, Clone)]
 pub struct ScoredTagSuggestion<T = String> {

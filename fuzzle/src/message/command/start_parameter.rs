@@ -1,6 +1,5 @@
-use std::{fmt::Display, str::FromStr};
-
 use crate::bot::UserError;
+use std::{fmt::Display, str::FromStr};
 
 #[derive(Debug, Clone, Copy)]
 pub enum StartParameter {

@@ -1,19 +1,22 @@
-use std::time::Instant;
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{Arc, Mutex, PoisonError},
+    time::Instant,
+};
 
 use chrono::NaiveDateTime;
 use env::{Clock, Env};
 use itertools::Itertools;
-use search::{Collection, EdgeIndex, StickerQuery};
+use search::{Collection, EdgeIndex, Like, StickerPayload, StickerQuery};
 
-use crate::{
-    background_tasks::TagManagerService,
-    bot::InternalError,
-    database::{Database, JobKind, Order, Sticker, retry_delay},
-    util::StickerFileId,
-};
+use crate::{background_tasks::TagManagerService, bot::InternalError, embedding_models, inference::Inference};
+
+use db::{Database, JobKind, Order, Sticker, retry_delay};
 
 const PAYLOAD_BATCH: i64 = 1_000;
 const POINT_BATCH: i64 = 100;
+const TEXT_VECTORS: usize = 10_000;
+const PICTURE_VECTORS: usize = 1_000;
 
 #[derive(Clone)]
 pub struct EdgeService<E: Env> {
@@ -21,11 +24,47 @@ pub struct EdgeService<E: Env> {
     database: Database,
     edge: EdgeIndex,
     tag_manager: TagManagerService,
+    inference: Inference<E>,
+    text_vectors: Arc<Mutex<Vectors>>,
+    picture_vectors: Arc<Mutex<Vectors>>,
+}
+
+#[derive(Default)]
+struct Vectors {
+    vectors: HashMap<String, Vec<f32>>,
+    oldest_first: VecDeque<String>,
+}
+
+impl Vectors {
+    fn insert(&mut self, key: String, vector: Vec<f32>, capacity: usize) {
+        if self.vectors.insert(key.clone(), vector).is_none() {
+            self.oldest_first.push_back(key);
+        }
+        if self.oldest_first.len() > capacity
+            && let Some(oldest) = self.oldest_first.pop_front()
+        {
+            self.vectors.remove(&oldest);
+        }
+    }
 }
 
 impl<E: Env> EdgeService<E> {
-    pub const fn new(env: E, database: Database, edge: EdgeIndex, tag_manager: TagManagerService) -> Self {
-        Self { env, database, edge, tag_manager }
+    pub fn new(
+        env: E,
+        database: Database,
+        edge: EdgeIndex,
+        tag_manager: TagManagerService,
+        inference: Inference<E>,
+    ) -> Self {
+        Self {
+            env,
+            database,
+            edge,
+            tag_manager,
+            inference,
+            text_vectors: Arc::default(),
+            picture_vectors: Arc::default(),
+        }
     }
 
     pub const fn index(&self) -> &EdgeIndex {
@@ -57,10 +96,11 @@ impl<E: Env> EdgeService<E> {
         .await
     }
 
-    #[tracing::instrument(skip(self), err(Debug))]
-    pub async fn find_similar(
+    /// `None` until the similarity index is ready
+    #[tracing::instrument(skip(self, like), err(Debug))]
+    pub async fn find_like(
         &self,
-        file_id: &StickerFileId,
+        like: Like,
         tags: Vec<String>,
         blacklist: Vec<String>,
         emojis: Vec<String>,
@@ -72,11 +112,46 @@ impl<E: Env> EdgeService<E> {
         }
         Ok(Some(
             self.search(StickerQuery {
-                similar_to: Some(file_id.to_string()),
+                like: Some(like),
                 ..self.query(&tags, &blacklist, emojis, limit, offset)
             })
             .await?,
         ))
+    }
+
+    pub async fn text_like(&self, text: String) -> Result<Like, InternalError> {
+        let cached = self
+            .text_vectors
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .vectors
+            .get(&text)
+            .cloned();
+        if let Some(vector) = cached {
+            return Ok(Like::Text(vector));
+        }
+        let vector = self.inference.text(&embedding_models::SIMILARITY, text.clone()).await?;
+        self.text_vectors
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(text, vector.clone(), TEXT_VECTORS);
+        Ok(Like::Text(vector))
+    }
+
+    pub async fn embed_picture(&self, picture_id: String, file: Vec<u8>) -> Result<(), InternalError> {
+        let model = &embedding_models::SIMILARITY;
+        let pixels = env::blocking(move || search::inference::pixels(model, &file)).await??;
+        let vector = self.inference.image(model, pixels.into()).await?;
+        self.picture_vectors
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(picture_id, vector, PICTURE_VECTORS);
+        Ok(())
+    }
+
+    pub fn picture_like(&self, picture_id: &str) -> Option<Like> {
+        let vectors = self.picture_vectors.lock().unwrap_or_else(PoisonError::into_inner);
+        vectors.vectors.get(picture_id).cloned().map(Like::Text)
     }
 
     fn query(
@@ -92,7 +167,7 @@ impl<E: Env> EdgeService<E> {
             blacklist: blacklist.iter().flat_map(|tag| self.implied_by(tag)).unique().collect(),
             emojis,
             order: search::Order::Newest,
-            similar_to: None,
+            like: None,
             limit,
             offset,
         }
@@ -143,7 +218,19 @@ impl<E: Env> EdgeService<E> {
     }
 
     pub async fn write_points(&self, file_ids: Vec<String>) -> Result<(), InternalError> {
-        let payloads = self.database.get_edge_payloads(file_ids.clone()).await?;
+        let payloads: Vec<StickerPayload> = self
+            .database
+            .get_edge_payloads(file_ids.clone())
+            .await?
+            .into_iter()
+            .map(|row| StickerPayload {
+                file_id: row.file_id,
+                tags: row.tags,
+                emojis: row.emojis,
+                created_at: row.created_at,
+                hidden: row.hidden,
+            })
+            .collect();
         self.edge
             .run((), move |edge| {
                 for file_id in file_ids {

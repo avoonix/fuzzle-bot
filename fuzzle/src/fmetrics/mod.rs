@@ -1,6 +1,7 @@
 mod metrics_explorer_otel;
 mod system_metrics;
 
+use crate::fmetrics::system_metrics::start_system_metrics_task;
 use anyhow::Context;
 use opentelemetry::global;
 use opentelemetry::trace::TracerProvider as _;
@@ -19,8 +20,6 @@ use rand::RngExt;
 use tracing::info;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
-
-use crate::fmetrics::system_metrics::start_system_metrics_task;
 
 use self::metrics_explorer_otel::OpenTelemetryRecorder;
 
@@ -44,11 +43,6 @@ pub struct Observability {
 
 impl Drop for Observability {
     fn drop(&mut self) {
-        // match self.profile.stop() {
-        //     Ok(profile) => profile.shutdown(),
-        //     Err(err) =>
-        //     tracing::error!(error = %err, "Error shutting down profiling")
-        // }
         if let Err(err) = self.meter.shutdown() {
             tracing::error!(error = %err, "Error shutting down meter");
         }

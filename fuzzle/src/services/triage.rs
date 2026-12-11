@@ -1,17 +1,13 @@
 use std::collections::BTreeSet;
 
-use env::{Env, Rng};
-use itertools::Itertools;
-use search::{
-    Collection,
-    models::{SIGLIP2_SO400M, Store},
-};
-use serde::{Deserialize, Serialize};
-
 use crate::bot::InternalError;
 use crate::classifiers::moderation::is_held_out;
-use crate::database::{BanReason, FeedRow, PreviewFile, Priority};
-use crate::util::{StickerFileId, StickerSetId};
+use db::{BanReason, FeedRow, PreviewFile, Priority};
+use db::{StickerFileId, StickerSetId};
+use env::{Env, Rng};
+use itertools::Itertools;
+use search::{Collection, models::SIGLIP2_SO400M};
+use serde::{Deserialize, Serialize};
 
 use super::ImportService;
 
@@ -53,6 +49,7 @@ pub struct FeedItem {
     pub ban: Option<f32>,
     pub visible: Option<f32>,
     pub hide: Option<f32>,
+    pub shadow: [Option<f32>; 3],
     pub trained_on: bool,
     pub pick: Option<FeedPick>,
 }
@@ -265,20 +262,21 @@ impl<E: Env> ImportService<E> {
             ban,
             visible,
             hide,
+            shadow: self.model.shadow_thresholds(),
             trained_on,
             pick,
         })
     }
 
     async fn feed_score(&self, row: &FeedRow) -> Result<Option<(f32, f32)>, InternalError> {
-        if self.model.moderation_model().is_none() || !self.store_configured(Store::Edge) {
+        if self.model.moderation_model().is_none() || !self.edge.index().is_configured() {
             return Ok(None);
         }
         let collection = if row.banned {
             self.embed_banned(&row.sticker, &SIGLIP2_SO400M).await?;
             Collection::Banned
         } else {
-            self.embed_file(&row.file, &SIGLIP2_SO400M).await?;
+            self.embed_file(&row.file, &SIGLIP2_SO400M, Priority::Person).await?;
             Collection::Stickers
         };
         let names = vec![row.file.clone()];
@@ -374,7 +372,7 @@ impl<E: Env> ImportService<E> {
             let file_id = StickerFileId::from(file.clone());
             match decision {
                 Decision::Ban if self.database.confirm_ban(file).await? == 0 => {
-                    self.ban_file(&file_id, 0.0, BanReason::Confirmed).await?
+                    self.ban_file(&file_id, BanReason::Confirmed).await?
                 }
                 Decision::Ban => {}
                 Decision::Allow => self.allow_file(&file_id).await?,

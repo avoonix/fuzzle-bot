@@ -1,11 +1,9 @@
 use itertools::Itertools;
 use telegram::UserId;
 
-use crate::{
-    bot::InternalError,
-    database::Database,
-    util::{StickerFileId, StickerSetId},
-};
+use crate::bot::InternalError;
+
+use db::{Database, StickerFileId, StickerSetId};
 
 use super::ScoredTagSuggestion;
 

@@ -3,29 +3,35 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Instant;
 
-use chrono::{NaiveDate, NaiveDateTime, Timelike};
-use env::{Clock, Env};
-use itertools::Itertools;
-use search::{Collection, EdgeIndex, models::SIGLIP2_SO400M};
-
 use crate::Config;
 use crate::bot::InternalError;
 use crate::classifiers::moderation::{
-    self, Band, Label, ModerationFile, ModerationModel, ModerationTargets, train_moderation_model,
+    self, Band, ModerationFile, ModerationModel, ModerationTargets, train_moderation_model,
 };
-use crate::classifiers::tag_model::{TagFile, TagModel, Targets, is_held_out, train_tag_model};
-use crate::database::{Database, TagInput, TagScorer};
-use crate::util::StickerFileId;
+use crate::classifiers::tag_model::{
+    ExtraSample, Extras, PROMPTS, TagFile, TagModel, Targets, is_held_out, set_means, train_tag_model, vocabulary,
+};
+use crate::classifiers::trust::{self, Trust};
+use crate::classifiers::worse;
+use chrono::{NaiveDate, NaiveDateTime, Timelike};
+use db::Label;
+use db::StickerFileId;
+use db::{Database, TagInput, TagScorer};
+use env::{Clock, Env};
+use itertools::Itertools;
+use search::inference::Inference;
+use search::{Collection, Edge, EdgeError, EdgeIndex, models::SIGLIP2_SO400M};
+use serde::Deserialize;
 
-const GATE_MARGIN: f64 = 1.0;
+const LIVE_SAMPLE: i64 = 5_000;
 const RESCORE_BATCH: usize = 100;
 const VECTOR_BATCH: usize = 1_000;
 const TAG_MODEL: &str = "tag_model";
 const MODERATION_MODEL: &str = "moderation_model";
-
-fn worse(new: Option<f64>, old: Option<f64>) -> bool {
-    old.is_some_and(|old| new.is_none_or(|new| new < old - GATE_MARGIN))
-}
+const EXTRA_SAMPLES: &str = "tag_model_extra_samples";
+const TEXT_BATCH: usize = 64;
+const LOWEST_USERS: usize = 20;
+const LOWEST_MIN_VOTES: usize = 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -58,11 +64,13 @@ pub struct ModelService<E: Env> {
     env: E,
     database: Database,
     edge: EdgeIndex,
+    inference: Inference<E>,
     config: Arc<Config>,
     tag: Shared,
     moderation: Shared<ModerationModel>,
     trained_on: Arc<Mutex<Option<NaiveDate>>>,
     retrain: Arc<Mutex<RetrainStatus>>,
+    reported_users: Arc<Mutex<BTreeSet<i64>>>,
 }
 
 struct Scorer {
@@ -75,38 +83,99 @@ impl TagScorer for Scorer {
         let Some(model) = self.tag.read().unwrap_or_else(PoisonError::into_inner).clone() else {
             return vec![BTreeMap::new(); inputs.len()];
         };
-        let files = inputs.iter().map(|input| input.file.clone()).collect_vec();
-        let vectors: HashMap<String, Vec<f32>> = match self
+        let context = self
             .edge
-            .blocking(vec![], |edge| edge.vectors(Collection::Stickers, &SIGLIP2_SO400M, &files))
-        {
-            Ok(vectors) => vectors.into_iter().collect(),
-            Err(error) => {
+            .blocking(Context::default(), |edge| Context::load(edge, inputs))
+            .unwrap_or_else(|error| {
                 tracing::warn!(%error, "no vectors for scoring");
-                HashMap::new()
-            }
-        };
+                Context::default()
+            });
         inputs
             .iter()
             .map(|input| {
-                vectors.get(&input.file).map_or_else(BTreeMap::new, |vector| {
-                    model.votes(&model.logits(vector, &input.tags, &input.emojis), &input.yes)
-                })
+                context
+                    .file(input)
+                    .map_or_else(BTreeMap::new, |file| model.votes(&model.logits(&file), &input.yes))
             })
             .collect()
     }
 }
 
+#[derive(Default)]
+struct Context {
+    vectors: HashMap<String, Vec<f32>>,
+    means: HashMap<BTreeSet<String>, Vec<f32>>,
+}
+
+impl Context {
+    fn load(edge: &Edge, inputs: &[TagInput]) -> Result<Self, EdgeError> {
+        let vectors = |names: &[String]| edge.vectors(Collection::Stickers, &SIGLIP2_SO400M, names);
+        let mut own = HashMap::new();
+        for chunk in inputs.chunks(VECTOR_BATCH) {
+            own.extend(vectors(&chunk.iter().map(|input| input.file.clone()).collect_vec())?);
+        }
+        Ok(Self {
+            vectors: own,
+            means: set_means(inputs, vectors, VECTOR_BATCH)?,
+        })
+    }
+
+    fn file<'a>(&'a self, input: &'a TagInput) -> Option<TagFile<'a>> {
+        let vector = self.vectors.get(&input.file)?;
+        Some(TagFile {
+            input,
+            vector,
+            mean: self.means.get(&input.sets).unwrap_or(vector),
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct ExtraHeader {
+    model: String,
+    dimensions: usize,
+    tags: Vec<Vec<String>>,
+}
+
+/// a JSON header with the model, the dimensions and each row's tag names, then the vectors as little-endian `f32`
+fn parse_extra_samples(bytes: &[u8]) -> Result<Vec<ExtraSample>, String> {
+    let split = bytes.iter().position(|&b| b == b'\n').ok_or("no header line")?;
+    let header: ExtraHeader = serde_json::from_slice(&bytes[..split]).map_err(|e| e.to_string())?;
+    if (header.model.as_str(), header.dimensions) != (SIGLIP2_SO400M.id, SIGLIP2_SO400M.dimensions) {
+        return Err(format!("vectors of {} with {} dimensions", header.model, header.dimensions));
+    }
+    let floats: Vec<f32> = bytes[split + 1..]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_le_bytes(*c))
+        .collect();
+    if floats.len() != header.tags.len() * header.dimensions {
+        return Err(format!("{} floats for {} rows", floats.len(), header.tags.len()));
+    }
+    Ok(header
+        .tags
+        .into_iter()
+        .zip(floats.chunks_exact(header.dimensions))
+        .map(|(tags, vector)| ExtraSample {
+            vector: vector.to_vec(),
+            tags: tags.into_iter().collect(),
+        })
+        .collect())
+}
+
 impl<E: Env> ModelService<E> {
-    pub fn new(env: E, database: Database, edge: EdgeIndex, config: Arc<Config>) -> Self {
+    pub fn new(env: E, database: Database, edge: EdgeIndex, inference: Inference<E>, config: Arc<Config>) -> Self {
         let service = Self {
             env,
             database,
             edge,
+            inference,
             config,
             tag: Shared::default(),
             moderation: Shared::default(),
             trained_on: Arc::default(),
+            reported_users: Arc::default(),
             retrain: Arc::default(),
         };
         if let Some(bytes) = service.read(TAG_MODEL) {
@@ -187,6 +256,7 @@ impl<E: Env> ModelService<E> {
                 metrics::gauge!("fuzzle_tag_model_map", "condition" => condition).set(map.unwrap_or_default());
             }
             metrics::gauge!("fuzzle_tag_model_tags").set(model.meta.tags.len() as f64);
+            metrics::gauge!("fuzzle_tag_model_extra_samples").set(model.meta.extra_samples as f64);
             for (tag, levels) in model.meta.tags.iter().zip(&model.meta.levels) {
                 for (level, logit) in [
                     ("sure_yes", levels.sure_yes),
@@ -221,6 +291,7 @@ impl<E: Env> ModelService<E> {
             likely_yes: self.config.tag_likely_yes_precision,
             sure_no: self.config.tag_sure_no_precision,
             min_yes_tags: self.config.tag_negatives_min_yes_tags,
+            absent_weight: self.config.tag_soft_negative_weight,
         }
     }
 
@@ -301,6 +372,9 @@ impl<E: Env> ModelService<E> {
 
     async fn train_moderation(&self, now: NaiveDateTime) -> Result<Training, InternalError> {
         let labels = self.database.moderation_labels().await?;
+        let sample = self
+            .named_vectors(Collection::Stickers, self.database.live_file_sample(LIVE_SAMPLE).await?)
+            .await?;
         let bad = self
             .named_vectors(
                 Collection::Banned,
@@ -347,9 +421,18 @@ impl<E: Env> ModelService<E> {
                 visible_recall: config.visible_ban_recall,
                 hide_precision: config.hide_precision,
             };
-            let current = current.map(|model| model.evaluate(&held_out, targets));
-            let candidate =
-                train_moderation_model(&files, config.held_out_set_share, &config.training_options(), targets, now);
+            let live = sample.values().map(Vec::as_slice).collect_vec();
+            let live_rule = config.moderation_live_share;
+            let current = current.map(|model| model.evaluate(&held_out, targets, live_rule.then_some(&live[..])));
+            let candidate = train_moderation_model(
+                &files,
+                config.held_out_set_share,
+                &config.training_options(),
+                targets,
+                &live,
+                live_rule,
+                now,
+            );
             (candidate, current)
         })
         .await
@@ -376,6 +459,17 @@ impl<E: Env> ModelService<E> {
 
     pub fn hide_threshold(&self) -> Option<f32> {
         self.moderation_model()?.meta.hide.map(classifier::sigmoid)
+    }
+
+    /// ban, visible and hide of the rule that doesn't act, as probabilities
+    pub fn shadow_thresholds(&self) -> [Option<f32>; 3] {
+        let shadow = self.moderation_model().and_then(|model| model.meta.shadow);
+        [
+            shadow.and_then(|s| s.ban),
+            shadow.and_then(|s| s.visible),
+            shadow.and_then(|s| s.hide),
+        ]
+        .map(|t| t.map(classifier::sigmoid))
     }
 
     pub fn moderation_thresholds(&self) -> (Option<f32>, Option<f32>) {
@@ -412,33 +506,114 @@ impl<E: Env> ModelService<E> {
     }
 
     async fn train(&self, now: NaiveDateTime) -> Result<Training, InternalError> {
-        let inputs = self.database.tag_inputs(None).await?;
-        let mut vectors: HashMap<String, Vec<f32>> = HashMap::new();
-        for chunk in inputs.chunks(VECTOR_BATCH) {
-            let files = chunk.iter().map(|input| input.file.clone()).collect_vec();
-            vectors.extend(
-                self.edge
-                    .run(vec![], move |edge| edge.vectors(Collection::Stickers, &SIGLIP2_SO400M, &files))
-                    .await?,
-            );
-        }
-        let (share, options, targets, current) =
-            (self.config.held_out_set_share, self.config.training_options(), self.targets(), self.tag_model());
-        let (candidate, current_maps, held_out, passing) = env::blocking(move || {
-            let files = inputs
+        let inputs: Arc<[TagInput]> = self.database.tag_inputs(None).await?.into();
+        let context = Arc::new({
+            let inputs = inputs.clone();
+            self.edge
+                .run(Context::default(), move |edge| Context::load(edge, &inputs))
+                .await?
+        });
+        let training = self.train_on(inputs.clone(), context.clone(), now).await?;
+        self.update_trust(inputs, context).await?;
+        Ok(training)
+    }
+
+    async fn update_trust(&self, inputs: Arc<[TagInput]>, context: Arc<Context>) -> Result<(), InternalError> {
+        let votes = self.database.human_votes().await?;
+        let (model, share) = (self.tag_model(), self.config.held_out_set_share);
+        let trust = env::blocking(move || {
+            let mut probabilities = HashMap::new();
+            for (model, input) in model
                 .iter()
-                .filter_map(|input| Some(TagFile { input, vector: vectors.get(&input.file)? }))
-                .collect_vec();
+                .flat_map(|model| inputs.iter().map(move |input| (model, input)))
+            {
+                let Some(file) = context.file(input).filter(|_| is_held_out(input, share)) else {
+                    continue;
+                };
+                for (tag, logit) in model.meta.tags.iter().zip(model.logits(&file)) {
+                    if input.yes.contains(tag) || input.tags.contains(tag) || input.no.contains(tag) {
+                        probabilities.insert((input.file.clone(), tag.clone()), f64::from(classifier::sigmoid(logit)));
+                    }
+                }
+            }
+            trust::compute(&votes, &probabilities)
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!(e))?;
+        self.report_trust(&trust);
+        let users = trust
+            .users
+            .iter()
+            .map(|(user, t)| (*user, t.reliability, i64::try_from(t.checked_votes).unwrap_or(i64::MAX), t.weight))
+            .collect();
+        let reweighted = self.database.set_user_trust(users).await?;
+        if self.config.user_trust_weighting {
+            for chunk in reweighted.chunks(RESCORE_BATCH) {
+                self.database.refresh_files(chunk.to_vec()).await?;
+            }
+        }
+        Ok(())
+    }
+
+    fn report_trust(&self, trust: &Trust) {
+        metrics::gauge!("fuzzle_user_trust_neutral").set(trust.neutral);
+        for (label, count) in [
+            ("full", trust.users.values().filter(|t| t.weight >= 1.0).count()),
+            (
+                "partial",
+                trust
+                    .users
+                    .values()
+                    .filter(|t| t.weight > 0.0 && t.weight < 1.0)
+                    .count(),
+            ),
+            ("zero", trust.users.values().filter(|t| t.weight <= 0.0).count()),
+        ] {
+            metrics::gauge!("fuzzle_user_trust_users", "weight" => label).set(count as f64);
+        }
+        let lowest: BTreeSet<i64> = trust
+            .users
+            .iter()
+            .filter(|(_, t)| t.checked_votes >= LOWEST_MIN_VOTES)
+            .sorted_by(|a, b| a.1.reliability.total_cmp(&b.1.reliability))
+            .take(LOWEST_USERS)
+            .map(|(user, _)| *user)
+            .collect();
+        let mut reported = self.reported_users.lock().unwrap_or_else(PoisonError::into_inner);
+        for user in reported.difference(&lowest) {
+            metrics::gauge!("fuzzle_user_reliability", "user" => user.to_string()).set(f64::NAN);
+        }
+        for user in &lowest {
+            metrics::gauge!("fuzzle_user_reliability", "user" => user.to_string()).set(trust.users[user].reliability);
+        }
+        *reported = lowest;
+    }
+
+    async fn train_on(
+        &self,
+        inputs: Arc<[TagInput]>,
+        context: Arc<Context>,
+        now: NaiveDateTime,
+    ) -> Result<Training, InternalError> {
+        let share = self.config.held_out_set_share;
+        let (tags, _) = vocabulary(inputs.iter().filter(|input| context.vectors.contains_key(&input.file)), share);
+        let text = self.text_vectors(&tags).await;
+        let (extras, known) = self.extra_samples(tags).await?;
+        let (options, targets, current, weight) =
+            (self.config.training_options(), self.targets(), self.tag_model(), self.config.tag_extra_sample_weight);
+        let (candidate, current_maps, held_out, passing) = env::blocking(move || {
+            let files = inputs.iter().filter_map(|input| context.file(input)).collect_vec();
             let held_out = files
                 .iter()
                 .filter(|file| is_held_out(file.input, share))
-                .map(|file| TagFile { input: file.input, vector: file.vector })
+                .copied()
                 .collect_vec();
             let passing = files
                 .iter()
                 .filter(|file| file.input.direct >= targets.min_yes_tags)
                 .count();
-            let candidate = train_tag_model(&files, share, &options, targets, now);
+            let extras = Extras { samples: &extras, known: &known, weight };
+            let candidate = train_tag_model(&files, &extras, &text, share, &options, targets, now);
             let current_maps = current.map(|model| model.evaluate(&held_out, targets));
             (candidate, current_maps, held_out.len(), passing)
         })
@@ -461,28 +636,90 @@ impl<E: Env> ModelService<E> {
         Ok(Training::Accepted)
     }
 
+    async fn text_vectors(&self, tags: &[String]) -> HashMap<String, Vec<f32>> {
+        let mut text = self.tag_model().map(|model| model.text_vectors()).unwrap_or_default();
+        let missing = tags
+            .iter()
+            .filter(|tag| !text.contains_key(*tag))
+            .cloned()
+            .collect_vec();
+        for chunk in missing.chunks(TEXT_BATCH) {
+            let prompts = chunk
+                .iter()
+                .flat_map(|tag| PROMPTS.map(|prefix| format!("{prefix}{}", tag.replace('_', " "))))
+                .collect_vec();
+            match self.inference.texts(&SIGLIP2_SO400M, &prompts).await {
+                Ok(vectors) => {
+                    for (tag, vectors) in chunk.iter().zip(vectors.as_chunks::<{ PROMPTS.len() }>().0) {
+                        let mut sum = vec![0.0; SIGLIP2_SO400M.dimensions];
+                        for vector in vectors {
+                            sum.iter_mut().zip(classifier::unit(vector)).for_each(|(s, v)| *s += v);
+                        }
+                        text.insert(tag.clone(), classifier::unit(&sum));
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(%error, missing = missing.len(), "tags without a text vector get the prior's bias alone");
+                    break;
+                }
+            }
+        }
+        text
+    }
+
+    async fn extra_samples(
+        &self,
+        vocabulary: Vec<String>,
+    ) -> Result<(Vec<ExtraSample>, BTreeSet<String>), InternalError> {
+        let Some(bytes) = self.read(EXTRA_SAMPLES) else {
+            return Ok(Default::default());
+        };
+        let mut samples = match parse_extra_samples(&bytes) {
+            Ok(samples) => samples,
+            Err(error) => {
+                tracing::error!(%error, "the extra samples file can't be read");
+                return Ok(Default::default());
+            }
+        };
+        let names = samples
+            .iter()
+            .flat_map(|sample| sample.tags.iter().cloned())
+            .unique()
+            .collect();
+        let (aliases, known) = self.database.e621_tags(names, vocabulary).await?;
+        for sample in &mut samples {
+            sample.tags = sample
+                .tags
+                .iter()
+                .map(|tag| aliases.get(tag).unwrap_or(tag).clone())
+                .collect();
+        }
+        Ok((samples, known))
+    }
+
     pub async fn logits(
         &self,
         file: &StickerFileId,
     ) -> Result<Option<(Arc<TagModel>, TagInput, Vec<f32>)>, InternalError> {
         let Some(model) = self.tag_model() else { return Ok(None) };
-        let files = vec![file.to_string()];
-        let Some((_, vector)) = self
+        let Some(input) = self.database.tag_inputs(Some(vec![file.to_string()])).await?.pop() else {
+            return Ok(None);
+        };
+        let inputs = vec![input];
+        let (inputs, logits) = self
             .edge
-            .run(vec![], {
-                let files = files.clone();
-                move |edge| edge.vectors(Collection::Stickers, &SIGLIP2_SO400M, &files)
+            .run((vec![], None), {
+                let model = model.clone();
+                move |edge| {
+                    let context = Context::load(edge, &inputs)?;
+                    let logits = context.file(&inputs[0]).map(|file| model.logits(&file));
+                    Ok((inputs, logits))
+                }
             })
-            .await?
-            .pop()
-        else {
-            return Ok(None);
-        };
-        let Some(input) = self.database.tag_inputs(Some(files)).await?.pop() else {
-            return Ok(None);
-        };
-        let logits = model.logits(&vector, &input.tags, &input.emojis);
-        Ok(Some((model, input, logits)))
+            .await?;
+        Ok(logits
+            .zip(inputs.into_iter().next())
+            .map(|(logits, input)| (model, input, logits)))
     }
 
     pub async fn suggestions(
@@ -508,15 +745,25 @@ impl<E: Env> ModelService<E> {
     }
 
     pub async fn rescore_all(&self) -> Result<(), InternalError> {
-        let mut files = self
+        let with_vector = self
             .edge
             .run(Default::default(), |edge| edge.names(Collection::Stickers, Some(&SIGLIP2_SO400M)))
+            .await?;
+        let mut files = self
+            .database
+            .files_by_set()
             .await?
             .into_iter()
+            .filter(|file| with_vector.contains(file))
             .collect_vec();
-        files.extend(self.database.files_with_model_votes().await?);
-        files.sort_unstable();
-        files.dedup();
+        let listed: std::collections::HashSet<String> = files.iter().cloned().collect();
+        files.extend(
+            self.database
+                .files_with_model_votes()
+                .await?
+                .into_iter()
+                .filter(|file| !listed.contains(file)),
+        );
         for chunk in files.chunks(RESCORE_BATCH) {
             self.database.refresh_files(chunk.to_vec()).await?;
         }
@@ -524,5 +771,15 @@ impl<E: Env> ModelService<E> {
         metrics::gauge!("fuzzle_tag_model_would_hide").set(would_hide as f64);
         metrics::gauge!("fuzzle_tag_model_would_publish").set(would_publish as f64);
         Ok(())
+    }
+}
+
+impl<E: Env> ModelService<E> {
+    pub fn fresh_votes(&self, inputs: &[TagInput]) -> Vec<BTreeMap<String, i64>> {
+        Scorer {
+            edge: self.edge.clone(),
+            tag: self.tag.clone(),
+        }
+        .votes(inputs)
     }
 }

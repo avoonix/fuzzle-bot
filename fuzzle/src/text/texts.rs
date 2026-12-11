@@ -2,14 +2,14 @@ use chrono::NaiveDateTime;
 use std::collections::HashMap;
 use telegram::UserId;
 
+use db::{
+    AddedRemoved, AdminStats, AggregatedUserStats, Category, Emoji, FullUserStats, PersonalStats, PopularTag, Stats,
+    StickerChange, StickerSet, StickerSetId, Tag, UserSettings, UserStats,
+};
+
 use crate::{
-    database::{
-        AddedRemoved, AdminStats, AggregatedUserStats, FullUserStats, PersonalStats, PopularTag, Stats, StickerChange,
-        StickerSet, Tag, UserSettings, UserStats,
-    },
     message::{PrivacyPolicy, admin_command_description, user_command_description},
-    tags::Category,
-    util::{Emoji, StickerSetId, format_relative_time},
+    util::format_relative_time,
 };
 use itertools::Itertools;
 
@@ -39,8 +39,8 @@ impl Text {
     #[must_use]
     pub fn get_settings_text(settings: &UserSettings) -> Markdown {
         let order = match settings.order() {
-            crate::database::StickerOrder::LatestFirst => "🆕 Latest First",
-            crate::database::StickerOrder::Random => "🔀 Random",
+            db::StickerOrder::LatestFirst => "🆕 Latest First",
+            db::StickerOrder::Random => "🔀 Random",
         };
 
         Markdown::new(format!(
@@ -51,8 +51,14 @@ Current Order: {order}
     }
 
     #[must_use]
-    pub fn switch_pm_text() -> String {
-        "Beep".to_string()
+    /// TODO: remove after testing
+    pub fn switch_pm_text(random: u64) -> String {
+        match random % 3 {
+            0 => "Beep :3",
+            1 => "Beep",
+            _ => "Beep ^^",
+        }
+        .to_string()
     }
 
     #[must_use]
@@ -293,11 +299,6 @@ Taggings per set \\(24 hours\\):
             ))
         }
     }
-
-    // #[must_use]
-    // pub fn continuous_tag_fail() -> Markdown {
-    //     Markdown::new("Could not tag ._.")
-    // }
 
     #[must_use]
     pub fn get_continuous_tag_mode_text(add_tags: &[String], remove_tags: &[String]) -> Markdown {

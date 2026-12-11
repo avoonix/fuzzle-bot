@@ -4,10 +4,9 @@ use chrono::TimeDelta;
 use e621::{Cutoff, DbExport, E621Client};
 use env::{Clock, Env};
 
-use crate::{
-    background_tasks::TagManagerService,
-    database::{Database, DatabaseError, E621Checksums},
-};
+use crate::background_tasks::TagManagerService;
+
+use db::{Database, DatabaseError, E621Checksums};
 
 const SYNC_INTERVAL: TimeDelta = TimeDelta::days(1);
 

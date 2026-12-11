@@ -1,33 +1,27 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::time::sleep;
-use tracing::Instrument;
-
-use crate::bot::{Telegram, report_internal_error_result, report_periodic_task_error};
-
 use crate::Config;
 use crate::bot::InternalError;
-use crate::database::Database;
-use crate::database::Priority;
+use crate::bot::{Telegram, report_periodic_task_error};
 use crate::message::send_database_export_to_chat;
-use crate::qdrant::VectorDatabase;
 use crate::services::{EmbedStep, Services, Training};
-
 use crate::tags::TagSync;
+use db::Database;
+use db::Priority;
 use env::{Env, RealEnv};
+use tokio::time::sleep;
+use tracing::Instrument;
 
 pub fn start_periodic_tasks(
     tag_sync: TagSync<RealEnv>,
     database: Database,
     config: Arc<Config>,
-    vector_db: VectorDatabase,
     services: Services<env::RealEnv>,
 ) {
     let database_clone = database;
     let admin_id = config.get_admin_user_id();
     let config_clone = config;
-    let vector_db_clone = vector_db;
     let services_clone = services;
 
     // TODO: make intervals and counts configurable
@@ -95,49 +89,43 @@ pub fn start_periodic_tasks(
                 }
             }
         });
-        let edge = services_clone.edge.clone();
+        let import = services_clone.import.clone();
         tokio::spawn(async move {
             loop {
-                sleep(Duration::from_mins(5)).await;
-                report_periodic_task_error(edge.maintain().await);
+                match import.dedupe_step().await {
+                    Ok(true) => {}
+                    Ok(false) => sleep(Duration::from_secs(10)).await,
+                    Err(err) => {
+                        tracing::error!("dedupe job error: {err:?}");
+                        sleep(Duration::from_secs(5)).await;
+                    }
+                }
             }
         });
         let edge = services_clone.edge.clone();
-        tokio::spawn(async move {
-            loop {
-                sleep(Duration::from_mins(1)).await;
-                report_periodic_task_error(
-                    edge.index()
-                        .run((), |edge| edge.refresh_similar_ready())
-                        .await
-                        .map_err(Into::into),
-                );
-            }
+        spawn_every("periodic_edge_maintenance", Duration::from_mins(5), move || {
+            let edge = edge.clone();
+            async move { edge.maintain().await }
+        });
+        let edge = services_clone.edge.clone();
+        spawn_every("periodic_refresh_similar_ready", Duration::from_mins(1), move || {
+            let edge = edge.clone();
+            async move { edge.index().run((), |edge| edge.refresh_similar_ready()).await }
         });
     }
 
     let import = services_clone.import.clone();
-    tokio::spawn(async move {
-        loop {
-            if let Err(err) = import.schedule_step().await {
-                tracing::error!("refetch scheduler error: {err:?}");
-            }
-            sleep(Duration::from_mins(1)).await;
-        }
+    spawn_every("periodic_refetch_schedule", Duration::from_mins(1), move || {
+        let import = import.clone();
+        async move { import.schedule_step().await }
     });
 
     let database = database_clone.clone();
     let config = config_clone;
     let telegram = services_clone.bot_api.clone();
     let export_telegram = telegram.clone();
-    tokio::spawn(async move {
-        loop {
-            sleep(Duration::from_mins(15)).await;
-            let result = update_bot_description(database.clone(), config.clone(), &telegram)
-                .instrument(tracing::info_span!("periodic_update_bot_description"))
-                .await;
-            report_periodic_task_error(result);
-        }
+    spawn_every("periodic_update_bot_description", Duration::from_mins(15), move || {
+        update_bot_description(database.clone(), config.clone(), telegram.clone())
     });
 
     if services_clone.telegram.is_configured() {
@@ -161,14 +149,9 @@ pub fn start_periodic_tasks(
     }
 
     let database = database_clone.clone();
-    tokio::spawn(async move {
-        loop {
-            sleep(Duration::from_hours(7 * 24)).await;
-            let result = send_database_export_to_chat(admin_id.private_chat(), database.clone(), &export_telegram)
-                .instrument(tracing::info_span!("periodic_database_export"))
-                .await;
-            report_internal_error_result(result);
-        }
+    spawn_every("periodic_database_export", Duration::from_hours(7 * 24), move || {
+        let (database, telegram) = (database.clone(), export_telegram.clone());
+        async move { send_database_export_to_chat(admin_id.private_chat(), database, &telegram).await }
     });
 
     tokio::spawn(async move {
@@ -181,29 +164,38 @@ pub fn start_periodic_tasks(
     });
 
     let database = database_clone.clone();
-    let vector_db = vector_db_clone;
     tokio::spawn(async move {
         loop {
             sleep(Duration::from_secs(10)).await;
-            let span = tracing::info_span!("periodic_sticker_file_cleanup");
-            let database = database.clone();
-            let vector_db = vector_db.clone();
-            async move {
-                let result = clean_up_sticker_files(database.clone(), vector_db.clone()).await;
-                report_periodic_task_error(result);
-            }
-            .instrument(span)
-            .await;
+            let result = database
+                .clean_up_sticker_files_without_stickers_and_without_tags()
+                .instrument(tracing::info_span!("periodic_sticker_file_cleanup"))
+                .await;
+            report_periodic_task_error(result.map_err(InternalError::from));
             sleep(Duration::from_hours(23)).await;
         }
     });
 
     let database = database_clone;
+    spawn_every("periodic_vacuum", Duration::from_hours(7 * 24), move || {
+        let database = database.clone();
+        async move { database.vacuum().await }
+    });
+}
+
+fn spawn_every<T, E: std::fmt::Debug, F: Future<Output = Result<T, E>> + Send + 'static>(
+    name: &'static str,
+    period: Duration,
+    mut task: impl FnMut() -> F + Send + 'static,
+) {
     tokio::spawn(async move {
         loop {
-            sleep(Duration::from_hours(7 * 24)).await;
-            if let Err(error) = database.vacuum().await {
-                tracing::error!(%error, "weekly vacuum failed");
+            sleep(period).await;
+            if let Err(error) = task()
+                .instrument(tracing::info_span!("periodic_task", otel.name = name))
+                .await
+            {
+                tracing::error!("{name} failed: {error:?}");
             }
         }
     });
@@ -246,26 +238,12 @@ const fn next_discovery_page(offset: usize, handled: Option<usize>) -> (usize, b
     }
 }
 
-#[tracing::instrument(skip(database))]
-async fn clean_up_sticker_files(database: Database, vector_db: VectorDatabase) -> Result<(), InternalError> {
-    let deleted_file_ids = database
-        .clean_up_sticker_files_without_stickers_and_without_tags()
-        .await?;
-    if !deleted_file_ids.is_empty() {
-        vector_db.delete_stickers(deleted_file_ids).await?;
-    }
-    Ok(())
-}
-
 #[tracing::instrument(skip(database, config, telegram))]
 async fn update_bot_description(
     database: Database,
     config: Arc<Config>,
-    telegram: &Telegram<RealEnv>,
+    telegram: Telegram<RealEnv>,
 ) -> Result<(), InternalError> {
-    if config.is_readonly {
-        return Ok(());
-    }
     let stats = database.get_stats().await?;
     let percentage_tagged = stats.tagged_stickers as f32 / stats.stickers as f32 * 100.0;
     telegram

@@ -1,13 +1,11 @@
 use crate::bot::{BotError, RequestContext, Telegram, TelegramExt, UserError};
-use crate::callback::tagging_keyboard;
-use chrono::{DateTime, Utc};
-use env::{Clock as _, Env};
-
 use crate::callback::exit_mode;
-use crate::database::{Database, DialogState, Sticker, export_database};
+use crate::callback::tagging_keyboard;
 use crate::message::Keyboard;
-use crate::message::message_handler::handle_readonly;
 use crate::text::{Markdown, Text};
+use chrono::{DateTime, Utc};
+use db::{Database, DialogState, Sticker, export_database};
+use env::{Clock as _, Env};
 
 use flate2::{Compression, write::GzEncoder};
 use itertools::Itertools;
@@ -91,53 +89,7 @@ impl RegularCommand {
                     .reply_markup(Keyboard::make_help_keyboard())
                     .await?;
             }
-            Self::Start { start_parameter } => {
-                let request_context = exit_mode(request_context.clone(), false).await?;
-                match start_parameter {
-                    StartParameter::Blacklist => {
-                        request_context
-                            .telegram
-                            .send_markdown(msg.chat.id, Text::blacklist())
-                            .reply_markup(Keyboard::blacklist(&request_context.user.blacklist))
-                            .await?;
-                    }
-                    StartParameter::Regular | StartParameter::Greeting => {
-                        if let Some(greeting_sticker_id) = request_context.config.greeting_sticker_id.clone() {
-                            let sticker = request_context.database.get_sticker_by_id(&greeting_sticker_id).await?;
-                            if let Some(sticker) = sticker {
-                                request_context
-                                    .telegram
-                                    .send_sticker(msg.chat.id, sticker.telegram_file_identifier)
-                                    .disable_notification(true)
-                                    .await?;
-                            } else {
-                                warn!("greeting sticker is not in database");
-                            }
-                        } else {
-                            warn!("greeting sticker id is not set");
-                        }
-                        request_context
-                            .telegram
-                            .send_markdown(msg.chat.id, Text::get_start_text())
-                            .reply_to_message_id(msg.message_id)
-                            .allow_sending_without_reply(true)
-                            .await?;
-                        request_context
-                            .telegram
-                            .send_markdown(msg.chat.id, Text::get_main_text())
-                            .reply_markup(Keyboard::make_main_keyboard())
-                            .disable_notification(true)
-                            .await?;
-                    }
-                    StartParameter::Help => {
-                        request_context
-                            .telegram
-                            .send_markdown(msg.chat.id, Text::get_help_text(request_context.is_admin()))
-                            .reply_markup(Keyboard::make_help_keyboard())
-                            .await?;
-                    }
-                }
-            }
+            Self::Start { start_parameter } => start(start_parameter, msg, request_context).await?,
             Self::Settings => {
                 request_context
                     .telegram
@@ -171,106 +123,56 @@ impl RegularCommand {
                         .await?;
                 }
             }
-            Self::ContinuousTagMode => {
-                if handle_readonly(&request_context, &msg).await? {
-                    return Ok(());
+            Self::ContinuousTagMode => match request_context.dialog_state() {
+                DialogState::Normal | DialogState::StickerRecommender { .. } | DialogState::TagCreator { .. } => {
+                    request_context
+                        .telegram
+                        .send_markdown(msg.chat.id, Markdown::escaped("Choose a tag to apply to multiple stickers"))
+                        .reply_markup(Keyboard::make_continuous_tag_keyboard(false, &[], &[]))
+                        .await?;
                 }
-
-                match request_context.dialog_state() {
-                    DialogState::Normal | DialogState::StickerRecommender { .. } | DialogState::TagCreator { .. } => {
-                        request_context
-                            .telegram
-                            .send_markdown(msg.chat.id, Markdown::escaped("Choose a tag to apply to multiple stickers"))
-                            .reply_markup(Keyboard::make_continuous_tag_keyboard(false, &[], &[]))
-                            .await?;
-                    }
-                    DialogState::ContinuousTag(continuous_tag) => {
-                        request_context
-                            .telegram
-                            .send_markdown(
-                                msg.chat.id,
-                                Text::get_continuous_tag_mode_text(
-                                    continuous_tag.add_tags.as_slice(),
-                                    continuous_tag.remove_tags.as_slice(),
-                                ),
-                            )
-                            .reply_markup(Keyboard::make_continuous_tag_keyboard(
-                                true,
+                DialogState::ContinuousTag(continuous_tag) => {
+                    request_context
+                        .telegram
+                        .send_markdown(
+                            msg.chat.id,
+                            Text::get_continuous_tag_mode_text(
                                 continuous_tag.add_tags.as_slice(),
                                 continuous_tag.remove_tags.as_slice(),
-                            ))
-                            .await?;
-                    }
+                            ),
+                        )
+                        .reply_markup(Keyboard::make_continuous_tag_keyboard(
+                            true,
+                            continuous_tag.add_tags.as_slice(),
+                            continuous_tag.remove_tags.as_slice(),
+                        ))
+                        .await?;
                 }
-            }
-            Self::TagCreator => {
-                if handle_readonly(&request_context, &msg).await? {
-                    return Ok(());
+            },
+            Self::TagCreator => match request_context.dialog_state() {
+                DialogState::Normal | DialogState::StickerRecommender { .. } | DialogState::ContinuousTag { .. } => {
+                    request_context
+                        .telegram
+                        .send_markdown(msg.chat.id, Markdown::escaped("Give your new tag a name"))
+                        .reply_markup(Keyboard::tag_creator_initial())
+                        .await?;
                 }
-
-                match request_context.dialog_state() {
-                    DialogState::Normal
-                    | DialogState::StickerRecommender { .. }
-                    | DialogState::ContinuousTag { .. } => {
-                        request_context
-                            .telegram
-                            .send_markdown(msg.chat.id, Markdown::escaped("Give your new tag a name"))
-                            .reply_markup(Keyboard::tag_creator_initial())
-                            .await?;
-                    }
-                    DialogState::TagCreator(tag_creator) => {
-                        request_context
-                            .telegram
-                            .send_markdown(
-                                msg.chat.id,
-                                Markdown::escaped(format!(
-                                    "Creating tag: {}\nExamples: {}",
-                                    tag_creator.tag_id,
-                                    tag_creator.example_sticker_id.len()
-                                )),
-                            )
-                            .reply_markup(Keyboard::tag_creator(&tag_creator))
-                            .await?;
-                    }
+                DialogState::TagCreator(tag_creator) => {
+                    request_context
+                        .telegram
+                        .send_markdown(
+                            msg.chat.id,
+                            Markdown::escaped(format!(
+                                "Creating tag: {}\nExamples: {}",
+                                tag_creator.tag_id,
+                                tag_creator.example_sticker_id.len()
+                            )),
+                        )
+                        .reply_markup(Keyboard::tag_creator(&tag_creator))
+                        .await?;
                 }
-            }
-            Self::StickerRecommenderMode => {
-                let (positive_sticker_id, negative_sticker_id) = match request_context.dialog_state() {
-                    DialogState::Normal | DialogState::ContinuousTag { .. } | DialogState::TagCreator { .. } => {
-                        request_context
-                            .database
-                            .update_dialog_state(
-                                request_context.user.id,
-                                &DialogState::StickerRecommender {
-                                    positive_sticker_id: vec![],
-                                    negative_sticker_id: vec![],
-                                },
-                            )
-                            .await?;
-                        (vec![], vec![])
-                    }
-                    DialogState::StickerRecommender { negative_sticker_id, positive_sticker_id } => {
-                        (positive_sticker_id, negative_sticker_id)
-                    }
-                };
-
-                request_context
-                    .telegram
-                    .send_markdown(
-                        msg.chat.id,
-                        Text::sticker_recommender_text(positive_sticker_id.len(), negative_sticker_id.len()),
-                    )
-                    .reply_markup(KeyboardMarkup::new(
-                        vec![
-                            // TODO: move to keyboard struct
-                            vec![KeyboardButton::new("/stickerrecommendermode")],
-                            vec![KeyboardButton::new("/random"), KeyboardButton::new("/autosuggest")],
-                            vec![KeyboardButton::new("/cancel")],
-                        ],
-                        "Sticker Recommender Mode",
-                    ))
-                    .await?;
-            }
+            },
+            Self::StickerRecommenderMode => sticker_recommender_mode(msg, request_context).await?,
             Self::ClearRecentlyUsed => {
                 request_context
                     .database
@@ -283,17 +185,102 @@ impl RegularCommand {
                     .allow_sending_without_reply(true)
                     .await?;
             } // TODO: this kind of reply markup can be used to have users check the correctness of tags
-              // quickly
-              // .reply_markup(ReplyMarkup::keyboard(vec![
-              //                                     vec![
-              //     KeyboardButton::new("correct"),
-              //     KeyboardButton::new("incorrect"),
-              //                                     ],
-              // ]))
         }
 
         Ok(())
     }
+}
+
+async fn sticker_recommender_mode<E: Env>(msg: Message, request_context: RequestContext<E>) -> Result<(), BotError> {
+    let (positive_sticker_id, negative_sticker_id) = match request_context.dialog_state() {
+        DialogState::Normal | DialogState::ContinuousTag { .. } | DialogState::TagCreator { .. } => {
+            request_context
+                .database
+                .update_dialog_state(
+                    request_context.user.id,
+                    &DialogState::StickerRecommender {
+                        positive_sticker_id: vec![],
+                        negative_sticker_id: vec![],
+                    },
+                )
+                .await?;
+            (vec![], vec![])
+        }
+        DialogState::StickerRecommender { negative_sticker_id, positive_sticker_id } => {
+            (positive_sticker_id, negative_sticker_id)
+        }
+    };
+
+    request_context
+        .telegram
+        .send_markdown(
+            msg.chat.id,
+            Text::sticker_recommender_text(positive_sticker_id.len(), negative_sticker_id.len()),
+        )
+        .reply_markup(KeyboardMarkup::new(
+            vec![
+                // TODO: move to keyboard struct
+                vec![KeyboardButton::new("/stickerrecommendermode")],
+                vec![KeyboardButton::new("/random"), KeyboardButton::new("/autosuggest")],
+                vec![KeyboardButton::new("/cancel")],
+            ],
+            "Sticker Recommender Mode",
+        ))
+        .await?;
+    Ok(())
+}
+
+async fn start<E: Env>(
+    start_parameter: StartParameter,
+    msg: Message,
+    request_context: RequestContext<E>,
+) -> Result<(), BotError> {
+    let request_context = exit_mode(request_context.clone(), false).await?;
+    match start_parameter {
+        StartParameter::Blacklist => {
+            request_context
+                .telegram
+                .send_markdown(msg.chat.id, Text::blacklist())
+                .reply_markup(Keyboard::blacklist(&request_context.user.blacklist))
+                .await?;
+        }
+        StartParameter::Regular | StartParameter::Greeting => {
+            if let Some(greeting_sticker_id) = request_context.config.greeting_sticker_id.clone() {
+                let sticker = request_context.database.get_sticker_by_id(&greeting_sticker_id).await?;
+                if let Some(sticker) = sticker {
+                    request_context
+                        .telegram
+                        .send_sticker(msg.chat.id, sticker.telegram_file_identifier)
+                        .disable_notification(true)
+                        .await?;
+                } else {
+                    warn!("greeting sticker is not in database");
+                }
+            } else {
+                warn!("greeting sticker id is not set");
+            }
+            request_context
+                .telegram
+                .send_markdown(msg.chat.id, Text::get_start_text())
+                .reply_to_message_id(msg.message_id)
+                .allow_sending_without_reply(true)
+                .await?;
+            request_context
+                .telegram
+                .send_markdown(msg.chat.id, Text::get_main_text())
+                .reply_markup(Keyboard::make_main_keyboard())
+                .disable_notification(true)
+                .await?;
+        }
+        StartParameter::Help => {
+            request_context
+                .telegram
+                .send_markdown(msg.chat.id, Text::get_help_text(request_context.is_admin()))
+                .reply_markup(Keyboard::make_help_keyboard())
+                .await?;
+        }
+    }
+    Ok(())
 }
 
 pub async fn send_sticker_with_tag_input<E: Env>(

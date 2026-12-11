@@ -1,4 +1,8 @@
-use enum_primitive_derive::Primitive;
+use crate::bot::UserError;
+use crate::util::{parse_emoji, set_name_literal, sticker_id_literal, tag_literal};
+use db::Emoji;
+use db::StickerId;
+use db::StickerSetId;
 use itertools::Itertools;
 use nom::Finish;
 use nom::IResult;
@@ -15,14 +19,8 @@ use nom::combinator::map_res;
 use nom::multi::separated_list0;
 use nom::sequence::delimited;
 use nom::sequence::{preceded, terminated};
-use num_traits::FromPrimitive;
 use std::fmt::Display;
 use std::str::FromStr;
-
-use crate::bot::UserError;
-use crate::util::StickerId;
-use crate::util::StickerSetId;
-use crate::util::{Emoji, parse_emoji, set_name_literal, sticker_id_literal, tag_literal};
 use telegram::UserId;
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -52,6 +50,7 @@ pub enum InlineQueryData {
     SearchStickers {
         tags: Vec<String>,
         emoji: Vec<Emoji>,
+        text: Option<String>,
     },
     ListAllTagsFromSet {
         sticker_id: StickerId,
@@ -69,22 +68,23 @@ pub enum InlineQueryData {
     ListSetStickersByDate {
         sticker_id: StickerId,
     },
-    ListSimilarStickers {
-        unique_id: StickerId,
-    },
     SearchSimilarStickers {
         unique_id: StickerId,
         tags: Vec<String>,
         emoji: Vec<Emoji>,
     },
+    SearchLikePicture {
+        picture_id: String,
+        tags: Vec<String>,
+        emoji: Vec<Emoji>,
+    },
     ListMostDuplicatedStickers,
     ListMostUsedEmojis,
-    ListAllSets,
+    ListAllSets {
+        text: String,
+    },
     TopOwners,
     ListRecommendationModeRecommendations,
-    SearchByEmbedding {
-        query: String,
-    },
     SetsByUserId {
         user_id: UserId,
     },
@@ -97,11 +97,13 @@ pub enum InlineQueryData {
     },
 }
 
-#[derive(Default, Debug, PartialEq, Eq, Clone, Copy, Primitive)]
-pub enum TagKind {
-    #[default]
-    Main = 0,
-    Alias = 1,
+db::int_enum! {
+    #[derive(Default, Debug, PartialEq, Eq, Clone, Copy)]
+    pub enum TagKind {
+        #[default]
+        Main = 0,
+        Alias = 1,
+    }
 }
 
 impl FromStr for TagKind {
@@ -109,7 +111,7 @@ impl FromStr for TagKind {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let s: u8 = s.parse().ok().ok_or_else(|| UserError::ParseError(0, s.to_string()))?;
-        Ok(Self::from_u8(s).unwrap_or_default())
+        Ok(Self::try_from(i64::from(s)).unwrap_or_default())
     }
 }
 
@@ -126,17 +128,12 @@ impl InlineQueryData {
 
     #[must_use]
     pub const fn similar(unique_id: StickerId) -> Self {
-        Self::ListSimilarStickers { unique_id }
-    }
-
-    #[must_use]
-    pub const fn similar_v2(unique_id: StickerId) -> Self {
         Self::SearchSimilarStickers { unique_id, tags: vec![], emoji: vec![] }
     }
 
     #[must_use]
-    pub const fn embedding(query: String) -> Self {
-        Self::SearchByEmbedding { query }
+    pub const fn picture(picture_id: String) -> Self {
+        Self::SearchLikePicture { picture_id, tags: vec![], emoji: vec![] }
     }
 
     #[must_use]
@@ -161,12 +158,17 @@ impl InlineQueryData {
 
     #[must_use]
     pub const fn search_emoji(tags: Vec<String>, emoji: Vec<Emoji>) -> Self {
-        Self::SearchStickers { emoji, tags }
+        Self::SearchStickers { emoji, tags, text: None }
     }
 
     #[must_use]
     pub const fn search(tags: Vec<String>) -> Self {
-        Self::SearchStickers { emoji: vec![], tags }
+        Self::SearchStickers { emoji: vec![], tags, text: None }
+    }
+
+    #[must_use]
+    pub const fn search_text(tags: Vec<String>, emoji: Vec<Emoji>, text: String) -> Self {
+        Self::SearchStickers { emoji, tags, text: Some(text) }
     }
 
     #[must_use]
@@ -254,21 +256,21 @@ fn parse_tags_and_emojis(input: &str) -> IResult<&str, (Vec<String>, Vec<Emoji>)
     .parse(input)
 }
 
-// let (input, emoji) = opt(parse_emoji)(input)?;
-// let (input, _) = many0(tag(" "))(input)?;
-// let (input, emoji) = opt(parse_emoji)(input)?;
-// let (input, _) = many0(tag(" "))(input)?;
-// if matches!(mode, InlineQueryData::StickerSearch { .. }) {
-//     mode = InlineQueryData::StickerSearch { emoji };
-// }
-// let (input, tags) = separated_list0(many1(tag(" ")), tag_literal)(input)?;
-// Ok((
-//     input,
-//     InlineQueryData {
-//         mode,
-//         tags: tags.iter().map(|tag| (*tag).to_string()).collect(),
-//     },
-// ))
+fn parse_search_with_text(input: &str) -> IResult<&str, InlineQueryData> {
+    let mut start = 0;
+    for piece in input.split_inclusive(char::is_whitespace) {
+        let word = piece.trim_end();
+        if word.eq_ignore_ascii_case("similar") {
+            let (before, rest) = input.split_at_checked(start).unwrap_or_default();
+            let text = rest.get(word.len()..).unwrap_or_default().trim();
+            let (_, (tags, emoji)) = terminated(parse_tags_and_emojis, eof).parse(before)?;
+            let text = (!text.is_empty()).then(|| text.to_string());
+            return Ok(("", InlineQueryData::SearchStickers { tags, emoji, text }));
+        }
+        start += piece.len();
+    }
+    Err(nom::Err::Error(nom::error::Error::new(input, nom::error::ErrorKind::Tag)))
+}
 
 fn parse_inline_query_data(input: &str) -> IResult<&str, InlineQueryData> {
     terminated(
@@ -338,12 +340,11 @@ fn parse_inline_query_data(input: &str) -> IResult<&str, InlineQueryData> {
                     tag_id: tag_id.to_string(),
                     kind: TagKind::Alias,
                 }),
-                map(preceded(tag("(embed)"), take_while(|_| true)), |query: &str| InlineQueryData::SearchByEmbedding {
-                    query: query.to_string(),
-                }),
                 map(tag("(dup)"), |_| InlineQueryData::ListMostDuplicatedStickers),
                 map(tag("(emo)"), |_| InlineQueryData::ListMostUsedEmojis),
-                map(tag("(sets)"), |_| InlineQueryData::ListAllSets),
+                map(preceded(tag("(sets)"), take_while(|_| true)), |text: &str| InlineQueryData::ListAllSets {
+                    text: text.trim().to_string(),
+                }),
                 map(tag("(owners)"), |_| InlineQueryData::TopOwners),
                 map(tag("(rec)"), |_| InlineQueryData::ListRecommendationModeRecommendations),
                 map(
@@ -353,9 +354,6 @@ fn parse_inline_query_data(input: &str) -> IResult<&str, InlineQueryData> {
                     ),
                     |(operation, tags)| InlineQueryData::SearchTagsForContinuousTagMode { operation, tags },
                 ),
-                map(terminated(preceded(tag("(embed:"), sticker_id_literal), tag(")")), |unique_id| {
-                    InlineQueryData::ListSimilarStickers { unique_id: StickerId::from(unique_id) }
-                }),
                 map(
                     (terminated(preceded(tag("(similar:"), sticker_id_literal), tag(")")), parse_tags_and_emojis),
                     |(unique_id, (tags, emoji))| InlineQueryData::SearchSimilarStickers {
@@ -364,10 +362,19 @@ fn parse_inline_query_data(input: &str) -> IResult<&str, InlineQueryData> {
                         emoji,
                     },
                 ),
+                map(
+                    (terminated(preceded(tag("(picture:"), sticker_id_literal), tag(")")), parse_tags_and_emojis),
+                    |(picture_id, (tags, emoji))| InlineQueryData::SearchLikePicture {
+                        picture_id: picture_id.to_string(),
+                        tags,
+                        emoji,
+                    },
+                ),
                 map(terminated(preceded(tag("(reportset:"), set_name_literal), tag(")")), |set_id| {
                     InlineQueryData::ReportSet { set_id: StickerSetId::from(set_id) }
                 }),
-                map(parse_tags_and_emojis, |(tags, emoji)| InlineQueryData::SearchStickers { emoji, tags }),
+                parse_search_with_text,
+                map(parse_tags_and_emojis, |(tags, emoji)| InlineQueryData::SearchStickers { emoji, tags, text: None }),
             )),
         )),
         (multispace0, eof),
@@ -407,14 +414,19 @@ impl Display for InlineQueryData {
             Self::AddToUserSet { sticker_id, set_title } => {
                 write!(f, "(add:{sticker_id}) {}", set_title.as_deref().unwrap_or_default())
             }
-            Self::SearchStickers { emoji, tags } => {
+            Self::SearchStickers { emoji, tags, text } => {
                 let tags = tags.join(" ");
                 let emoji = emoji.iter().map(|e| e.to_string_with_variant()).join(" ");
                 write!(f, "{emoji}")?;
                 if !emoji.is_empty() {
                     write!(f, " ")?;
                 }
-                write!(f, "{tags}")
+                write!(f, "{tags}")?;
+                match text {
+                    Some(text) if tags.is_empty() && emoji.is_empty() => write!(f, "similar {text}"),
+                    Some(text) => write!(f, " similar {text}"),
+                    None => Ok(()),
+                }
             }
             Self::SearchTagsForBlacklist { tags } => {
                 let tags = tags.join(" ");
@@ -446,15 +458,25 @@ impl Display for InlineQueryData {
                 let tags = tags.iter().map(|t| t.join(" ")).join(", ");
                 write!(f, "(-cont) {tags}")
             }
-            Self::ListSimilarStickers { unique_id } => write!(f, "(embed:{unique_id}) "),
             Self::SearchSimilarStickers { unique_id, tags, emoji } => {
-                let search = Self::SearchStickers { tags: tags.clone(), emoji: emoji.clone() };
+                let search = Self::SearchStickers {
+                    tags: tags.clone(),
+                    emoji: emoji.clone(),
+                    text: None,
+                };
                 write!(f, "(similar:{unique_id}) {search}")
             }
-            Self::SearchByEmbedding { query } => write!(f, "(embed) {query}"),
+            Self::SearchLikePicture { picture_id, tags, emoji } => {
+                let search = Self::SearchStickers {
+                    tags: tags.clone(),
+                    emoji: emoji.clone(),
+                    text: None,
+                };
+                write!(f, "(picture:{picture_id}) {search}")
+            }
             Self::ListMostDuplicatedStickers => write!(f, "(dup) "),
             Self::ListMostUsedEmojis => write!(f, "(emo) "),
-            Self::ListAllSets => write!(f, "(sets) "),
+            Self::ListAllSets { text } => write!(f, "(sets) {text}"),
             Self::TopOwners => write!(f, "(owners) "),
             Self::ListRecommendationModeRecommendations => write!(f, "(rec) "),
             Self::SetsByUserId { user_id } => write!(f, "(usersets:{user_id}) "),
@@ -542,7 +564,35 @@ mod tests {
         };
         assert_eq!(query, want);
         assert_eq!(InlineQueryData::try_from(want.to_string())?, want);
-        assert_eq!(InlineQueryData::similar_v2(StickerId::from("AgADnBkAAh2r")).to_string(), "(similar:AgADnBkAAh2r) ");
+        assert_eq!(InlineQueryData::similar(StickerId::from("AgADnBkAAh2r")).to_string(), "(similar:AgADnBkAAh2r) ");
+        Ok(())
+    }
+
+    #[test]
+    fn parse_picture_query() -> Result<(), UserError> {
+        let query = InlineQueryData::try_from("(picture:AQADx-8_Ab) 🦊 fox".to_string())?;
+        let want = InlineQueryData::SearchLikePicture {
+            picture_id: "AQADx-8_Ab".to_string(),
+            tags: vec!["fox".to_string()],
+            emoji: vec![Emoji::new_from_string_single("🦊")],
+        };
+        assert_eq!(query, want);
+        assert_eq!(InlineQueryData::try_from(want.to_string())?, want);
+        Ok(())
+    }
+
+    #[test]
+    fn parse_text_query() -> Result<(), UserError> {
+        let query = InlineQueryData::try_from("🐱 cat -human Similar sitting inside a box ".to_string())?;
+        let want = InlineQueryData::search_text(
+            vec!["cat".to_string(), "-human".to_string()],
+            vec![Emoji::new_from_string_single("🐱")],
+            "sitting inside a box".to_string(),
+        );
+        assert_eq!(query, want);
+        assert_eq!(InlineQueryData::try_from(want.to_string())?, want);
+        let query = InlineQueryData::try_from("cat similar".to_string())?;
+        assert_eq!(query, InlineQueryData::search(vec!["cat".to_string()]));
         Ok(())
     }
 }

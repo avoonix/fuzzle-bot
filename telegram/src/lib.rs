@@ -723,7 +723,7 @@ pub struct GetUpdates {
 
 impl Method for GetUpdates {
     const NAME: &'static str = "getUpdates";
-    type Response = Vec<serde_json::Value>;
+    type Response = Vec<Box<serde_json::value::RawValue>>;
 
     fn timeout(&self) -> Option<Duration> {
         Some(Duration::from_secs(60))

@@ -1,9 +1,9 @@
 use crate::background_tasks::send_daily_report;
 use crate::bot::{BotError, RequestContext, TelegramExt};
-use crate::database::BanReason;
 use crate::message::Keyboard;
 use crate::text::Markdown;
-use crate::util::StickerSetId;
+use db::BanReason;
+use db::StickerSetId;
 use env::Env;
 
 use telegram::Message;
@@ -16,6 +16,7 @@ pub enum AdminCommand {
     UnbanSet { set_name: String },
     Tasks,
     Ui,
+    Dedupe,
 }
 
 impl AdminCommand {
@@ -24,6 +25,7 @@ impl AdminCommand {
         ("unbanset", "ADMIN unban a set (set name is case sensitive)"),
         ("tasks", "ADMIN get pending moderation tasks"),
         ("ui", "ADMIN ui"),
+        ("dedupe", "ADMIN restart the duplicate pass over every static sticker"),
     ];
 
     pub fn parse(text: &str, bot_username: &str) -> Result<Self, CommandError> {
@@ -33,6 +35,7 @@ impl AdminCommand {
             "unbanset" => Self::UnbanSet { set_name: args.to_string() },
             "tasks" => Self::Tasks,
             "ui" => Self::Ui,
+            "dedupe" => Self::Dedupe,
             _ => return Err(CommandError::Unknown(name.to_string())),
         })
     }
@@ -79,6 +82,16 @@ impl AdminCommand {
                     .telegram
                     .send_markdown(msg.chat.id, Markdown::escaped("Log in with this button"))
                     .reply_markup(Keyboard::ui(request_context.config.domain_name.clone())?)
+                    .await?;
+            }
+            Self::Dedupe => {
+                let files = request_context.services.import.restart_dedupe_pass().await?;
+                request_context
+                    .telegram
+                    .send_markdown(
+                        msg.chat.id,
+                        Markdown::escaped(format!("Dedupe pass restarted ({files} static files)")),
+                    )
                     .await?;
             }
             Self::Tasks => {

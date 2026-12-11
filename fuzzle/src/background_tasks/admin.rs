@@ -5,10 +5,11 @@ use telegram::UserId;
 
 use crate::{
     bot::{InternalError, Telegram, TelegramExt},
-    database::{Database, ModerationTask},
     message::Keyboard,
     text::{Markdown, Text},
 };
+
+use db::{Database, ModerationTask};
 
 pub async fn send_daily_report<E: Env>(
     database: Database,
@@ -52,7 +53,7 @@ pub async fn get_moderation_task_data(
     now: NaiveDateTime,
 ) -> Result<(Markdown, InlineKeyboardMarkup), InternalError> {
     match moderation_task.details {
-        crate::database::ModerationTaskDetails::CreateTag {
+        db::ModerationTaskDetails::CreateTag {
             tag_id,
             linked_channel,
             linked_user,
@@ -63,15 +64,13 @@ pub async fn get_moderation_task_data(
         } => {
             let user_username = if let Some(linked_user) = linked_user {
                 database
-                    .get_username(crate::database::UsernameKind::User, linked_user.private_chat())
+                    .get_username(db::UsernameKind::User, linked_user.private_chat())
                     .await?
             } else {
                 None
             };
             let channel_username = if let Some(linked_channel) = linked_channel {
-                database
-                    .get_username(crate::database::UsernameKind::Channel, linked_channel)
-                    .await?
+                database.get_username(db::UsernameKind::Channel, linked_channel).await?
             } else {
                 None
             };
@@ -88,7 +87,7 @@ pub async fn get_moderation_task_data(
                 ),
             ))
         }
-        crate::database::ModerationTaskDetails::ReportStickerSet { set_id, reason: _ } => Ok((
+        db::ModerationTaskDetails::ReportStickerSet { set_id, reason: _ } => Ok((
             Text::report_sticker_set_task(),
             Keyboard::report_sticker_set_task(
                 moderation_task.completion_status,

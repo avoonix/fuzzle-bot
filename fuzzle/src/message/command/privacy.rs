@@ -1,12 +1,12 @@
-use enum_primitive_derive::Primitive;
-
-#[derive(PartialEq, Clone, Copy, Debug, Eq, Primitive, Default)]
-pub enum PrivacyPolicy {
-    #[default]
-    Introduction = 0,
-    License = 1,
-    DataCollection = 2,
-    DataUsage = 3,
+db::int_enum! {
+    #[derive(PartialEq, Clone, Copy, Debug, Eq, Default)]
+    pub enum PrivacyPolicy {
+        #[default]
+        Introduction = 0,
+        License = 1,
+        DataCollection = 2,
+        DataUsage = 3,
+    }
 }
 
 impl PrivacyPolicy {

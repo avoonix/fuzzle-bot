@@ -1,4 +1,7 @@
-use crate::{bot::InternalError, util::Required, web::shared::AppState};
+use crate::{
+    bot::{InternalError, not_found},
+    web::shared::AppState,
+};
 use actix_web::{FromRequest, HttpRequest, error::ErrorUnauthorized, web};
 use chrono::naive::serde::ts_seconds;
 use futures::Future;
@@ -157,7 +160,10 @@ impl WebAppInitData {
     }
 
     pub fn into_auth_data(self, bot_token: String) -> Result<AuthData, InternalError> {
-        let user = self.other.get("user").required()?;
+        let user = self
+            .other
+            .get("user")
+            .ok_or_else(|| not_found("user in the web app data"))?;
         let user: AuthDataWebApp = serde_json::from_str(user)?;
         let mut user = user.into_unhashed_auth_data(chrono::Utc::now().naive_utc());
         let data_check_string = user.data_check_string();

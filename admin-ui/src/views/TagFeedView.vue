@@ -99,7 +99,8 @@ const searchField = ref<HTMLInputElement>()
 let generation = 0
 let poll: ReturnType<typeof setTimeout> | undefined
 
-const save = () => localStorage.setItem(STORE, JSON.stringify({ marks: marks.value, judged: judged.value, missed: missed.value }))
+const save = () =>
+  localStorage.setItem(STORE, JSON.stringify({ marks: marks.value, judged: judged.value, missed: missed.value }))
 
 const request = async (url: string, init?: RequestInit) => {
   const response = await fetch(url, init)
@@ -109,7 +110,8 @@ const request = async (url: string, init?: RequestInit) => {
   }
   return response.json()
 }
-const post = (url: string, body: unknown) => request(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+const post = (url: string, body: unknown) =>
+  request(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
 
 const feedMarks = computed(() => marks.value.filter((m) => m.feed === feed.value))
 const feedJudged = computed(() => judged.value.filter((j) => j.feed === feed.value))
@@ -147,7 +149,9 @@ const reaches = (m: Pick, thresholds: Thresholds, i: number) => thresholds[i] !=
 const cell = (row: 'sure_yes' | 'likely_yes', i: number) => {
   const target = (row === 'sure_yes' ? targets.value?.sure_yes : targets.value?.likely_yes)?.[i] ?? 0
   const applied = feedMarks.value.filter((m) =>
-    row === 'sure_yes' ? reaches(m, m.sure_yes, i) : reaches(m, m.likely_yes, i) && !reaches(m, m.sure_yes, sureNow.value),
+    row === 'sure_yes'
+      ? reaches(m, m.sure_yes, i)
+      : reaches(m, m.likely_yes, i) && !reaches(m, m.sure_yes, sureNow.value),
   )
   const right = applied.filter((m) => m.right).length
   return {
@@ -162,22 +166,35 @@ const rows = computed(() =>
   (['sure_yes', 'likely_yes'] as const).map((row) => {
     const cells = [0, 1, 2, 3, 4].map((i) => cell(row, i))
     const meeting = cells.map((c, i) => (c.verdict === 'meets' ? i : -1)).filter((i) => i >= 0)
-    return { row, title: row === 'sure_yes' ? 'sure yes' : 'likely yes', cells, now: row === 'sure_yes' ? sureNow.value : likelyNow.value, best: meeting[0] ?? -1 }
+    return {
+      row,
+      title: row === 'sure_yes' ? 'sure yes' : 'likely yes',
+      cells,
+      now: row === 'sure_yes' ? sureNow.value : likelyNow.value,
+      best: meeting[0] ?? -1,
+    }
   }),
 )
 const verdict = computed(() => {
   const [sure, likely] = rows.value.map((r) => r.cells[r.now])
-  if (!sure || !likely) return { type: 'info' as const, text: 'No thresholds for today\'s targets yet.' }
+  if (!sure || !likely) return { type: 'info' as const, text: "No thresholds for today's targets yet." }
   const part = (name: string, c: typeof sure) =>
     `${name} ${c.right} / ${c.of} right${c.of ? ` (${Math.round((100 * c.right) / c.of)}%)` : ''} · ${c.verdict === 'meets' ? `meets ${Math.round(100 * c.target)}%` : c.verdict}`
   const text = `${part('sure yes', sure)} · ${part('likely yes', likely)}`
-  if (sure.verdict === 'meets' && likely.verdict === 'meets') return { type: 'success' as const, text: `Can switch on. ${text}` }
-  if (sure.verdict === 'misses' || likely.verdict === 'misses') return { type: 'error' as const, text: `Don't switch on. ${text}` }
+  if (sure.verdict === 'meets' && likely.verdict === 'meets')
+    return { type: 'success' as const, text: `Can switch on. ${text}` }
+  if (sure.verdict === 'misses' || likely.verdict === 'misses')
+    return { type: 'error' as const, text: `Don't switch on. ${text}` }
   return { type: 'warning' as const, text: `Too early to call. ${text}` }
 })
 const percent = (n: number) => `${Math.round(100 * n)}%`
 
-const exclude = () => [...feedJudged.value.map((j) => j.file), ...skipped.value, ...queue.value.map((i) => i.file), ...(current.value ? [current.value.file] : [])]
+const exclude = () => [
+  ...feedJudged.value.map((j) => j.file),
+  ...skipped.value,
+  ...queue.value.map((i) => i.file),
+  ...(current.value ? [current.value.file] : []),
+]
 
 const fill = async () => {
   if (loading.value) return
@@ -185,7 +202,11 @@ const fill = async () => {
   const started = generation
   try {
     while (started === generation && queue.value.length < AHEAD && !exhausted.value) {
-      const item: Item | null = await post('/api/tag-feed/next', { feed: feed.value, before: before.value ?? null, exclude: exclude() })
+      const item: Item | null = await post('/api/tag-feed/next', {
+        feed: feed.value,
+        before: before.value ?? null,
+        exclude: exclude(),
+      })
       if (started !== generation) break
       if (!item) exhausted.value = true
       else {
@@ -229,7 +250,8 @@ const reopen = async (file: string) => {
   try {
     const item: Item | null = await request(`/api/tag-feed/item/${encodeURIComponent(file)}`)
     if (!item) return
-    if (current.value && current.value.file !== file && !judged.value.some((j) => j.file === current.value!.file)) queue.value.unshift(current.value)
+    if (current.value && current.value.file !== file && !judged.value.some((j) => j.file === current.value!.file))
+      queue.value.unshift(current.value)
     current.value = item
     fresh.value = new Set()
     frame.value = 0
@@ -329,7 +351,8 @@ const startRetrain = async () => {
   }
   loadRetrain()
 }
-const time = (at: string | null) => (at ? new Date(`${at}Z`).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '')
+const time = (at: string | null) =>
+  at ? new Date(`${at}Z`).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : ''
 const result = (r: string | null) => (r ?? '').replace('_', ' ')
 
 const keys: Record<string, () => void> = {
@@ -384,10 +407,11 @@ onUnmounted(() => {
       <v-select v-model="feed" :items="feeds" label="Feed" density="compact" hide-details style="max-width: 220px" />
       <span v-if="error" class="text-error">{{ error }}</span>
       <v-spacer />
-      <span class="text-caption text-medium-emphasis">
+      <span class="text-body-small text-medium-emphasis">
         <template v-if="retrain?.running">training since {{ time(retrain.started) }}…</template>
         <template v-else-if="retrain?.finished">
-          last run {{ time(retrain.finished) }} · tags {{ result(retrain.tags) }} · moderation {{ result(retrain.moderation) }}
+          last run {{ time(retrain.finished) }} · tags {{ result(retrain.tags) }} · moderation
+          {{ result(retrain.moderation) }}
         </template>
       </span>
       <v-btn color="primary" :disabled="!retrain || retrain.running" @click="startRetrain">Retrain now</v-btn>
@@ -396,20 +420,25 @@ onUnmounted(() => {
     <v-alert :type="verdict.type" density="compact" class="my-2">{{ verdict.text }}</v-alert>
 
     <v-card class="pa-3">
-      <div class="text-subtitle-1">
+      <div class="text-body-large">
         What if the target were …
-        <span class="text-caption text-medium-emphasis">right / marked, tags per sticker, verdict against its own target · ★ loosest that meets</span>
+        <span class="text-body-small text-medium-emphasis"
+          >right / marked, tags per sticker, verdict against its own target · ★ loosest that meets</span
+        >
       </div>
       <div v-for="r in rows" :key="r.row" class="d-flex align-center ga-2 mt-2">
         <div class="row-title">{{ r.title }}</div>
         <div v-for="(c, i) in r.cells" :key="i" :class="['cell', c.verdict.replace(' ', '-'), { now: i === r.now }]">
-          <div class="font-weight-bold">{{ percent(c.target) }}<span v-if="i === r.now"> (now)</span><span v-if="i === r.best"> ★</span></div>
+          <div class="font-weight-bold">
+            {{ percent(c.target) }}<span v-if="i === r.now"> (now)</span><span v-if="i === r.best"> ★</span>
+          </div>
           <div>{{ c.right }} / {{ c.of }}<span v-if="c.of"> ({{ percent(c.right / c.of) }})</span></div>
-          <div class="text-caption">{{ c.perSticker.toFixed(1) }} tags / sticker · {{ c.verdict }}</div>
+          <div class="text-body-small">{{ c.perSticker.toFixed(1) }} tags / sticker · {{ c.verdict }}</div>
         </div>
       </div>
-      <div class="text-caption text-medium-emphasis mt-2">
-        Missed: {{ feedMissed.length }} tags you added that the model never picked, on {{ new Set(feedMissed.map((m) => m.file)).size }} stickers (not counted above) ·
+      <div class="text-body-small text-medium-emphasis mt-2">
+        Missed: {{ feedMissed.length }} tags you added that the model never picked, on
+        {{ new Set(feedMissed.map((m) => m.file)).size }} stickers (not counted above) ·
         {{ feedJudged.length }} stickers judged in this feed
       </div>
     </v-card>
@@ -417,10 +446,13 @@ onUnmounted(() => {
     <v-card v-if="current" class="pa-4 mt-4 d-flex ga-6">
       <div>
         <img :src="current.thumbnail" width="384" height="384" class="sticker" />
-        <div class="text-caption mt-1">
-          <a :href="`https://t.me/addstickers/${current.set}`" target="_blank">{{ current.title ?? current.set }}</a> · {{ current.at }}
+        <div class="text-body-small mt-1">
+          <a :href="`https://t.me/addstickers/${current.set}`" target="_blank">{{ current.title ?? current.set }}</a> ·
+          {{ current.at }}
         </div>
-        <div class="text-caption">{{ open ? `${open} picks to mark` : 'all picks marked: → for the next sticker' }}</div>
+        <div class="text-body-small">
+          {{ open ? `${open} picks to mark` : 'all picks marked: → for the next sticker' }}
+        </div>
       </div>
       <div class="flex-grow-1">
         <div v-for="{ level, title } in levels" :key="level" class="d-flex align-start ga-2 mb-3">
@@ -429,21 +461,47 @@ onUnmounted(() => {
             <div
               v-for="pick in shown.filter((p) => p.level === level)"
               :key="pick.tag"
-              :class="['pick', { framed: shown[frame]?.tag === pick.tag, right: markOf(current.file, pick.tag)?.right === true, wrong: markOf(current.file, pick.tag)?.right === false }]"
+              :class="[
+                'pick',
+                {
+                  framed: shown[frame]?.tag === pick.tag,
+                  right: markOf(current.file, pick.tag)?.right === true,
+                  wrong: markOf(current.file, pick.tag)?.right === false,
+                },
+              ]"
               @click="frame = shown.findIndex((p) => p.tag === pick.tag)"
             >
               <b>{{ pick.tag }}</b>
               <span class="text-medium-emphasis">{{ pick.score.toFixed(2) }}</span>
-              <span v-if="fresh.has(pick.tag)" class="text-info text-caption">new</span>
-              <v-btn size="x-small" :variant="markOf(current.file, pick.tag)?.right === true ? 'flat' : 'outlined'" color="success" @click.stop="markPick(pick, true)">+</v-btn>
-              <v-btn size="x-small" :variant="markOf(current.file, pick.tag)?.right === false ? 'flat' : 'outlined'" color="error" @click.stop="markPick(pick, false)">−</v-btn>
+              <span v-if="fresh.has(pick.tag)" class="text-info text-body-small">new</span>
+              <v-btn
+                size="x-small"
+                :variant="markOf(current.file, pick.tag)?.right === true ? 'flat' : 'outlined'"
+                color="success"
+                @click.stop="markPick(pick, true)"
+                >+</v-btn
+              >
+              <v-btn
+                size="x-small"
+                :variant="markOf(current.file, pick.tag)?.right === false ? 'flat' : 'outlined'"
+                color="error"
+                @click.stop="markPick(pick, false)"
+                >−</v-btn
+              >
             </div>
           </div>
         </div>
         <div class="d-flex align-start ga-2 mb-3">
           <div class="label">tags</div>
           <div class="d-flex flex-wrap ga-1">
-            <v-chip v-for="tag in current.tags" :key="tag" size="small" :closable="isMissed(tag)" @click:close="takeBack(tag)">{{ tag }}</v-chip>
+            <v-chip
+              v-for="tag in current.tags"
+              :key="tag"
+              size="small"
+              :closable="isMissed(tag)"
+              @click:close="takeBack(tag)"
+              >{{ tag }}</v-chip
+            >
           </div>
         </div>
         <div class="d-flex align-start ga-2 mb-3">
@@ -451,7 +509,12 @@ onUnmounted(() => {
           <div class="search">
             <input ref="searchField" v-model="search" placeholder="search a tag ( / )" @keydown="onSearchKey" />
             <div v-if="found.length" class="found">
-              <div v-for="(t, i) in found.slice(0, 8)" :key="t.tag" :class="{ top: i === 0 }" @click="add(t.tag).then(() => (search = ''))">
+              <div
+                v-for="(t, i) in found.slice(0, 8)"
+                :key="t.tag"
+                :class="{ top: i === 0 }"
+                @click="add(t.tag).then(() => (search = ''))"
+              >
                 <span class="dot" :style="{ background: t.category_color ?? 'grey' }" />{{ t.tag }}
               </div>
             </div>
@@ -460,26 +523,37 @@ onUnmounted(() => {
         <div class="d-flex align-start ga-2">
           <div class="label">bot suggests</div>
           <div class="d-flex flex-wrap ga-1">
-            <v-chip v-for="tag in current.suggestions" :key="tag" size="small" color="primary" variant="tonal" @click="add(tag)">{{ tag }}</v-chip>
+            <v-chip
+              v-for="tag in current.suggestions"
+              :key="tag"
+              size="small"
+              color="primary"
+              variant="tonal"
+              @click="add(tag)"
+              >{{ tag }}</v-chip
+            >
           </div>
         </div>
       </div>
     </v-card>
-    <div v-else class="text-caption font-italic mt-4">{{ loading ? 'loading the next sticker…' : exhausted ? 'no more stickers' : '' }}</div>
+    <div v-else class="text-body-small font-italic mt-4">
+      {{ loading ? 'loading the next sticker…' : exhausted ? 'no more stickers' : '' }}
+    </div>
 
-    <div class="text-subtitle-2 mt-4">Judged (click to reopen)</div>
+    <div class="text-title-small mt-4">Judged (click to reopen)</div>
     <div class="d-flex flex-wrap ga-2">
       <div v-for="j in [...feedJudged].reverse().slice(0, 40)" :key="j.file" class="judged" @click="reopen(j.file)">
         <img :src="j.thumbnail" loading="lazy" width="88" height="88" />
-        <div class="text-caption">
-          {{ feedMarks.filter((m) => m.file === j.file && m.right).length }}+ {{ feedMarks.filter((m) => m.file === j.file && !m.right).length }}−
+        <div class="text-body-small">
+          {{ feedMarks.filter((m) => m.file === j.file && m.right).length }}+
+          {{ feedMarks.filter((m) => m.file === j.file && !m.right).length }}−
         </div>
       </div>
     </div>
 
-    <div class="footer text-caption text-medium-emphasis">
-      + yes on the framed pick · − no · ↑ ↓ move the frame · → next sticker (once every pick is marked) · Space skip · / search (Enter adds the top
-      match, Esc leaves) · click a mark again to take it back
+    <div class="footer text-body-small text-medium-emphasis">
+      + yes on the framed pick · − no · ↑ ↓ move the frame · → next sticker (once every pick is marked) · Space skip · /
+      search (Enter adds the top match, Esc leaves) · click a mark again to take it back
     </div>
   </v-container>
 </template>
