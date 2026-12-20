@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, RwLock};
 
 use crate::Category;
 use crate::sql_query;
@@ -25,27 +24,23 @@ pub struct TagInput {
     pub shares: BTreeMap<String, f32>,
 }
 
-pub trait TagScorer: Send + Sync {
-    fn votes(&self, inputs: &[TagInput]) -> Vec<BTreeMap<String, i64>>;
-}
-
 #[derive(Clone)]
 pub struct PublicRule {
     pub min_votes: i64,
     pub model_yes: bool,
     pub model_no: bool,
     pub weighted: bool,
-    pub scorer: Arc<RwLock<Option<Arc<dyn TagScorer>>>>,
+    pub rescore_model: Option<&'static str>,
 }
 
 impl PublicRule {
-    pub fn new(min_votes: i64) -> Self {
+    pub const fn new(min_votes: i64) -> Self {
         Self {
             min_votes,
             model_yes: false,
             model_no: false,
             weighted: false,
-            scorer: Arc::default(),
+            rescore_model: None,
         }
     }
 
@@ -71,7 +66,7 @@ pub(super) fn load_tag_inputs(
     files: Option<&[String]>,
     weighted: bool,
 ) -> QueryResult<Vec<TagInput>> {
-    let mut inputs = load_inputs(conn, files, weighted)?;
+    let mut inputs = load_inputs(conn, files, weighted, true)?;
     let sets: Vec<String> = inputs
         .iter()
         .flat_map(|input| input.sets.iter().cloned())
@@ -102,7 +97,7 @@ pub(super) fn load_tag_inputs(
             .into_iter()
             .collect();
         tags.extend(
-            load_inputs(conn, Some(&missing), weighted)?
+            load_inputs(conn, Some(&missing), weighted, false)?
                 .into_iter()
                 .map(|input| (input.file, input.tags)),
         );
@@ -128,7 +123,12 @@ pub(super) fn load_tag_inputs(
     Ok(inputs)
 }
 
-fn load_inputs(conn: &mut SqliteConnection, files: Option<&[String]>, weighted: bool) -> QueryResult<Vec<TagInput>> {
+fn load_inputs(
+    conn: &mut SqliteConnection,
+    files: Option<&[String]>,
+    weighted: bool,
+    stickers: bool,
+) -> QueryResult<Vec<TagInput>> {
     let files_json = files.map(|files| serde_json::to_string(files).unwrap_or_default());
     let sums: Vec<VoteSum> = match &files_json {
         Some(files) => sql_query(
@@ -147,12 +147,21 @@ fn load_inputs(conn: &mut SqliteConnection, files: Option<&[String]>, weighted: 
         .bind::<Bool, _>(weighted)
         .load(conn)?,
     };
-    let stickers = sticker::table
-        .select((sticker::sticker_file_id, sticker::sticker_set_id, sticker::emoji))
-        .into_boxed();
+    let rows = || sticker::table.select((sticker::sticker_file_id, sticker::sticker_set_id, sticker::emoji));
     let stickers: Vec<(String, String, Option<String>)> = match files {
-        Some(files) => stickers.filter(sticker::sticker_file_id.eq_any(files)).load(conn)?,
-        None => stickers
+        _ if !stickers => vec![],
+        Some(files) => {
+            let mut all = vec![];
+            for chunk in files.chunks(10_000) {
+                all.extend(
+                    rows()
+                        .filter(sticker::sticker_file_id.eq_any(chunk))
+                        .load::<(String, String, Option<String>)>(conn)?,
+                );
+            }
+            all
+        }
+        None => rows()
             .filter(diesel::dsl::exists(
                 sticker_file_tag_vote::table.filter(
                     sticker_file_tag_vote::sticker_file_id
@@ -242,63 +251,43 @@ fn load_closure(
     Ok(closure)
 }
 
-pub(super) fn rescore(conn: &mut SqliteConnection, files: &[String], rule: &PublicRule) -> QueryResult<()> {
-    let scorer = rule
-        .scorer
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone();
-    let wanted = match scorer {
-        Some(scorer) => {
-            let inputs = load_tag_inputs(conn, Some(files), rule.weighted)?;
-            inputs
-                .iter()
-                .map(|input| input.file.clone())
-                .zip(scorer.votes(&inputs))
-                .collect()
-        }
-        None => BTreeMap::new(),
-    };
-    for file in files {
-        let current: BTreeMap<String, i64> = sticker_file_tag_vote::table
-            .filter(
-                sticker_file_tag_vote::sticker_file_id
-                    .eq(file)
-                    .and(sticker_file_tag_vote::is_model),
-            )
-            .select((sticker_file_tag_vote::tag, sticker_file_tag_vote::vote))
-            .load::<(String, i64)>(conn)?
-            .into_iter()
-            .collect();
-        let empty = BTreeMap::new();
-        let wanted = wanted.get(file).unwrap_or(&empty);
-        if &current == wanted {
-            continue;
-        }
-        let model_row = |tag: &String| {
+fn store_model_votes(conn: &mut SqliteConnection, file: &str, wanted: &BTreeMap<String, i64>) -> QueryResult<()> {
+    let current: BTreeMap<String, i64> = sticker_file_tag_vote::table
+        .filter(
             sticker_file_tag_vote::sticker_file_id
                 .eq(file)
-                .and(sticker_file_tag_vote::tag.eq(tag.clone()))
-                .and(sticker_file_tag_vote::is_model)
-        };
-        for tag in current.keys().filter(|tag| !wanted.contains_key(*tag)) {
-            diesel::delete(sticker_file_tag_vote::table.filter(model_row(tag))).execute(conn)?;
-        }
-        for (tag, vote) in wanted.iter().filter(|(tag, vote)| current.get(*tag) != Some(vote)) {
-            if current.contains_key(tag) {
-                diesel::update(sticker_file_tag_vote::table.filter(model_row(tag)))
-                    .set(sticker_file_tag_vote::vote.eq(vote))
-                    .execute(conn)?;
-            } else {
-                diesel::insert_into(sticker_file_tag_vote::table)
-                    .values((
-                        sticker_file_tag_vote::sticker_file_id.eq(file),
-                        sticker_file_tag_vote::tag.eq(tag),
-                        sticker_file_tag_vote::is_model.eq(true),
-                        sticker_file_tag_vote::vote.eq(vote),
-                    ))
-                    .execute(conn)?;
-            }
+                .and(sticker_file_tag_vote::is_model),
+        )
+        .select((sticker_file_tag_vote::tag, sticker_file_tag_vote::vote))
+        .load::<(String, i64)>(conn)?
+        .into_iter()
+        .collect();
+    if &current == wanted {
+        return Ok(());
+    }
+    let model_row = |tag: &String| {
+        sticker_file_tag_vote::sticker_file_id
+            .eq(file)
+            .and(sticker_file_tag_vote::tag.eq(tag.clone()))
+            .and(sticker_file_tag_vote::is_model)
+    };
+    for tag in current.keys().filter(|tag| !wanted.contains_key(*tag)) {
+        diesel::delete(sticker_file_tag_vote::table.filter(model_row(tag))).execute(conn)?;
+    }
+    for (tag, vote) in wanted.iter().filter(|(tag, vote)| current.get(*tag) != Some(vote)) {
+        if current.contains_key(tag) {
+            diesel::update(sticker_file_tag_vote::table.filter(model_row(tag)))
+                .set(sticker_file_tag_vote::vote.eq(vote))
+                .execute(conn)?;
+        } else {
+            diesel::insert_into(sticker_file_tag_vote::table)
+                .values((
+                    sticker_file_tag_vote::sticker_file_id.eq(file),
+                    sticker_file_tag_vote::tag.eq(tag),
+                    sticker_file_tag_vote::is_model.eq(true),
+                    sticker_file_tag_vote::vote.eq(vote),
+                ))
+                .execute(conn)?;
         }
     }
     Ok(())
@@ -367,7 +356,7 @@ impl Database {
 
     #[tracing::instrument(skip(self, users), err(Debug))]
     pub async fn set_user_trust(&self, users: Vec<(i64, f64, i64, f64)>) -> Result<Vec<String>, DatabaseError> {
-        self.exec(move |conn| {
+        self.exec_write(move |conn| {
             conn.immediate_transaction(|conn| {
                 let before: BTreeMap<i64, f64> = user::table
                     .filter(user::vote_weight.is_not_null())
@@ -409,12 +398,8 @@ impl Database {
         .await
     }
 
-    pub fn set_tag_scorer(&self, scorer: Option<Arc<dyn TagScorer>>) {
-        *self
-            .rule
-            .scorer
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = scorer;
+    pub const fn set_rescore_model(&mut self, model: &'static str) {
+        self.rule.rescore_model = Some(model);
     }
 
     #[tracing::instrument(skip(self, files), err(Debug))]
@@ -508,12 +493,18 @@ impl Database {
         .await
     }
 
-    #[tracing::instrument(skip(self, files), err(Debug))]
-    pub async fn refresh_files(&self, files: Vec<String>) -> Result<(), DatabaseError> {
+    #[tracing::instrument(skip(self, votes), err(Debug))]
+    pub async fn store_model_votes(&self, votes: Vec<(String, BTreeMap<String, i64>)>) -> Result<(), DatabaseError> {
         let rule = self.rule.clone();
-        self.exec(move |conn| {
-            conn.immediate_transaction(|conn| super::sticker_tagging::refresh_public_tags(conn, &files, &rule))
-                .map_err(DatabaseError::from)
+        self.exec_write(move |conn| {
+            conn.immediate_transaction(|conn| {
+                for (file, wanted) in &votes {
+                    store_model_votes(conn, file, wanted)?;
+                }
+                let files: Vec<String> = votes.into_iter().map(|(file, _)| file).collect();
+                super::sticker_tagging::refresh_public_tags(conn, &files, &rule)
+            })
+            .map_err(DatabaseError::from)
         })
         .await
     }

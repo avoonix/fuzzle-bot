@@ -14,13 +14,13 @@ use env::{Clock as _, Env, RealEnv, Rng as _};
 use search::EdgeIndex;
 
 use serde::Deserialize;
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::future::IntoFuture as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use telegram::{Update, UpdateKind, UserId};
+use telegram::{Update, UpdateKind, User, UserId};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{Notify, watch};
 use tokio::task::{JoinHandle, JoinSet};
@@ -58,6 +58,7 @@ impl<E: Env> BotDeps<E> {
         .await?;
         database.set_model_votes(config.tag_model_votes, config.tag_model_sure_no_votes);
         database.set_trust_weighting(config.user_trust_weighting);
+        database.set_rescore_model(crate::embedding_models::SIGLIP2_SO400M.id);
         let edge = EdgeIndex::open(config.edge_dir_path.as_ref().map(PathBuf::from))?;
         if edge.created() {
             database.restart_edge_backfills().await?;
@@ -94,11 +95,13 @@ async fn handle_update<E: Env>(deps: BotDeps<E>, update: Update, kind: &'static 
             run_handler(span, handler, |error| show_message_error(msg, context, error)).await;
         }
         UpdateKind::CallbackQuery(q) => {
+            store_username(&context.database, &q.from, &parent);
             let span = tracing::info_span!(parent: &parent, "callback_handler");
             let handler = callback_handler(q.clone(), context.clone());
             run_handler(span, handler, |error| show_callback_error(q, context, error)).await;
         }
         UpdateKind::InlineQuery(q) => {
+            store_username(&context.database, &q.from, &parent);
             let span = tracing::info_span!(parent: &parent, "inline_query_handler");
             let handler = inline_query_handler(q.clone(), context.clone());
             run_handler(span, handler, |error| show_inline_query_error(q, context, error)).await;
@@ -109,6 +112,24 @@ async fn handle_update<E: Env>(deps: BotDeps<E>, update: Update, kind: &'static 
             run_handler(span, handler, |_| async { Ok(()) }).await;
         }
     }
+}
+
+fn store_username(database: &Database, user: &User, parent: &tracing::Span) {
+    let Some(username) = user.username.clone() else {
+        return;
+    };
+    let (database, chat) = (database.clone(), user.id.private_chat());
+    tokio::spawn(
+        async move {
+            if let Err(error) = database
+                .add_username_details(&username, db::UsernameKind::User, chat)
+                .await
+            {
+                warn!(?error, "storing a username failed");
+            }
+        }
+        .instrument(tracing::info_span!(parent: parent, "store_username")),
+    );
 }
 
 const CALLBACK: i64 = 1;
@@ -152,7 +173,7 @@ struct UpdateId {
 }
 
 struct Queue {
-    running: tokio::sync::Mutex<BTreeSet<UserId>>,
+    running: tokio::sync::Mutex<BTreeMap<UserId, Option<Arc<Notify>>>>,
     wake: Notify,
     stopped: AtomicBool,
     busy: watch::Sender<usize>,
@@ -169,11 +190,13 @@ impl Drop for AbortOnDrop {
 async fn work<E: Env>(deps: BotDeps<E>, queue: Arc<Queue>) {
     while !queue.stopped.load(Ordering::Relaxed) {
         queue.busy.send_modify(|busy| *busy += 1);
+        let mut cancel = None;
         let picked = {
             let mut running = queue.running.lock().await;
-            let picked = deps.database.pick_update(running.iter().copied().collect()).await;
+            let picked = deps.database.pick_update(running.keys().copied().collect()).await;
             if let Ok(Some(update)) = &picked {
-                running.insert(update.sender);
+                cancel = (update.kind == INLINE_QUERY).then(|| Arc::new(Notify::new()));
+                running.insert(update.sender, cancel.clone());
             }
             picked
         };
@@ -190,18 +213,23 @@ async fn work<E: Env>(deps: BotDeps<E>, queue: Arc<Queue>) {
         };
         queue.wake.notify_one();
         let sender = update.sender;
-        run(&deps, update).await;
+        run(&deps, update, cancel).await;
         queue.running.lock().await.remove(&sender);
         queue.busy.send_modify(|busy| *busy -= 1);
     }
 }
 
-async fn run<E: Env>(deps: &BotDeps<E>, stored: StoredUpdate) {
-    let now = || deps.telegram.env().clock().now().naive_utc();
+fn count_dropped(update_id: i64, reason: &'static str) {
+    metrics::counter!("fuzzle_updates_dropped_total", "reason" => reason).increment(1);
+    tracing::debug!(update.id = update_id, reason, "update dropped");
+}
+
+async fn run<E: Env>(deps: &BotDeps<E>, stored: StoredUpdate, cancel: Option<Arc<Notify>>) {
+    let clock = deps.telegram.env().clock();
+    let now = || clock.now().naive_utc();
     let waited = now() - stored.stored_at;
     if stored.kind == INLINE_QUERY && waited > STALE_INLINE_QUERY {
-        metrics::counter!("fuzzle_updates_dropped_total", "reason" => "stale").increment(1);
-        tracing::debug!(update.id = stored.update_id, reason = "stale", "update dropped");
+        count_dropped(stored.update_id, "stale");
         return;
     }
     let update = match serde_json::from_str::<Update>(&stored.body) {
@@ -214,7 +242,23 @@ async fn run<E: Env>(deps: &BotDeps<E>, stored: StoredUpdate) {
     let kind = kind_label(stored.kind);
     tracing::debug!(update.id = stored.update_id, sender = %stored.sender, "update started");
     let mut task = AbortOnDrop(tokio::spawn(handle_update(deps.clone(), update, kind, waited.num_milliseconds())));
-    _ = (&mut task.0).await;
+    let dropped = match cancel {
+        None => {
+            _ = (&mut task.0).await;
+            None
+        }
+        Some(cancel) => tokio::select! {
+            biased;
+            _ = &mut task.0 => None,
+            () = cancel.notified() => Some("cancelled"),
+            () = clock.sleep_until((stored.stored_at + STALE_INLINE_QUERY).and_utc()) => Some("stale"),
+        },
+    };
+    drop(task);
+    if let Some(reason) = dropped {
+        count_dropped(stored.update_id, reason);
+        return;
+    }
     metrics::histogram!("fuzzle_update_duration_seconds", "kind" => kind)
         .record((now() - stored.stored_at).as_seconds_f64());
     tracing::debug!(update.id = stored.update_id, sender = %stored.sender, "update handled");
@@ -262,6 +306,7 @@ impl<E: Env> Poller<E> {
             .await?;
         let mut next = offset;
         let mut rows = vec![];
+        let mut inline_senders = vec![];
         for raw in updates {
             match serde_json::from_str::<Update>(raw.get()) {
                 Ok(update) => {
@@ -271,6 +316,9 @@ impl<E: Env> Poller<E> {
                         continue;
                     };
                     let (kind, replace_key) = classify(&update);
+                    if kind == INLINE_QUERY {
+                        inline_senders.push(sender);
+                    }
                     rows.push(NewUpdate {
                         update_id: update.update_id,
                         sender,
@@ -288,7 +336,14 @@ impl<E: Env> Poller<E> {
         }
         if next > offset {
             let now = self.deps.telegram.env().clock().now().naive_utc();
+            let running = self.queue.running.lock().await;
             let replaced = self.deps.database.store_updates(rows, next, now).await?;
+            for sender in inline_senders {
+                if let Some(Some(cancel)) = running.get(&sender) {
+                    cancel.notify_one();
+                }
+            }
+            drop(running);
             self.queue.wake.notify_one();
             for update in replaced {
                 self.drop_replaced(update);
@@ -299,8 +354,7 @@ impl<E: Env> Poller<E> {
     }
 
     fn drop_replaced(&self, update: StoredUpdate) {
-        metrics::counter!("fuzzle_updates_dropped_total", "reason" => "replaced").increment(1);
-        tracing::debug!(update.id = update.update_id, reason = "replaced", "update dropped");
+        count_dropped(update.update_id, "replaced");
         if let Ok(Update { kind: UpdateKind::CallbackQuery(q), .. }) = serde_json::from_str(&update.body) {
             let telegram = self.deps.telegram.clone();
             tokio::spawn(async move {

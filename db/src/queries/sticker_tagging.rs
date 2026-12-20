@@ -33,7 +33,7 @@ impl Database {
         user: UserId,
     ) -> Result<usize, DatabaseError> {
         let rule = self.rule.clone();
-        self.exec(move |conn| {
+        self.exec_write(move |conn| {
             conn.immediate_transaction(|conn| {
                 let mut changed = vec![];
                 for file in &files {
@@ -71,8 +71,8 @@ impl Database {
                         .execute(conn)?;
                     }
                 }
-                let files = with_set_mates(conn, &changed)?;
-                refresh_public_tags(conn, &files, &rule)?;
+                refresh_public_tags(conn, &changed, &rule)?;
+                queue_rescores(conn, &changed, &rule)?;
                 QueryResult::Ok(changed.len())
             })
             .map_err(DatabaseError::from)
@@ -89,7 +89,7 @@ impl Database {
         vote: Option<i64>,
     ) -> Result<(), DatabaseError> {
         let rule = self.rule.clone();
-        self.exec(move |conn| {
+        self.exec_write(move |conn| {
             conn.immediate_transaction(|conn| {
                 diesel::delete(
                     sticker_file_tag_vote::table.filter(
@@ -111,8 +111,9 @@ impl Database {
                         ))
                         .execute(conn)?;
                 }
-                let files = with_set_mates(conn, &[file.to_string()])?;
-                refresh_public_tags(conn, &files, &rule)
+                let files = [file.to_string()];
+                refresh_public_tags(conn, &files, &rule)?;
+                queue_rescores(conn, &files, &rule)
             })
             .map_err(DatabaseError::from)
         })
@@ -367,27 +368,12 @@ pub(super) fn load_closure<'a>(
     Ok(closure)
 }
 
-fn with_set_mates(conn: &mut SqliteConnection, files: &[String]) -> QueryResult<Vec<String>> {
-    if files.is_empty() {
-        return Ok(vec![]);
-    }
-    let sets: Vec<String> = sticker::table
-        .filter(sticker::sticker_file_id.eq_any(files))
-        .select(sticker::sticker_set_id)
-        .load(conn)?;
-    let mut all: Vec<String> = sticker::table
-        .filter(sticker::sticker_set_id.eq_any(sets))
-        .select(sticker::sticker_file_id)
-        .distinct()
-        .load(conn)?;
-    all.extend(files.iter().cloned());
-    all.sort_unstable();
-    all.dedup();
-    Ok(all)
+pub(super) fn queue_rescores(conn: &mut SqliteConnection, files: &[String], rule: &PublicRule) -> QueryResult<()> {
+    rule.rescore_model
+        .map_or(Ok(()), |model| super::job::queue_set_rescores(conn, files, model, super::job::Priority::Discovery))
 }
 
 pub(super) fn refresh_public_tags(conn: &mut SqliteConnection, files: &[String], rule: &PublicRule) -> QueryResult<()> {
-    tag_model::rescore(conn, files, rule)?;
     conn.batch_execute("CREATE TEMP TABLE IF NOT EXISTS public_refresh (id TEXT PRIMARY KEY)")?;
     for file in files {
         sql_query("INSERT OR IGNORE INTO public_refresh (id) VALUES (?1)")
@@ -416,6 +402,13 @@ pub(super) fn refresh_public_tags(conn: &mut SqliteConnection, files: &[String],
          DELETE FROM public_refresh;
          DELETE FROM public_desired;",
     )?;
+    #[cfg(feature = "checks")]
+    check_public_tags(conn, files, rule)?;
+    Ok(())
+}
+
+#[cfg(feature = "checks")]
+fn check_public_tags(conn: &mut SqliteConnection, files: &[String], rule: &PublicRule) -> QueryResult<()> {
     let weights = tag_model::load_weights(conn, rule)?;
     for file in files {
         let want = votes::public_direct(

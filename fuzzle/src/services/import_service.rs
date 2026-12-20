@@ -742,7 +742,7 @@ impl<E: Env> ImportService<E> {
             .map(|sticker| sticker.sticker_file_id.to_string())
             .unique()
             .collect();
-        Ok(self.database.refresh_files(files).await?)
+        self.model.rescore(files).await
     }
 
     pub(super) async fn embed_file(

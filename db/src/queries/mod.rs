@@ -23,11 +23,12 @@ use deadpool::managed::{Metrics, Pool, PoolError, RecycleError, RecycleResult};
 use diesel::ConnectionError;
 use diesel::connection::{AnsiTransactionManager, TransactionManager as _};
 use std::sync::Arc;
+use tracing::Instrument as _;
 
 pub use edge::EdgePayload;
 pub use incoming::{NewUpdate, StoredUpdate};
 pub use job::{Job, JobKind, MAX_ATTEMPTS, Priority, retry_delay};
-pub use tag_model::{HumanVote, PublicRule, TagInput, TagScorer};
+pub use tag_model::{HumanVote, PublicRule, TagInput};
 pub use tag_tables::{E621Checksums, TagSnapshot};
 pub use triage::{FeedRow, PreviewFile};
 
@@ -104,6 +105,7 @@ impl deadpool::managed::Manager for SqliteManager {
 #[derive(Clone)]
 pub struct Database {
     pool: SqlitePool,
+    write: Arc<tokio::sync::Mutex<()>>,
     rule: PublicRule,
     current_models: Arc<[&'static str]>,
 }
@@ -134,6 +136,7 @@ impl Database {
 
         let database = Self {
             pool,
+            write: Arc::default(),
             rule: PublicRule::new(public_tag_min_votes),
             current_models: current_models.into(),
         };
@@ -143,24 +146,63 @@ impl Database {
         Ok(database)
     }
 
+    pub fn pool_status(&self) -> (usize, usize, usize, usize) {
+        let status = self.pool.status();
+        (status.max_size, status.size, status.available, status.waiting)
+    }
+
     async fn exec<F, T, E>(&self, operation: F) -> Result<T, E>
     where
         F: FnOnce(&mut SqliteConnection) -> Result<T, E> + Send + 'static,
         T: Send + 'static,
         E: From<PoolError<ConnectionError>> + From<tokio::task::JoinError> + Send + 'static,
     {
-        let conn = self.pool.get().await?;
+        self.run(operation, None).await
+    }
+
+    async fn exec_write<F, T, E>(&self, operation: F) -> Result<T, E>
+    where
+        F: FnOnce(&mut SqliteConnection) -> Result<T, E> + Send + 'static,
+        T: Send + 'static,
+        E: From<PoolError<ConnectionError>> + From<tokio::task::JoinError> + Send + 'static,
+    {
+        let turn = Arc::clone(&self.write)
+            .lock_owned()
+            .instrument(tracing::info_span!("write_wait"))
+            .await;
+        self.run(operation, Some(turn)).await
+    }
+
+    async fn run<F, T, E>(&self, operation: F, turn: Option<tokio::sync::OwnedMutexGuard<()>>) -> Result<T, E>
+    where
+        F: FnOnce(&mut SqliteConnection) -> Result<T, E> + Send + 'static,
+        T: Send + 'static,
+        E: From<PoolError<ConnectionError>> + From<tokio::task::JoinError> + Send + 'static,
+    {
+        let conn = self.pool.get().instrument(tracing::info_span!("pool_get")).await?;
         let span = tracing::Span::current();
         env::blocking(move || {
             let _span = span.enter();
-            operation(&mut conn.lock().unwrap_or_else(PoisonError::into_inner))
+            let conn = &mut *conn.lock().unwrap_or_else(PoisonError::into_inner);
+            let read_only = cfg!(feature = "checks") && turn.is_none();
+            if read_only {
+                conn.batch_execute("PRAGMA query_only = ON")
+                    .expect("query_only to be set");
+            }
+            let result = operation(conn);
+            if read_only {
+                conn.batch_execute("PRAGMA query_only = OFF")
+                    .expect("query_only to be cleared");
+            }
+            drop(turn);
+            result
         })
         .await?
     }
 
     #[tracing::instrument(skip(self), err(Debug))]
     pub async fn vacuum(&self) -> Result<(), DatabaseError> {
-        self.exec(|conn| {
+        self.exec_write(|conn| {
             sql_query("VACUUM").execute(conn)?;
             Ok(())
         })
@@ -169,7 +211,7 @@ impl Database {
 
     #[tracing::instrument(skip(self), err(Debug))]
     async fn run_migrations(&self) -> Result<(), DatabaseError> {
-        self.exec(|conn| {
+        self.exec_write(|conn| {
                 conn.batch_execute(
                     "CREATE TABLE IF NOT EXISTS __diesel_schema_migrations (version VARCHAR(50) PRIMARY KEY NOT NULL, run_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP);
                      UPDATE __diesel_schema_migrations SET version = CASE version

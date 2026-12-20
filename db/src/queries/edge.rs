@@ -90,7 +90,7 @@ impl Database {
         cursor: Option<String>,
         now: NaiveDateTime,
     ) -> Result<(), DatabaseError> {
-        self.exec(move |conn| {
+        self.exec_write(move |conn| {
             match cursor {
                 Some(cursor) => diesel::update(bot_state::table)
                     .set(bot_state::edge_payload_cursor.eq(cursor))
@@ -106,7 +106,7 @@ impl Database {
 
     #[tracing::instrument(skip(self), err(Debug))]
     pub async fn restart_edge_backfills(&self) -> Result<(), DatabaseError> {
-        self.exec(|conn| {
+        self.exec_write(|conn| {
             diesel::update(bot_state::table)
                 .set((
                     bot_state::edge_payload_cursor.eq(None::<String>),

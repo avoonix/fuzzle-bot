@@ -57,7 +57,7 @@ impl Database {
 
     #[tracing::instrument(skip(self, scores), err(Debug))]
     pub async fn set_moderation_scores(&self, scores: Vec<(String, f32, f32)>) -> Result<(), DatabaseError> {
-        self.exec(move |conn| {
+        self.exec_write(move |conn| {
             conn.immediate_transaction(|conn| {
                 for (file, score, hide) in &scores {
                     diesel::update(sticker_file::table.find(file))
@@ -73,7 +73,7 @@ impl Database {
 
     #[tracing::instrument(skip(self), err(Debug))]
     pub async fn apply_hidden(&self, visible: Option<f32>, hide: Option<f32>) -> Result<(), DatabaseError> {
-        self.exec(move |conn| {
+        self.exec_write(move |conn| {
             conn.immediate_transaction(|conn| {
                 let scored = sticker_file::moderation_score
                     .ge(visible.unwrap_or(f32::INFINITY))
@@ -105,7 +105,7 @@ impl Database {
 
     #[tracing::instrument(skip(self), err(Debug))]
     pub async fn set_hidden(&self, file: String, hidden: bool) -> Result<(), DatabaseError> {
-        self.exec(move |conn| {
+        self.exec_write(move |conn| {
             Ok(diesel::update(sticker_file::table.find(file).filter(sticker_file::hidden.ne(hidden)))
                 .set(sticker_file::hidden.eq(hidden))
                 .execute(conn)

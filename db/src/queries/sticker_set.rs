@@ -36,7 +36,7 @@ impl Database {
     ) -> Result<(), DatabaseError> {
         let set_id = set_id.clone();
         let title = title.to_string();
-        self.exec(move |conn| {
+        self.exec_write(move |conn| {
             conn.immediate_transaction(|conn| {
                 Self::check_removed(&set_id, conn)?;
                 insert_into(sticker_set::table)
@@ -63,7 +63,7 @@ impl Database {
         added_by_user_id: Option<UserId>,
     ) -> Result<(), DatabaseError> {
         let set_id = set_id.clone();
-        self.exec(move |conn| {
+        self.exec_write(move |conn| {
             conn.immediate_transaction(|conn| {
                 Self::check_removed(&set_id, conn)?;
                 insert_into(sticker_set::table)
@@ -89,7 +89,7 @@ impl Database {
         telegram_pack_id: i64,
     ) -> Result<(), DatabaseError> {
         let set_id = set_id.clone();
-        self.exec(move |conn| {
+        self.exec_write(move |conn| {
             diesel::update(sticker_set::table.find(set_id))
                 .set(sticker_set::telegram_pack_id.eq(telegram_pack_id))
                 .execute(conn)?;
@@ -107,7 +107,7 @@ impl Database {
         added_by_user_id: Option<UserId>,
     ) -> Result<(), DatabaseError> {
         let set_id = set_id.clone();
-        self.exec(move |conn| {
+        self.exec_write(move |conn| {
             conn.immediate_transaction(|conn| {
                 Self::check_removed(&set_id, conn)?;
                 insert_into(sticker_set::table)
@@ -172,7 +172,7 @@ impl Database {
     #[tracing::instrument(skip(self), err(Debug))]
     pub async fn unban_set(&self, set_id: &StickerSetId) -> Result<Option<UserId>, DatabaseError> {
         let set_id = set_id.to_string();
-        self.exec(move |conn| {
+        self.exec_write(move |conn| {
             let original_adder: Option<UserId> = delete(removed_set::table.filter(removed_set::id.eq(set_id)))
                 .returning(removed_set::added_by_user_id)
                 .get_result(conn)?;
@@ -190,7 +190,7 @@ impl Database {
         at: NaiveDateTime,
     ) -> Result<(), DatabaseError> {
         let set_id = set_id.to_string();
-        self.exec(move |conn| {
+        self.exec_write(move |conn| {
             insert_into(removed_set::table)
                 .values((
                     removed_set::id.eq(set_id),
@@ -208,7 +208,7 @@ impl Database {
     #[tracing::instrument(skip(self), err(Debug))]
     pub async fn delete_sticker_set(&self, set_id: &StickerSetId) -> Result<(), DatabaseError> {
         let set_id = set_id.to_string();
-        self.exec(move |conn| {
+        self.exec_write(move |conn| {
             delete(sticker_set::table.filter(sticker_set::id.eq(set_id))).execute(conn)?;
             Ok(())
         })
@@ -429,7 +429,7 @@ impl Database {
 
     #[tracing::instrument(skip(self), err(Debug))]
     pub async fn set_discovery_offset(&self, offset: usize) -> Result<(), DatabaseError> {
-        self.exec(move |conn| {
+        self.exec_write(move |conn| {
             diesel::update(bot_state::table)
                 .set(bot_state::discovery_offset.eq(i64::try_from(offset)?))
                 .execute(conn)?;

@@ -60,6 +60,11 @@ impl Clock for TestClock {
     async fn sleep(&self, duration: Duration) {
         *self.0.lock().unwrap_or_else(PoisonError::into_inner) += duration;
     }
+    async fn sleep_until(&self, at: DateTime<Utc>) {
+        if self.now() < at {
+            std::future::pending::<()>().await;
+        }
+    }
 }
 
 impl Rng for NoRng {

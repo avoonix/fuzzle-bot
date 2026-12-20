@@ -57,7 +57,7 @@ impl Database {
         file_id: TelegramFileId,
         emoji: Option<String>,
     ) -> Result<(), DatabaseError> {
-        self.exec(move |conn| {
+        self.exec_write(move |conn| {
             update(sticker::table)
                 .filter(sticker::id.eq(sticker_id))
                 .set((sticker::telegram_file_identifier.eq(file_id), sticker::emoji.eq(emoji)))
@@ -75,7 +75,7 @@ impl Database {
         sticker_type: StickerType,
     ) -> Result<(), DatabaseError> {
         let sticker_file_id = sticker_file_id.clone();
-        self.exec(move |conn| {
+        self.exec_write(move |conn| {
             conn.immediate_transaction(|conn| {
                 Self::check_removed_sticker(&sticker_file_id, conn)?;
                 let q = insert_into(sticker_file::table)
@@ -142,7 +142,7 @@ impl Database {
         let file_id = file_id.clone();
         let set_id = set_id.to_string();
         let sticker_file_id = sticker_file_id.clone();
-        self.exec(move |conn| {
+        self.exec_write(move |conn| {
             conn.immediate_transaction(|conn| {
                 Self::check_removed_sticker(&sticker_file_id, conn)?;
                 if diesel::select(diesel::dsl::exists(banned_sticker::table.find(&sticker_id))).get_result(conn)? {
@@ -377,7 +377,7 @@ impl Database {
         locked: bool,
     ) -> Result<(), DatabaseError> {
         let file_id = file_id.to_string();
-        self.exec(move |conn| {
+        self.exec_write(move |conn| {
             let user_id = locked.then_some(user_id);
             let updated_rows = diesel::update(sticker_file::table)
                 .filter(sticker_file::id.eq(file_id))
@@ -416,7 +416,7 @@ impl Database {
     #[tracing::instrument(skip(self), err(Debug))]
     pub async fn delete_sticker(&self, sticker_id: &StickerId) -> Result<(), DatabaseError> {
         let sticker_id = sticker_id.to_string();
-        self.exec(move |conn| {
+        self.exec_write(move |conn| {
             delete(sticker::table.filter(sticker::id.eq(sticker_id))).execute(conn)?;
             Ok(())
         })
@@ -427,7 +427,7 @@ impl Database {
     pub async fn clean_up_sticker_files_without_stickers_and_without_tags(
         &self,
     ) -> Result<Vec<StickerFileId>, DatabaseError> {
-        self.exec(move |conn| {
+        self.exec_write(move |conn| {
             let current_time = chrono::Utc::now().naive_utc(); // TODO: pass time as parameter?
             Ok(delete(
                 sticker_file::table
@@ -493,7 +493,7 @@ impl Database {
         let file_id_a = file_id_a.to_string();
         let file_id_b = file_id_b.to_string();
         let method = method.to_string();
-        self.exec(move |conn| {
+        self.exec_write(move |conn| {
             let (smaller, bigger) = min_max(file_id_a, file_id_b);
             insert_into(potentially_similar_file::table)
                 .values((
@@ -553,7 +553,7 @@ impl Database {
         let duplicate_file_id = duplicate_file_id.to_string();
         let rule = self.rule.clone();
         self
-            .exec(move |conn| { Ok(
+            .exec_write(move |conn| { Ok(
                     conn.immediate_transaction(|conn| {
             let stickers_affected_merge = sql_query("INSERT INTO merged_sticker (canonical_sticker_file_id, removed_sticker_file_id, removed_sticker_id, removed_sticker_set_id, created_by_user_id)
                SELECT ?1, sticker_file_id, id, sticker_set_id, ?2 FROM sticker WHERE sticker_file_id = ?3")
@@ -632,7 +632,7 @@ impl Database {
         hide: bool,
     ) -> Result<Vec<StickerSetId>, DatabaseError> {
         let file_id = file_id.to_string();
-        self.exec(move |conn| {
+        self.exec_write(move |conn| {
             conn.immediate_transaction(|conn| {
                 let sets: Vec<StickerSetId> =
                     delete(banned_sticker::table.filter(banned_sticker::sticker_file_id.eq(&file_id)))
@@ -676,7 +676,7 @@ impl Database {
         at: chrono::NaiveDateTime,
     ) -> Result<Vec<(StickerId, StickerSetId)>, DatabaseError> {
         let file_id = file_id.to_string();
-        self.exec(move |conn| {
+        self.exec_write(move |conn| {
             conn.immediate_transaction(|conn| {
                 let stickers: Vec<(
                     StickerId,

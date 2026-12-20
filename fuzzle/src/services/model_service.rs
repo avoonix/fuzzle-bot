@@ -16,7 +16,7 @@ use crate::classifiers::worse;
 use chrono::{NaiveDate, NaiveDateTime, Timelike};
 use db::Label;
 use db::StickerFileId;
-use db::{Database, TagInput, TagScorer};
+use db::{Database, TagInput};
 use env::{Clock, Env};
 use itertools::Itertools;
 use search::inference::Inference;
@@ -73,12 +73,13 @@ pub struct ModelService<E: Env> {
     reported_users: Arc<Mutex<BTreeSet<i64>>>,
 }
 
+#[derive(Clone)]
 struct Scorer {
     edge: EdgeIndex,
     tag: Shared,
 }
 
-impl TagScorer for Scorer {
+impl Scorer {
     fn votes(&self, inputs: &[TagInput]) -> Vec<BTreeMap<String, i64>> {
         let Some(model) = self.tag.read().unwrap_or_else(PoisonError::into_inner).clone() else {
             return vec![BTreeMap::new(); inputs.len()];
@@ -190,10 +191,6 @@ impl<E: Env> ModelService<E> {
                 Err(error) => tracing::error!(%error, "the moderation model file can't be read"),
             }
         }
-        service.database.set_tag_scorer(Some(Arc::new(Scorer {
-            edge: service.edge.clone(),
-            tag: service.tag.clone(),
-        })));
         service
     }
 
@@ -549,7 +546,7 @@ impl<E: Env> ModelService<E> {
         let reweighted = self.database.set_user_trust(users).await?;
         if self.config.user_trust_weighting {
             for chunk in reweighted.chunks(RESCORE_BATCH) {
-                self.database.refresh_files(chunk.to_vec()).await?;
+                self.rescore(chunk.to_vec()).await?;
             }
         }
         Ok(())
@@ -765,7 +762,7 @@ impl<E: Env> ModelService<E> {
                 .filter(|file| !listed.contains(file)),
         );
         for chunk in files.chunks(RESCORE_BATCH) {
-            self.database.refresh_files(chunk.to_vec()).await?;
+            self.rescore(chunk.to_vec()).await?;
         }
         let (would_hide, would_publish) = self.database.model_vote_effects().await?;
         metrics::gauge!("fuzzle_tag_model_would_hide").set(would_hide as f64);
@@ -775,11 +772,33 @@ impl<E: Env> ModelService<E> {
 }
 
 impl<E: Env> ModelService<E> {
-    pub fn fresh_votes(&self, inputs: &[TagInput]) -> Vec<BTreeMap<String, i64>> {
+    fn scorer(&self) -> Scorer {
         Scorer {
             edge: self.edge.clone(),
             tag: self.tag.clone(),
         }
-        .votes(inputs)
+    }
+
+    pub fn fresh_votes(&self, inputs: &[TagInput]) -> Vec<BTreeMap<String, i64>> {
+        self.scorer().votes(inputs)
+    }
+
+    pub async fn rescore(&self, files: Vec<String>) -> Result<(), InternalError> {
+        let inputs = self.database.tag_inputs(Some(files.clone())).await?;
+        let scorer = self.scorer();
+        let mut scored: BTreeMap<String, BTreeMap<String, i64>> = env::blocking(move || {
+            let votes = scorer.votes(&inputs);
+            inputs.into_iter().map(|input| input.file).zip(votes).collect()
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!(e))?;
+        let votes = files
+            .into_iter()
+            .map(|file| {
+                let votes = scored.remove(&file).unwrap_or_default();
+                (file, votes)
+            })
+            .collect();
+        Ok(self.database.store_model_votes(votes).await?)
     }
 }

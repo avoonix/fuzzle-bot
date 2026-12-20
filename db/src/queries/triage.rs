@@ -101,7 +101,7 @@ impl Database {
 
     #[tracing::instrument(skip(self), err(Debug))]
     pub async fn confirm_ban(&self, file: String) -> Result<usize, DatabaseError> {
-        self.exec(move |conn| {
+        self.exec_write(move |conn| {
             Ok(diesel::update(banned_sticker::table.filter(banned_sticker::sticker_file_id.eq(file)))
                 .set(banned_sticker::ban_reason.eq(BanReason::Confirmed))
                 .execute(conn)?)

@@ -7,6 +7,9 @@ rust-version.workspace = true
 [lints]
 workspace = true
 
+[features]
+checks = []
+
 [dependencies]
 e621 = { path = "../e621" }
 env = { path = "../env" }
@@ -21,6 +24,6 @@ libsqlite3-sys = { version = "0.40.0", features = ["bundled"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.149"
 thiserror = { version = "2.0.18" }
-tokio = { version = "1.49.0", features = ["rt"] }
+tokio = { version = "1.49.0", features = ["rt", "sync"] }
 tracing = "0.1"
 unicode-segmentation = { version = "1.12.0" }

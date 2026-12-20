@@ -26,6 +26,18 @@ pub fn start_periodic_tasks(
 
     // TODO: make intervals and counts configurable
 
+    let pool = database_clone.clone();
+    tokio::spawn(async move {
+        loop {
+            let (max, open, free, waiting) = pool.pool_status();
+            metrics::gauge!("fuzzle_db_pool_connections", "state" => "max").set(max as f64);
+            metrics::gauge!("fuzzle_db_pool_connections", "state" => "open").set(open as f64);
+            metrics::gauge!("fuzzle_db_pool_connections", "state" => "free").set(free as f64);
+            metrics::gauge!("fuzzle_db_pool_waiting").set(waiting as f64);
+            sleep(Duration::from_secs(5)).await;
+        }
+    });
+
     let import = services_clone.import.clone();
     tokio::spawn(async move {
         loop {

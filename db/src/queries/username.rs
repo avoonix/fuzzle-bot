@@ -16,7 +16,7 @@ impl Database {
     #[tracing::instrument(skip(self), err(Debug))]
     pub async fn add_username(&self, name: &str) -> Result<(), DatabaseError> {
         let name = name.to_string();
-        self.exec(move |conn| {
+        self.exec_write(move |conn| {
             insert_into(username::table)
                 .values((username::tg_username.eq(name),))
                 .on_conflict_do_nothing()
@@ -35,8 +35,26 @@ impl Database {
         telegram_id: ChatId,
     ) -> Result<(), DatabaseError> {
         let name = name.to_string();
-        self
+        let stored = name.clone();
+        let rows: Vec<(String, Option<UsernameKind>, Option<ChatId>)> = self
             .exec(move |conn| {
+                Ok::<_, DatabaseError>(
+                    username::table
+                        .select((username::tg_username, username::kind, username::tg_id))
+                        .filter(
+                            username::tg_username
+                                .eq(&stored)
+                                .or(username::tg_id.eq(Some(telegram_id))),
+                        )
+                        .load(conn)?,
+                )
+            })
+            .await?;
+        if rows == [(name.clone(), Some(kind), Some(telegram_id))] {
+            return Ok(());
+        }
+        self
+            .exec_write(move |conn| {
                 sql_query("INSERT INTO username (tg_username, kind, tg_id) 
                             VALUES (?1, ?2, ?3)
                             ON CONFLICT (tg_username) DO UPDATE SET kind = ?2, tg_id = ?3, updated_at = datetime('now')

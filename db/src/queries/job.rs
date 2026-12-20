@@ -145,7 +145,7 @@ impl Database {
         now: NaiveDateTime,
     ) -> Result<(), DatabaseError> {
         self.assert_current_model(kind, model);
-        self.exec(move |conn| {
+        self.exec_write(move |conn| {
             sql_query(
                 "INSERT INTO job (kind, target, model, priority, user_id, telegram_pack_id, not_before, created_at, turn)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7,
@@ -248,7 +248,7 @@ impl Database {
     #[tracing::instrument(skip(self), err(Debug))]
     pub async fn finish_job(&self, job: &Job) -> Result<(), DatabaseError> {
         let (id, version) = (job.id, job.version);
-        self.exec(move |conn| {
+        self.exec_write(move |conn| {
             diesel::delete(job::table.filter(job::id.eq(id).and(job::version.eq(version)))).execute(conn)?;
             Ok(())
         })
@@ -266,7 +266,7 @@ impl Database {
     ) -> Result<(), DatabaseError> {
         self.assert_current_model(kind, model);
         let targets = serde_json::to_string(&targets)?;
-        self.exec(move |conn| {
+        self.exec_write(move |conn| {
             sql_query(
                 "INSERT OR IGNORE INTO job (kind, target, model, priority, not_before, created_at)
                  SELECT ?1, value, ?2, ?3, ?4, ?4 FROM json_each(?5)",
@@ -290,20 +290,8 @@ impl Database {
         priority: Priority,
     ) -> Result<(), DatabaseError> {
         self.assert_current_model(JobKind::RescoreSet, model);
-        let files = serde_json::to_string(&files)?;
-        self.exec(move |conn| {
-            sql_query(
-                "INSERT OR IGNORE INTO job (kind, target, model, priority, not_before, created_at)
-                 SELECT DISTINCT ?1, sticker_set_id, ?2, ?3, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP FROM sticker WHERE sticker_file_id IN (SELECT value FROM json_each(?4))",
-            )
-            .bind::<Integer, _>(JobKind::RescoreSet as i32)
-            .bind::<Text, _>(model)
-            .bind::<Integer, _>(priority as i32)
-            .bind::<Text, _>(files)
-            .execute(conn)?;
-            Ok(())
-        })
-        .await
+        self.exec_write(move |conn| Ok(queue_set_rescores(conn, &files, model, priority)?))
+            .await
     }
 
     #[tracing::instrument(skip(self, job), err(Debug))]
@@ -360,7 +348,7 @@ impl Database {
 
     #[tracing::instrument(skip(self), err(Debug))]
     pub async fn delete_job(&self, id: i64) -> Result<(), DatabaseError> {
-        self.exec(move |conn| {
+        self.exec_write(move |conn| {
             diesel::delete(job::table.find(id)).execute(conn)?;
             Ok(())
         })
@@ -369,7 +357,7 @@ impl Database {
 
     #[tracing::instrument(skip(self), err(Debug))]
     pub async fn retry_job(&self, id: i64, attempts: i64, not_before: NaiveDateTime) -> Result<(), DatabaseError> {
-        self.exec(move |conn| {
+        self.exec_write(move |conn| {
             diesel::update(job::table.find(id))
                 .set((job::attempts.eq(attempts), job::not_before.eq(not_before)))
                 .execute(conn)?;
@@ -380,7 +368,7 @@ impl Database {
 
     #[tracing::instrument(skip(self), err(Debug))]
     pub async fn queue_due_refetches(&self, now: NaiveDateTime) -> Result<usize, DatabaseError> {
-        self.exec(move |conn| {
+        self.exec_write(move |conn| {
             Ok(sql_query(
                 "INSERT INTO job (kind, target, model, priority, not_before, created_at)
                  SELECT ?1, id, '', ?2, ?3, ?3 FROM sticker_set
@@ -398,7 +386,7 @@ impl Database {
 
     #[tracing::instrument(skip(self), err(Debug))]
     pub async fn set_sticker_count(&self, set_id: String, count: i64) -> Result<(), DatabaseError> {
-        self.exec(move |conn| {
+        self.exec_write(move |conn| {
             Ok(diesel::update(sticker_set::table.find(set_id))
                 .set(sticker_set::sticker_count.eq(count))
                 .execute(conn)
@@ -409,7 +397,7 @@ impl Database {
 
     #[tracing::instrument(skip(self), err(Debug))]
     pub async fn set_fetched(&self, set_id: String, changed: bool, now: NaiveDateTime) -> Result<(), DatabaseError> {
-        self.exec(move |conn| {
+        self.exec_write(move |conn| {
             sql_query(
                 "UPDATE sticker_set SET last_fetched = ?2,
                     fetch_interval_days = CASE WHEN ?3 THEN 1 ELSE min(fetch_interval_days * 2, 30) END,
@@ -427,7 +415,7 @@ impl Database {
 
     #[tracing::instrument(skip(self), err(Debug))]
     pub async fn postpone_fetch(&self, set_id: String, now: NaiveDateTime) -> Result<(), DatabaseError> {
-        self.exec(move |conn| {
+        self.exec_write(move |conn| {
             sql_query("UPDATE sticker_set SET next_fetch_at = datetime(?2, '+' || fetch_interval_days || ' days') WHERE id = ?1")
                 .bind::<Text, _>(set_id)
                 .bind::<Timestamp, _>(now)
@@ -439,7 +427,7 @@ impl Database {
 
     #[tracing::instrument(skip(self), err(Debug))]
     pub async fn set_file_unavailable(&self, file_id: String, unavailable: bool) -> Result<(), DatabaseError> {
-        self.exec(move |conn| {
+        self.exec_write(move |conn| {
             diesel::update(sticker_file::table.find(file_id))
                 .set(sticker_file::file_unavailable.eq(unavailable))
                 .execute(conn)?;
@@ -467,7 +455,13 @@ impl Database {
         now: NaiveDateTime,
     ) -> Result<bool, DatabaseError> {
         self.assert_current_model(JobKind::Embed, model);
-        self.exec(move |conn| {
+        if let Some(waiting) = self
+            .exec(move |conn| Ok::<_, DatabaseError>(backfill_idle(conn, model, queued)?))
+            .await?
+        {
+            return Ok(waiting);
+        }
+        self.exec_write(move |conn| {
             conn.immediate_transaction(|conn| {
                 diesel::insert_or_ignore_into(backfill::table)
                     .values(backfill::model.eq(model))
@@ -524,7 +518,7 @@ impl Database {
 
     #[tracing::instrument(skip(self), err(Debug))]
     pub async fn restart_dedupe_pass(&self) -> Result<i64, DatabaseError> {
-        self.exec(|conn| {
+        self.exec_write(|conn| {
             diesel::update(bot_state::table)
                 .set((bot_state::dedupe_cursor.eq(""), bot_state::dedupe_done_at.eq(None::<NaiveDateTime>)))
                 .execute(conn)?;
@@ -544,20 +538,17 @@ impl Database {
         now: NaiveDateTime,
     ) -> Result<(), DatabaseError> {
         self.assert_current_model(JobKind::Dedupe, model);
-        self.exec(move |conn| {
+        if self
+            .exec(move |conn| Ok::<_, DatabaseError>(dedupe_room(conn, queued)?.is_none()))
+            .await?
+        {
+            return Ok(());
+        }
+        self.exec_write(move |conn| {
             conn.immediate_transaction(|conn| {
-                let Some(cursor): Option<String> = bot_state::table.select(bot_state::dedupe_cursor).first(conn)?
-                else {
+                let Some((cursor, room)) = dedupe_room(conn, queued)? else {
                     return Ok(());
                 };
-                let waiting: i64 = job::table
-                    .filter(job::kind.eq(JobKind::Dedupe as i64))
-                    .count()
-                    .get_result(conn)?;
-                let room = queued - waiting;
-                if room <= 0 {
-                    return Ok(());
-                }
                 let ids: Vec<String> = sticker_file::table
                     .filter(sticker_file::id.gt(&cursor))
                     .filter(sticker_file::sticker_type.eq(StickerType::Static))
@@ -591,7 +582,7 @@ impl Database {
 
     #[tracing::instrument(skip(self), err(Debug))]
     pub async fn delete_backfills_except(&self, models: Vec<&'static str>) -> Result<(), DatabaseError> {
-        self.exec(move |conn| {
+        self.exec_write(move |conn| {
             diesel::delete(backfill::table.filter(backfill::model.ne_all(models))).execute(conn)?;
             Ok(())
         })
@@ -600,7 +591,7 @@ impl Database {
 
     #[tracing::instrument(skip(self), err(Debug))]
     pub async fn set_banned_file_unavailable(&self, sticker_id: String) -> Result<(), DatabaseError> {
-        self.exec(move |conn| {
+        self.exec_write(move |conn| {
             diesel::update(banned_sticker::table.find(sticker_id))
                 .set(banned_sticker::file_unavailable.eq(true))
                 .execute(conn)?;
@@ -619,6 +610,59 @@ impl Database {
         })
         .await
     }
+}
+
+fn backfill_idle(conn: &mut SqliteConnection, model: &str, queued: i64) -> QueryResult<Option<bool>> {
+    let Some(done_at) = backfill::table
+        .find(model)
+        .select(backfill::done_at)
+        .first::<Option<NaiveDateTime>>(conn)
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    if done_at.is_some() {
+        return Ok(Some(false));
+    }
+    let waiting: i64 = job::table
+        .filter(job::kind.eq_any([JobKind::Embed as i64, JobKind::EmbedBanned as i64]))
+        .filter(job::model.eq(model).and(job::priority.eq(Priority::Backfill as i64)))
+        .count()
+        .get_result(conn)?;
+    Ok((queued - waiting <= 0).then_some(true))
+}
+
+fn dedupe_room(conn: &mut SqliteConnection, queued: i64) -> QueryResult<Option<(String, i64)>> {
+    let Some(cursor): Option<String> = bot_state::table.select(bot_state::dedupe_cursor).first(conn)? else {
+        return Ok(None);
+    };
+    let waiting: i64 = job::table
+        .filter(job::kind.eq(JobKind::Dedupe as i64))
+        .count()
+        .get_result(conn)?;
+    let room = queued - waiting;
+    Ok((room > 0).then_some((cursor, room)))
+}
+
+pub(super) fn queue_set_rescores(
+    conn: &mut SqliteConnection,
+    files: &[String],
+    model: &str,
+    priority: Priority,
+) -> QueryResult<()> {
+    sql_query(
+        "INSERT OR REPLACE INTO job (kind, target, model, priority, not_before, created_at)
+         SELECT DISTINCT ?1, s.sticker_set_id, ?2,
+             min(?3, coalesce((SELECT j.priority FROM job j WHERE j.kind = ?1 AND j.target = s.sticker_set_id AND j.model = ?2), ?3)),
+             CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
+         FROM sticker s WHERE s.sticker_file_id IN (SELECT value FROM json_each(?4))",
+    )
+    .bind::<Integer, _>(JobKind::RescoreSet as i32)
+    .bind::<Text, _>(model)
+    .bind::<Integer, _>(priority as i32)
+    .bind::<Text, _>(serde_json::to_string(files).unwrap_or_default())
+    .execute(conn)?;
+    Ok(())
 }
 
 #[cfg(test)]

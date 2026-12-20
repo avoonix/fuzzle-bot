@@ -21,7 +21,7 @@ pub use ids::*;
 pub use model::*;
 pub use queries::{
     Database, E621Checksums, EdgePayload, FeedRow, HumanVote, Job, JobKind, MAX_ATTEMPTS, NewUpdate, PreviewFile,
-    Priority, PublicRule, Random, StoredUpdate, TagInput, TagScorer, TagSnapshot, retry_delay,
+    Priority, PublicRule, Random, StoredUpdate, TagInput, TagSnapshot, retry_delay,
 };
 pub use schema_model::*;
 pub use sql::*;

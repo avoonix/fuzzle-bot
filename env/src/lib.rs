@@ -60,6 +60,7 @@ pub trait Transport: Send + Sync + 'static {
 pub trait Clock: Send + Sync + 'static {
     fn now(&self) -> DateTime<Utc>;
     fn sleep(&self, duration: Duration) -> impl Future<Output = ()> + Send;
+    fn sleep_until(&self, at: DateTime<Utc>) -> impl Future<Output = ()> + Send;
 }
 
 pub trait Rng: Send + Sync + 'static {
@@ -166,6 +167,9 @@ impl Clock for SystemClock {
     }
     async fn sleep(&self, duration: Duration) {
         tokio::time::sleep(duration).await;
+    }
+    async fn sleep_until(&self, at: DateTime<Utc>) {
+        tokio::time::sleep((at - Utc::now()).to_std().unwrap_or_default()).await;
     }
 }
 

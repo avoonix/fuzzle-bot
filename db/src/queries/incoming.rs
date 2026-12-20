@@ -43,7 +43,7 @@ impl Database {
         offset: i64,
         now: NaiveDateTime,
     ) -> Result<Vec<StoredUpdate>, DatabaseError> {
-        self.exec(move |conn| {
+        self.exec_write(move |conn| {
             conn.immediate_transaction(|conn| {
                 let mut replaced = vec![];
                 for update in updates {
@@ -82,23 +82,16 @@ impl Database {
 
     #[tracing::instrument(skip(self), err(Debug))]
     pub async fn pick_update(&self, running: Vec<UserId>) -> Result<Option<StoredUpdate>, DatabaseError> {
-        let earlier = diesel::alias!(incoming_update as earlier);
-        self.exec(move |conn| {
+        let senders = running.clone();
+        if self
+            .exec(move |conn| Ok::<_, DatabaseError>(next_update(conn, &senders)?.is_none()))
+            .await?
+        {
+            return Ok(None);
+        }
+        self.exec_write(move |conn| {
             conn.immediate_transaction(|conn| {
-                let update = incoming_update::table
-                    .filter(incoming_update::sender.ne_all(running))
-                    .filter(diesel::dsl::not(diesel::dsl::exists(
-                        earlier.filter(
-                            earlier
-                                .field(incoming_update::sender)
-                                .eq(incoming_update::sender)
-                                .and(earlier.field(incoming_update::id).lt(incoming_update::id)),
-                        ),
-                    )))
-                    .order_by((incoming_update::turn, incoming_update::id))
-                    .select(StoredUpdate::as_select())
-                    .first(conn)
-                    .optional()?;
+                let update = next_update(conn, &running)?;
                 if let Some(update) = &update {
                     diesel::delete(incoming_update::table.find(update.id)).execute(conn)?;
                 }
@@ -117,4 +110,22 @@ impl Database {
         })
         .await
     }
+}
+
+fn next_update(conn: &mut SqliteConnection, running: &[UserId]) -> QueryResult<Option<StoredUpdate>> {
+    let earlier = diesel::alias!(incoming_update as earlier);
+    incoming_update::table
+        .filter(incoming_update::sender.ne_all(running))
+        .filter(diesel::dsl::not(diesel::dsl::exists(
+            earlier.filter(
+                earlier
+                    .field(incoming_update::sender)
+                    .eq(incoming_update::sender)
+                    .and(earlier.field(incoming_update::id).lt(incoming_update::id)),
+            ),
+        )))
+        .order_by((incoming_update::turn, incoming_update::id))
+        .select(StoredUpdate::as_select())
+        .first(conn)
+        .optional()
 }

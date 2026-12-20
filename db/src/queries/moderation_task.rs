@@ -20,7 +20,7 @@ impl Database {
         created_by_user_id: UserId,
     ) -> Result<(), DatabaseError> {
         let details = details.clone();
-        self.exec(move |conn| {
+        self.exec_write(move |conn| {
             insert_into(moderation_task::table)
                 .values((
                     moderation_task::details.eq(details),
@@ -39,7 +39,7 @@ impl Database {
         task_id: i64,
         status: ModerationTaskStatus,
     ) -> Result<ModerationTask, DatabaseError> {
-        self.exec(move |conn| {
+        self.exec_write(move |conn| {
             Ok(update(moderation_task::table)
                 .filter(moderation_task::id.eq(task_id))
                 .set(moderation_task::completion_status.eq(status))

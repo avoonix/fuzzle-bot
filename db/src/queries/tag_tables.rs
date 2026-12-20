@@ -58,7 +58,7 @@ impl Database {
 
     #[tracing::instrument(skip(self), err(Debug))]
     pub async fn set_e621_checked(&self, checked_at: NaiveDateTime) -> Result<(), DatabaseError> {
-        self.exec(move |conn| {
+        self.exec_write(move |conn| {
             diesel::update(bot_state::table)
                 .set(bot_state::e621_checked_at.eq(checked_at))
                 .execute(conn)?;
@@ -83,7 +83,7 @@ impl Database {
         let aliases = serde_json::to_string(&tags.aliases)?;
         let implications = serde_json::to_string(&tags.implications)?;
         let rule = self.rule.clone();
-        self.exec(move |conn| {
+        self.exec_write(move |conn| {
             conn.immediate_transaction::<_, DatabaseError, _>(|conn| {
                 diesel::delete(e621_tag::table).execute(conn)?;
                 diesel::delete(e621_alias::table).execute(conn)?;
@@ -169,16 +169,23 @@ impl Database {
              WHERE EXISTS (SELECT 1 FROM json_each(user.blacklist) j JOIN tag_alias a ON a.alias = j.value);",
         )?;
         super::sticker_tagging::refresh_public_tags(conn, &renamed, rule)?;
+        super::sticker_tagging::queue_rescores(conn, &renamed, rule)?;
         Ok(())
     }
 
     /// Builds the derived tag tables if they have never been built, e.g. on the first start after the migration.
     #[tracing::instrument(skip(self), err(Debug))]
     pub async fn build_tag_tables_if_missing(&self) -> Result<bool, DatabaseError> {
+        let built = |conn: &mut SqliteConnection| {
+            diesel::select(diesel::dsl::exists(tag_closure::table.select(tag_closure::tag))).get_result::<bool>(conn)
+        };
+        if self.exec(move |conn| Ok::<_, DatabaseError>(built(conn)?)).await? {
+            return Ok(false);
+        }
         let rule = self.rule.clone();
-        self.exec(move |conn| {
+        self.exec_write(move |conn| {
             conn.immediate_transaction(|conn| {
-                if diesel::select(diesel::dsl::exists(tag_closure::table.select(tag_closure::tag))).get_result(conn)? {
+                if built(conn)? {
                     return Ok(false);
                 }
                 Self::rebuild_tag_tables(conn, &rule)?;

@@ -44,7 +44,7 @@ impl Database {
     pub async fn delete_tag(&self, tag_id: &str) -> Result<(), DatabaseError> {
         let tag_id = tag_id.to_string();
         let rule = self.rule.clone();
-        self.exec(move |conn| {
+        self.exec_write(move |conn| {
             conn.immediate_transaction(|conn| {
                 delete(tag::table.filter(tag::id.eq(tag_id)).filter(tag::source.eq(OWN_TAG))).execute(conn)?;
                 Self::rebuild_tag_tables(conn, &rule)
@@ -66,7 +66,7 @@ impl Database {
     ) -> Result<(), DatabaseError> {
         let tag_id = tag_id.to_string();
         let rule = self.rule.clone();
-        self.exec(move |conn| {
+        self.exec_write(move |conn| {
             let aliases = (!aliases.is_empty()).then(|| StringVec::from(aliases));
             let implications = (!implications.is_empty()).then(|| StringVec::from(implications));
 
