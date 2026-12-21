@@ -27,7 +27,6 @@ use super::TagKind;
 use super::pagination::QueryPage;
 use super::result_id::InlineQueryResultId;
 
-const SITE: &str = "https://fuzzle-bot.avoonix.com";
 const INLINE_QUERY_LIMIT: usize = 50;
 const THUMBNAIL_SIZE: u32 = 200;
 
@@ -397,8 +396,12 @@ pub async fn show_error<E: Env>(
 ) -> Result<(), BotError> {
     let error = error.end_user_error();
     let thumbnail_url = match error.1 {
-        crate::bot::UserErrorSeverity::Error => Url::parse(&format!("{SITE}/assets/fuzzle_error.png"))?,
-        crate::bot::UserErrorSeverity::Info => Url::parse(&format!("{SITE}/assets/fuzzle_info.png"))?,
+        crate::bot::UserErrorSeverity::Error => {
+            Url::parse(&format!("https://{}/assets/fuzzle_error.png", request_context.config.domain_name))?
+        }
+        crate::bot::UserErrorSeverity::Info => {
+            Url::parse(&format!("https://{}/assets/fuzzle_info.png", request_context.config.domain_name))?
+        }
     };
 
     let content = Markdown::escaped(&error.0);
@@ -532,7 +535,7 @@ async fn handle_sticker_contained_query<E: Env>(
                 request_context.telegram.env().rng(),
                 &set,
                 None,
-                format!("{SITE}/thumbnails/sticker-set/{}/image.png", set.id),
+                format!("https://{}/thumbnails/sticker-set/{}/image.png", request_context.config.domain_name, set.id),
             )
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -622,7 +625,10 @@ async fn handle_overlapping_sets<E: Env>(
             },
             {
                 let (smaller, bigger) = min_max(&set_id, &main_set.id);
-                format!("{SITE}/thumbnails/compare-sticker-sets/{smaller}/{bigger}/image.png")
+                format!(
+                    "https://{}/thumbnails/compare-sticker-sets/{smaller}/{bigger}/image.png",
+                    request_context.config.domain_name
+                )
             },
         )?);
     }
@@ -733,7 +739,7 @@ pub async fn handle_tag_creator<E: Env>(
     tag_id: String,
     kind: TagKind,
 ) -> Result<(), BotError> {
-    let thumbnail_url = format!("{SITE}/assets/fuzzle_happy.png");
+    let thumbnail_url = format!("https://{}/assets/fuzzle_happy.png", request_context.config.domain_name);
     let thumbnail_url = Url::parse(&thumbnail_url)?;
 
     let tag_id = create_tag_id(&tag_id);
@@ -761,7 +767,7 @@ pub async fn handle_tag_creator<E: Env>(
     let mut articles = vec![tag_creator_message];
 
     if let Some(most_similar_tag) = most_similar_tag {
-        let url = Url::parse(&format!("{SITE}/assets/fuzzle_info.png"))?;
+        let url = Url::parse(&format!("https://{}/assets/fuzzle_info.png", request_context.config.domain_name))?;
 
         let info_message = InlineQueryResultArticle::new(
             InlineQueryResultId::Other("tagcreatorinfo".to_string()).to_string(),
@@ -821,7 +827,7 @@ async fn handle_user_sets<E: Env>(
 
     let mut articles = vec![];
     for set in sets {
-        let url = format!("{SITE}/thumbnails/sticker-set/{}/image.png", set.id);
+        let url = format!("https://{}/thumbnails/sticker-set/{}/image.png", request_context.config.domain_name, set.id);
         let set_title = set.title_or_id();
 
         let sticker_in_set = request_context
@@ -854,7 +860,7 @@ async fn handle_user_sets<E: Env>(
 
     let set_title_with_fallback = set_title.clone().unwrap_or_else(|| "Stickers".to_string());
 
-    let url = Url::parse(&format!("{SITE}/assets/fuzzle_happy.png"))?;
+    let url = Url::parse(&format!("https://{}/assets/fuzzle_happy.png", request_context.config.domain_name))?;
     let content = Markdown::escaped(format!("/createset {sticker_id} {set_title_with_fallback}"));
 
     let info_message = InlineQueryResultArticle::new(
@@ -949,7 +955,7 @@ async fn get_all_sticker_sets_owned_by_a_user<E: Env>(
             request_context.telegram.env().rng(),
             &set,
             None,
-            format!("{SITE}/thumbnails/sticker-set/{}/image.png", set.id),
+            format!("https://{}/thumbnails/sticker-set/{}/image.png", request_context.config.domain_name, set.id),
         )?);
     }
 
@@ -1052,7 +1058,7 @@ async fn list_all_sets<E: Env>(
             request_context.telegram.env().rng(),
             &set,
             None,
-            format!("{SITE}/thumbnails/sticker-set/{}/image.png", set.id),
+            format!("https://{}/thumbnails/sticker-set/{}/image.png", request_context.config.domain_name, set.id),
         )?);
     }
 

@@ -851,12 +851,7 @@ pub async fn set_tag_id<E: Env>(
     }
     request_context
         .telegram
-        .send_markdown(
-            chat_id,
-            Markdown::escaped(format!(
-                "Creating the tag {}",
-                tag_creator.tag_id)),
-        )
+        .send_markdown(chat_id, Markdown::escaped(format!("Creating the tag {}", tag_creator.tag_id)))
         .reply_markup(Keyboard::tag_creator(&tag_creator))
         .await?;
     Ok(())

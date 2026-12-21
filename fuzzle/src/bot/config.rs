@@ -44,6 +44,7 @@ pub struct Config {
     pub edge_dir_path: Option<String>,
     pub external_telegram_service_base_url: Option<String>,
 
+    pub domain_name: String,
     pub http_listen_address: String,
     pub admin_http_listen_address: String,
 
@@ -125,6 +126,7 @@ impl Config {
             inference_url: optional("INFERENCE_URL")?,
             edge_dir_path: optional("EDGE_DIR_PATH")?,
             external_telegram_service_base_url: optional("EXTERNAL_TELEGRAM_SERVICE_BASE_URL")?,
+            domain_name: or("DOMAIN_NAME", "fuzzle-bot.avoonix.com".to_string())?,
             http_listen_address: required("HTTP_LISTEN_ADDRESS")?,
             admin_http_listen_address: required("ADMIN_HTTP_LISTEN_ADDRESS")?,
             admin_telegram_user_id: UserId::try_from(required::<i64>("ADMIN_TELEGRAM_USER_ID")?)
