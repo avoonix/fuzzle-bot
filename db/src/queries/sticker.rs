@@ -1,21 +1,22 @@
 use diesel::{
     delete,
-    dsl::count_star,
+    dsl::{count_star, exists, not},
     insert_into,
     prelude::*,
-    sql_types::{BigInt, Nullable, Text},
+    sql_types::{BigInt, Bool, Nullable, Text},
     update,
 };
 use itertools::Itertools;
+use std::collections::HashSet;
 use telegram::{TelegramFileId, UserId};
 
 use crate::{
     BanReason, BannedSticker, Emoji, Sticker, StickerFile, StickerFileId, StickerId, StickerIdStickerFileId,
-    StickerSet, StickerSetId, StickerType, StickerUser, min_max, sql_query,
+    StickerSet, StickerSetId, StickerType, min_max, sql, sql_query,
 };
 
 use super::DatabaseError;
-use super::sticker_tagging::{expanded_tags, tag_counts, tag_counts_query, tag_names};
+use super::sticker_tagging::{expanded_tags, tag_counts, tag_counts_query, tag_names, with_implying_tags};
 
 use super::Database;
 
@@ -25,11 +26,6 @@ define_sql_function! {
     /// Represents the `max` aggregate function for text, which doesn't make any sense, but diesel would complain otherwise
     #[aggregate]
     fn max(expr: diesel::sql_types::Text) -> diesel::sql_types::Text;
-}
-
-define_sql_function! {
-    /// Represents the `random()` function
-    fn random() -> diesel::sql_types::Integer;
 }
 
 impl Database {
@@ -55,12 +51,15 @@ impl Database {
         &self,
         sticker_id: StickerId,
         file_id: TelegramFileId,
-        emoji: Option<String>,
+        emoji: Option<Emoji>,
     ) -> Result<(), DatabaseError> {
         self.exec_write(move |conn| {
             update(sticker::table)
                 .filter(sticker::id.eq(sticker_id))
-                .set((sticker::telegram_file_identifier.eq(file_id), sticker::emoji.eq(emoji)))
+                .set((
+                    sticker::telegram_file_identifier.eq(file_id),
+                    sticker::emoji.eq(emoji.map(|e| e.to_string_without_variant())),
+                ))
                 .execute(conn)?;
             Ok(())
         })
@@ -166,6 +165,26 @@ impl Database {
     }
 
     #[tracing::instrument(skip(self), err(Debug))]
+    pub async fn files_tagged_with_any(
+        &self,
+        files: Vec<StickerFileId>,
+        tags: Vec<String>,
+    ) -> Result<HashSet<StickerFileId>, DatabaseError> {
+        self.exec(move |conn| {
+            let tags = with_implying_tags(conn, tags)?;
+            Ok(sticker_file_tag::table
+                .filter(sticker_file_tag::sticker_file_id.eq_any(files.iter().map(ToString::to_string)))
+                .filter(sticker_file_tag::tag.eq_any(tags))
+                .select(sticker_file_tag::sticker_file_id)
+                .distinct()
+                .load::<StickerFileId>(conn)?
+                .into_iter()
+                .collect())
+        })
+        .await
+    }
+
+    #[tracing::instrument(skip(self), err(Debug))]
     pub async fn get_all_stickers_in_set(&self, set_id: &StickerSetId) -> Result<Vec<Sticker>, DatabaseError> {
         let set_id = set_id.to_string();
         self.exec(move |conn| {
@@ -241,14 +260,27 @@ impl Database {
     #[tracing::instrument(skip(self), err(Debug))]
     pub async fn get_random_sticker_to_tag(&self) -> Result<Option<Sticker>, DatabaseError> {
         self.exec(move |conn| {
-            Ok(sticker::table
-                .filter(
-                    sticker::sticker_file_id.ne_all(sticker_file_tag::table.select(sticker_file_tag::sticker_file_id)),
-                )
-                .select(Sticker::as_select())
-                .order(random())
-                .first(conn)
-                .optional()?)
+            let start: Option<i64> = sticker::table
+                .select(sql::<Nullable<BigInt>>("abs(random()) % (max(rowid) + 1)"))
+                .first(conn)?;
+            let mut first_from = |from: i64| {
+                sticker::table
+                    .filter(not(exists(
+                        sticker_file_tag::table.filter(sticker_file_tag::sticker_file_id.eq(sticker::sticker_file_id)),
+                    )))
+                    .filter(sql::<Bool>("sticker.rowid >= ").bind::<BigInt, _>(from))
+                    .order(sql::<BigInt>("sticker.rowid"))
+                    .select(Sticker::as_select())
+                    .first(conn)
+                    .optional()
+            };
+            let Some(start) = start else {
+                return Ok(None);
+            };
+            Ok(match first_from(start)? {
+                Some(sticker) => Some(sticker),
+                None => first_from(0)?,
+            })
         })
         .await
     }
@@ -426,9 +458,9 @@ impl Database {
     #[tracing::instrument(skip(self), err(Debug))]
     pub async fn clean_up_sticker_files_without_stickers_and_without_tags(
         &self,
+        current_time: chrono::NaiveDateTime,
     ) -> Result<Vec<StickerFileId>, DatabaseError> {
         self.exec_write(move |conn| {
-            let current_time = chrono::Utc::now().naive_utc(); // TODO: pass time as parameter?
             Ok(delete(
                 sticker_file::table
                     .filter(sticker_file::id.ne_all(sticker::table.select(sticker::sticker_file_id)))
@@ -445,20 +477,16 @@ impl Database {
     // select * from sticker_file where id not in (select sticker_file_id from sticker) and id not in (select sticker_file_id from sticker_file_tag) and created_at < '2024-10-22 05:47:51';
 
     #[tracing::instrument(skip(self), err(Debug))]
-    pub async fn get_sticker_user(
-        &self,
-        sticker_id: &StickerId,
-        user_id: UserId,
-    ) -> Result<Option<StickerUser>, DatabaseError> {
+    pub async fn is_favorite(&self, sticker_id: &StickerId, user_id: UserId) -> Result<bool, DatabaseError> {
         let sticker_id = sticker_id.to_string();
         self.exec(move |conn| {
-            // TODO: sort by favorites (when favoriting is implemented)
             Ok(sticker_user::table
                 .filter(sticker_user::user_id.eq(user_id))
                 .filter(sticker_user::sticker_id.eq(sticker_id))
-                .select(StickerUser::as_select())
+                .select(sticker_user::is_favorite)
                 .first(conn)
-                .optional()?)
+                .optional()?
+                .unwrap_or_default())
         })
         .await
     }

@@ -24,8 +24,6 @@ pub fn start_periodic_tasks(
     let config_clone = config;
     let services_clone = services;
 
-    // TODO: make intervals and counts configurable
-
     let pool = database_clone.clone();
     tokio::spawn(async move {
         loop {
@@ -180,7 +178,7 @@ pub fn start_periodic_tasks(
         loop {
             sleep(Duration::from_secs(10)).await;
             let result = database
-                .clean_up_sticker_files_without_stickers_and_without_tags()
+                .clean_up_sticker_files_without_stickers_and_without_tags(chrono::Utc::now().naive_utc())
                 .instrument(tracing::info_span!("periodic_sticker_file_cleanup"))
                 .await;
             report_periodic_task_error(result.map_err(InternalError::from));

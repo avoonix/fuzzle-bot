@@ -29,6 +29,8 @@ jobs:
           platforms: linux/arm64
           push: true
           tags: ghcr.io/avoonix/fuzzle-bot:latest-aarch64
+          cache-from: type=gha,scope=aarch64
+          cache-to: type=gha,scope=aarch64,mode=max
   docker_amd64:
     runs-on: ubuntu-latest
     permissions:
@@ -53,12 +55,22 @@ jobs:
           platforms: linux/amd64
           push: true
           tags: ghcr.io/avoonix/fuzzle-bot:latest
+          cache-from: type=gha,scope=amd64
+          cache-to: type=gha,scope=amd64,mode=max
   clippy:
-    needs: [docker_aarch64, docker_amd64]
     runs-on: ubuntu-24.04-arm
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+      - name: Cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: clippy-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: clippy-
       - name: Install toolchain
         run: |
           if ! command -v rustup; then

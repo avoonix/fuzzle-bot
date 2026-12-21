@@ -299,13 +299,13 @@ impl Keyboard {
         ]]);
         if let Some(ref channel) = state.linked_channel {
             markup = markup.append_row(vec![InlineKeyboardButton::callback(
-                format!("Remove linked channel {}", channel.0), // TODO: get username from db
+                format!("Remove linked channel {}", channel.0),
                 CallbackData::RemoveLinkedChannel,
             )]);
         }
         if let Some(ref user) = state.linked_user {
             markup = markup.append_row(vec![InlineKeyboardButton::callback(
-                format!("Remove linked user {}", user), // TODO: get username from db
+                format!("Remove linked user {}", user),
                 CallbackData::RemoveLinkedUser,
             )]);
         } else {
@@ -421,7 +421,7 @@ impl Keyboard {
                 InlineQueryData::continuous_tag_mode(vec![], SetOperation::Tag).to_string(),
             )],
             vec![InlineKeyboardButton::switch_inline_query_current_chat(
-                "Select tag (untag)", // TODO: better text
+                "Select tag to remove",
                 InlineQueryData::continuous_tag_mode(vec![], SetOperation::Untag).to_string(),
             )],
         ];
@@ -445,7 +445,6 @@ impl Keyboard {
 
     #[must_use]
     pub fn make_set_keyboard(set_name: StickerSetId) -> InlineKeyboardMarkup {
-        // TODO: maybe check which tags exist across all stickers in the set
         // and show those (with a remove button)
         let keyboard: Vec<Vec<InlineKeyboardButton>> = vec![vec![
             InlineKeyboardButton::switch_inline_query_current_chat(
@@ -552,7 +551,7 @@ impl Keyboard {
         for change in changes {
             markup = markup.append_row(vec![InlineKeyboardButton::switch_inline_query_current_chat(
                 format!("{}", change.sticker_set_id),
-                InlineQueryData::set_stickers_by_date(change.sticker_id), // TODO: change placeholder
+                InlineQueryData::set_stickers_by_date(change.sticker_id),
             )]);
         }
 
@@ -573,7 +572,7 @@ impl Keyboard {
                     |username| format!("@{username}"),
                 );
                 InlineKeyboardButton::switch_inline_query_current_chat(
-                    format!("{username} ({} Sets)", stat.set_count), // TODO: some users are known - display those names?
+                    format!("{username} ({} Sets)", stat.set_count),
                     InlineQueryData::SetsByUserId { user_id: stat.user_id },
                 )
             }));
@@ -616,13 +615,6 @@ impl Keyboard {
             [order],
             [InlineKeyboardButton::callback("Blacklist", CallbackData::Blacklist)],
         ])
-    }
-
-    pub fn ui(domain_name: String) -> Result<InlineKeyboardMarkup, InternalError> {
-        Ok(InlineKeyboardMarkup::new([[InlineKeyboardButton::login(
-            "Open",
-            Url::parse(&format!("https://{domain_name}/login"))?,
-        )]]))
     }
 
     pub fn user_stats(user_id: UserId) -> Result<InlineKeyboardMarkup, InternalError> {
@@ -767,7 +759,7 @@ impl Keyboard {
             if let Some(sticker_pack_owner_user_id) = sticker_pack_owner_user_id {
                 vec![
                     vec![InlineKeyboardButton::switch_inline_query_current_chat(
-                        format!("{} sets owned by this user", set_count), // TODO: some users are known - display those names?
+                        format!("{} sets owned by this user", set_count),
                         InlineQueryData::SetsByUserId { user_id: sticker_pack_owner_user_id },
                     )],
                     open_owner_button,

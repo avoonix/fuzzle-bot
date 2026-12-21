@@ -33,8 +33,6 @@ rand = { version = "0.10" }
 regex = { version = "1.12.2" }
 tikv-jemallocator = { version = "0.7", features = ["profiling"] }
 thiserror = { version = "2.0.18" }
-hex = { version = "0.4.3" }
-ring = { version = "0.17.14" }
 dedupe = { path = "../dedupe" }
 env = { path = "../env" }
 bytes = "1"

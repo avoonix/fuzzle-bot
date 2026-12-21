@@ -36,7 +36,7 @@ pub struct Config {
     pub db_pool_size: usize,
     pub update_workers: usize,
 
-    pub bot_display_name: String, // TODO: use this instead of hardcoding
+    pub bot_display_name: String,
     pub greeting_sticker_id: Option<StickerId>,
     pub default_blacklist: Vec<String>,
 
@@ -44,7 +44,6 @@ pub struct Config {
     pub edge_dir_path: Option<String>,
     pub external_telegram_service_base_url: Option<String>,
 
-    pub domain_name: String,
     pub http_listen_address: String,
     pub admin_http_listen_address: String,
 
@@ -117,7 +116,7 @@ impl Config {
             greeting_sticker_id: Some(or("GREETING_STICKER_ID", StickerId::new("AgADbRIAAhZaEFI"))?),
             default_blacklist: optional::<String>("DEFAULT_BLACKLIST")?.map_or_else(
                 || {
-                    ["meta_sticker", "gore", "scat", "irrelevant_content"]
+                    ["meta_sticker", "gore", "scat", "irrelevant_content", "young"]
                         .map(String::from)
                         .to_vec()
                 },
@@ -126,7 +125,6 @@ impl Config {
             inference_url: optional("INFERENCE_URL")?,
             edge_dir_path: optional("EDGE_DIR_PATH")?,
             external_telegram_service_base_url: optional("EXTERNAL_TELEGRAM_SERVICE_BASE_URL")?,
-            domain_name: required("DOMAIN_NAME")?,
             http_listen_address: required("HTTP_LISTEN_ADDRESS")?,
             admin_http_listen_address: required("ADMIN_HTTP_LISTEN_ADDRESS")?,
             admin_telegram_user_id: UserId::try_from(required::<i64>("ADMIN_TELEGRAM_USER_ID")?)

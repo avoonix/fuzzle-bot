@@ -1,8 +1,18 @@
 use serde::{Deserialize, Serialize};
 use unicode_segmentation::UnicodeSegmentation;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Hash, diesel::deserialize::FromSqlRow)]
 pub struct Emoji(String);
+
+impl<DB> diesel::deserialize::FromSql<diesel::sql_types::Text, DB> for Emoji
+where
+    DB: diesel::backend::Backend,
+    String: diesel::deserialize::FromSql<diesel::sql_types::Text, DB>,
+{
+    fn from_sql(bytes: <DB as diesel::backend::Backend>::RawValue<'_>) -> diesel::deserialize::Result<Self> {
+        String::from_sql(bytes).map(Self::new_from_string_single)
+    }
+}
 
 impl Emoji {
     pub fn new_from_string_single(emoji: impl Into<String>) -> Self {

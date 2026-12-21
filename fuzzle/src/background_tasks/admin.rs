@@ -17,8 +17,9 @@ pub async fn send_daily_report<E: Env>(
     admin_id: UserId,
 ) -> Result<(), InternalError> {
     let counts = database.get_stats().await?;
-    let stats = database.get_admin_stats().await?;
-    let taggings = database.get_user_tagging_stats_24_hours().await?;
+    let now = bot.env().clock().now().naive_utc();
+    let stats = database.get_admin_stats(now).await?;
+    let taggings = database.get_user_tagging_stats_24_hours(now).await?;
 
     bot.send_markdown(admin_id.private_chat(), Text::daily_report(counts, stats, taggings.clone()))
         .reply_markup(Keyboard::daily_report(taggings)?)
@@ -58,7 +59,7 @@ pub async fn get_moderation_task_data(
             linked_channel,
             linked_user,
             category,
-            example_sticker_id: _, // TODO: use this
+            example_sticker_id: _,
             aliases,
             implications,
         } => {

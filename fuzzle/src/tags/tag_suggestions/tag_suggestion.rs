@@ -1,6 +1,3 @@
-use std::collections::HashMap;
-
-use crate::background_tasks::TagManagerService;
 use itertools::Itertools;
 
 #[derive(Debug, Clone)]
@@ -30,22 +27,5 @@ impl ScoredTagSuggestion {
             })
             .sorted_by(|a, b| b.score.total_cmp(&a.score))
             .collect_vec()
-    }
-
-    #[must_use]
-    pub fn add_implications(suggestions: Vec<Self>, tag_manager: TagManagerService) -> Vec<Self> {
-        let mut map: HashMap<_, _> = suggestions.clone().into_iter().map(|s| (s.tag, s.score)).collect();
-        for suggestion in suggestions {
-            let Some(implications) = tag_manager.get_implications(&suggestion.tag) else {
-                continue;
-            };
-            let implication_max_score = suggestion.score * 0.9;
-            for implication in implications {
-                map.entry(implication)
-                    .and_modify(|s| *s = s.max(implication_max_score))
-                    .or_insert(implication_max_score);
-            }
-        }
-        map.into_iter().map(|(tag, score)| Self { score, tag }).collect_vec()
     }
 }

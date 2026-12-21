@@ -405,7 +405,7 @@ fn parse_remove_set_data(input: &str) -> IResult<&str, CallbackData> {
     let (input, _) = tag("b")(input)?;
     let (input, task_id) = i64(input)?;
     let (input, banned) = alt((map(tag("b"), |_| true), map(tag("u"), |_| false))).parse(input)?;
-    let (input, set_name) = tag_literal(input)?; // TODO: add separate set_name parser
+    let (input, set_name) = tag_literal(input)?;
     Ok((
         input,
         CallbackData::ChangeSetBannedStatus {

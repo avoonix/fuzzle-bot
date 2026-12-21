@@ -264,6 +264,15 @@ impl Database {
     }
 }
 
+pub(super) fn with_implying_tags(conn: &mut SqliteConnection, mut tags: Vec<String>) -> QueryResult<Vec<String>> {
+    let implying: Vec<String> = tag_closure::table
+        .filter(tag_closure::implied.eq_any(&tags))
+        .select(tag_closure::tag)
+        .load(conn)?;
+    tags.extend(implying);
+    Ok(tags)
+}
+
 macro_rules! expanded_tags {
     ($filter:expr) => {
         concat!(

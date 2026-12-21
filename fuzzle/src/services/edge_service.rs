@@ -163,8 +163,12 @@ impl<E: Env> EdgeService<E> {
         offset: usize,
     ) -> StickerQuery {
         StickerQuery {
-            tags: tags.iter().map(|tag| self.implied_by(tag)).collect(),
-            blacklist: blacklist.iter().flat_map(|tag| self.implied_by(tag)).unique().collect(),
+            tags: tags.iter().map(|tag| self.tag_manager.implied_by(tag)).collect(),
+            blacklist: blacklist
+                .iter()
+                .flat_map(|tag| self.tag_manager.implied_by(tag))
+                .unique()
+                .collect(),
             emojis,
             order: search::Order::Newest,
             like: None,
@@ -176,15 +180,6 @@ impl<E: Env> EdgeService<E> {
     async fn search(&self, query: StickerQuery) -> Result<Vec<Sticker>, InternalError> {
         let files = self.edge.run(vec![], move |edge| edge.search(&query)).await?;
         Ok(self.database.get_first_stickers(files).await?)
-    }
-
-    fn implied_by(&self, tag: &str) -> Vec<String> {
-        self.tag_manager
-            .get_inverse_implications(tag)
-            .unwrap_or_default()
-            .into_iter()
-            .chain([tag.to_owned()])
-            .collect()
     }
 
     pub async fn step(&self) -> Result<bool, InternalError> {

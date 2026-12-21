@@ -10,7 +10,6 @@ use db::{Emoji, parse_first_emoji};
 pub fn sticker_id_literal(input: &str) -> IResult<&str, &str> {
     let (input, result) = recognize(many1(alt((alphanumeric1, tag("-"), tag("_"))))).parse(input)?;
     if result.len() >= 10 {
-        // valid ids seem to have length 12-16; TODO: if you are sure there are no stickers with length < 12, set that as minimum
         success(result).parse(input)
     } else {
         fail().parse(input)

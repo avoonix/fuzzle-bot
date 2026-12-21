@@ -5,7 +5,6 @@ pub enum DatabaseError {
     #[error("unique constraint violated")]
     UniqueConstraintViolated(String),
 
-    // TODO: these errors are not really database errors, rather application-level errors -> pollutes error log unnecessarily because it is expected that users submit banned stickers and they will simply be informed
     #[error("trying to insert removed set")]
     TryingToInsertRemovedSet,
     #[error("trying to insert removed sticker")]

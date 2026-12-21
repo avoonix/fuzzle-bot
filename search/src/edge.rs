@@ -139,6 +139,7 @@ const R_RANGE: u64 = 1 << 53;
 const SCROLL_PAGE: usize = 10_000;
 
 impl Edge {
+    #[tracing::instrument(err(Debug))]
     pub fn open(dir: &Path) -> Result<Self, EdgeError> {
         let created = !dir.join(Collection::Stickers.name()).exists();
         let keyword = || PayloadSchemaParams::Keyword(KeywordIndexParamsBuilder::new().build());
@@ -183,6 +184,7 @@ impl Edge {
         }
     }
 
+    #[tracing::instrument(skip_all, fields(file_id = %sticker.file_id), err(Debug))]
     pub fn write_sticker(&self, sticker: &StickerPayload) -> Result<(), EdgeError> {
         let id = point_id(Collection::Stickers, &sticker.file_id);
         let payload = json!({
@@ -215,6 +217,7 @@ impl Edge {
         upsert(&self.stickers, id, HashMap::new(), payload)
     }
 
+    #[tracing::instrument(skip(self), err(Debug))]
     pub fn delete(&self, collection: Collection, name: &str) -> Result<(), EdgeError> {
         let _writes = self.writes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         self.shard(collection)
@@ -224,6 +227,7 @@ impl Edge {
         Ok(())
     }
 
+    #[tracing::instrument(skip(self, vectors), err(Debug))]
     pub fn write_vectors(
         &self,
         collection: Collection,
@@ -250,10 +254,12 @@ impl Edge {
         Ok(())
     }
 
+    #[tracing::instrument(skip(self), err(Debug))]
     pub fn exists_by_name(&self, collection: Collection, name: &str) -> Result<bool, EdgeError> {
         self.exists(collection, point_id(collection, name))
     }
 
+    #[tracing::instrument(skip(self, model), fields(model = model.id), err(Debug))]
     pub fn has_vector(&self, collection: Collection, name: &str, model: &EmbeddingModel) -> Result<bool, EdgeError> {
         let filter = Filter {
             must: Some(vec![has_id(point_id(collection, name)), has_vector(model.id)]),
@@ -265,6 +271,7 @@ impl Edge {
             == 1)
     }
 
+    #[tracing::instrument(skip(self, model), fields(model = model.map(|m| m.id)), err(Debug))]
     pub fn names(&self, collection: Collection, model: Option<&EmbeddingModel>) -> Result<HashSet<String>, EdgeError> {
         let field = collection.name_field();
         let filter = model.map(|model| Filter::new_must(has_vector(model.id)));
@@ -291,6 +298,7 @@ impl Edge {
         }
     }
 
+    #[tracing::instrument(skip(self, model, names), fields(model = model.id, names = names.len()), err(Debug))]
     pub fn vectors(
         &self,
         collection: Collection,
@@ -319,6 +327,7 @@ impl Edge {
     }
 
     /// the names nearest to the vector with their similarity, best first
+    #[tracing::instrument(skip(self, model, vector), fields(model = model.id), err(Debug))]
     pub fn nearest_to(
         &self,
         collection: Collection,
@@ -341,6 +350,7 @@ impl Edge {
             .collect())
     }
 
+    #[tracing::instrument(skip(self), err(Debug))]
     pub fn sticker_payloads(&self) -> Result<Vec<StickerPayload>, EdgeError> {
         let mut payloads = vec![];
         let mut offset = None;
@@ -387,6 +397,7 @@ impl Edge {
         self.similar_ready.store(ready, Ordering::Relaxed);
     }
 
+    #[tracing::instrument(skip(self), err(Debug))]
     pub fn refresh_similar_ready(&self) -> Result<(), EdgeError> {
         let with_vector = self.stickers.count(CountRequest {
             filter: Some(Filter::new_must(has_vector(SIMILARITY.id))),
@@ -398,6 +409,7 @@ impl Edge {
         Ok(())
     }
 
+    #[tracing::instrument(skip_all, err(Debug))]
     pub fn search(&self, query: &StickerQuery) -> Result<Vec<String>, EdgeError> {
         let start = Instant::now();
         let mut filter = Filter::new();
@@ -539,6 +551,7 @@ impl Edge {
         Ok(file_ids(points))
     }
 
+    #[tracing::instrument(skip(self), err(Debug))]
     pub fn counts(&self, collection: Collection) -> Result<CollectionCounts, EdgeError> {
         let shard = self.shard(collection);
         let names: Vec<String> = shard.config().vectors.keys().cloned().collect();
@@ -558,6 +571,7 @@ impl Edge {
         })
     }
 
+    #[tracing::instrument(skip(self), err(Debug))]
     pub fn optimize(&self) -> Result<(), EdgeError> {
         let mut result = Ok(());
         for collection in Collection::ALL {
@@ -615,7 +629,8 @@ impl EdgeIndex {
         let Some(edge) = self.0.clone() else {
             return Ok(unconfigured);
         };
-        env::blocking(move || f(&edge))
+        let span = tracing::Span::current();
+        env::blocking(move || span.in_scope(|| f(&edge)))
             .await
             .map_err(|e| EdgeError(e.to_string()))?
     }

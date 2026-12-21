@@ -8,7 +8,8 @@ use crate::{
     services::Services,
 };
 
-use db::Database;
+use db::{Database, DatabaseError, Sticker, StickerFileId};
+use std::collections::HashSet;
 
 pub struct AppState {
     pub config: Arc<Config>,
@@ -16,6 +17,22 @@ pub struct AppState {
     pub tag_manager: TagManagerService,
     pub lift_service: LiftService,
     pub services: Services<env::RealEnv>,
+}
+
+impl AppState {
+    pub async fn blacklisted_files(&self, files: Vec<StickerFileId>) -> Result<HashSet<StickerFileId>, DatabaseError> {
+        self.database
+            .files_tagged_with_any(files, self.config.default_blacklist.clone())
+            .await
+    }
+
+    pub async fn without_blacklisted(&self, mut stickers: Vec<Sticker>) -> Result<Vec<Sticker>, DatabaseError> {
+        let hidden = self
+            .blacklisted_files(stickers.iter().map(|s| s.sticker_file_id.clone()).collect())
+            .await?;
+        stickers.retain(|s| !hidden.contains(&s.sticker_file_id));
+        Ok(stickers)
+    }
 }
 
 pub const MINUTE: u32 = 60;

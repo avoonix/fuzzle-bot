@@ -233,7 +233,6 @@ async fn get_banned_sticker_thumbnail(
     data: Data<AppState>,
 ) -> Result<impl Responder, BotError> {
     let sticker_id = sticker_id.into_inner();
-    // TODO: deduplicate from other public service
     let sticker = data
         .database
         .get_banned_sticker_by_sticker_id(&sticker_id)

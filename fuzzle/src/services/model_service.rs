@@ -228,7 +228,7 @@ impl<E: Env> ModelService<E> {
         Ok(())
     }
 
-    fn set_moderation(&self, model: ModerationModel) {
+    pub fn set_moderation(&self, model: ModerationModel) {
         for (name, value) in [
             ("auc", model.meta.auc),
             ("precision", model.meta.precision),
@@ -236,6 +236,14 @@ impl<E: Env> ModelService<E> {
             ("hide_precision", model.meta.hide_precision),
         ] {
             metrics::gauge!("fuzzle_moderation_model", "metric" => name).set(value.unwrap_or(f64::NAN));
+        }
+        for (name, logit) in [
+            ("ban", model.meta.ban),
+            ("visible", model.meta.visible),
+            ("hide", model.meta.hide),
+        ] {
+            metrics::gauge!("fuzzle_moderation_threshold", "threshold" => name)
+                .set(logit.map_or(f64::NAN, |l| f64::from(classifier::sigmoid(l))));
         }
         *self.moderation.write().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(model));
     }
@@ -413,6 +421,10 @@ impl<E: Env> ModelService<E> {
                 .iter()
                 .filter(|file| moderation::is_held_out(file.sets, config.held_out_set_share))
                 .collect_vec();
+            for (name, label) in [("bad", Label::Bad), ("good", Label::Good), ("hide", Label::Hide)] {
+                metrics::gauge!("fuzzle_moderation_held_out_files", "label" => name)
+                    .set(held_out.iter().filter(|file| file.label == label).count() as f64);
+            }
             let targets = ModerationTargets {
                 ban_precision: config.ban_precision,
                 visible_recall: config.visible_ban_recall,

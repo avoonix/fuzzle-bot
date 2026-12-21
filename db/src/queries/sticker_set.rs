@@ -158,8 +158,8 @@ impl Database {
                 .filter(
                     sticker_set::id.eq_any(
                         sticker::table
-                                .filter(sticker::id.eq(sticker_id)) // TODO: extract common subqueries to functions returning boxed queries
-                                .select(sticker::sticker_set_id),
+                            .filter(sticker::id.eq(sticker_id))
+                            .select(sticker::sticker_set_id),
                     ),
                 )
                 .select(StickerSet::as_select())
@@ -216,11 +216,22 @@ impl Database {
     }
 
     #[tracing::instrument(skip(self), err(Debug))]
-    pub async fn get_latest_stickers(&self, limit: i64, before: NaiveDateTime) -> Result<Vec<Sticker>, DatabaseError> {
+    pub async fn get_latest_stickers(
+        &self,
+        limit: i64,
+        before: NaiveDateTime,
+        hidden_tags: Vec<String>,
+    ) -> Result<Vec<Sticker>, DatabaseError> {
         self.exec(move |conn| {
+            let hidden_tags = super::sticker_tagging::with_implying_tags(conn, hidden_tags)?;
             Ok(sticker::table
                 .select(Sticker::as_select())
                 .filter(sticker::created_at.lt(before))
+                .filter(diesel::dsl::not(diesel::dsl::exists(
+                    sticker_file_tag::table
+                        .filter(sticker_file_tag::sticker_file_id.eq(sticker::sticker_file_id))
+                        .filter(sticker_file_tag::tag.eq_any(hidden_tags)),
+                )))
                 .order_by(sticker::created_at.desc())
                 .limit(limit)
                 .load(conn)?)
@@ -287,6 +298,17 @@ impl Database {
                 .order_by(sticker_set::created_at.desc())
                 .limit(limit)
                 .offset(offset)
+                .load(conn)?)
+        })
+        .await
+    }
+
+    #[tracing::instrument(skip(self), err(Debug))]
+    pub async fn get_sticker_sets_by_ids(&self, ids: Vec<StickerSetId>) -> Result<Vec<StickerSet>, DatabaseError> {
+        self.exec(move |conn| {
+            Ok(sticker_set::table
+                .select(StickerSet::as_select())
+                .filter(sticker_set::id.eq_any(ids.iter().map(ToString::to_string)))
                 .load(conn)?)
         })
         .await

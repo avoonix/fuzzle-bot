@@ -35,7 +35,6 @@ pub struct InlineKeyboardButton {
 pub enum InlineKeyboardButtonKind {
     CallbackData(String),
     Url(String),
-    LoginUrl(LoginUrl),
     SwitchInlineQuery(String),
     SwitchInlineQueryCurrentChat(String),
 }
@@ -44,11 +43,6 @@ pub enum InlineKeyboardButtonKind {
 #[serde(rename_all = "snake_case")]
 pub enum ButtonStyle {
     Primary,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LoginUrl {
-    pub url: String,
 }
 
 impl InlineKeyboardButton {
@@ -62,10 +56,6 @@ impl InlineKeyboardButton {
 
     pub fn url(text: impl Into<String>, url: impl Into<String>) -> Self {
         Self::new(text, InlineKeyboardButtonKind::Url(url.into()))
-    }
-
-    pub fn login(text: impl Into<String>, url: impl Into<String>) -> Self {
-        Self::new(text, InlineKeyboardButtonKind::LoginUrl(LoginUrl { url: url.into() }))
     }
 
     pub fn switch_inline_query(text: impl Into<String>, query: impl Into<String>) -> Self {

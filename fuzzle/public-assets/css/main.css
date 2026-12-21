@@ -67,7 +67,6 @@ a {
 .sticker-container {
     width: 100%;
     max-width: 1000px;
-    /* TODO: also support smaller devices */
     margin: auto;
     margin-top: 16px;
     display: flex;

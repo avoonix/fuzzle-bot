@@ -234,6 +234,29 @@ impl Database {
     }
 
     #[tracing::instrument(skip(self), err(Debug))]
+    pub async fn doubted_per_set(
+        &self,
+        visible: f32,
+        set_id: Option<String>,
+    ) -> Result<Vec<(String, i64)>, DatabaseError> {
+        self.exec(move |conn| {
+            let mut query = sticker::table
+                .inner_join(sticker_file::table)
+                .filter(sticker_file::moderation_score.ge(visible))
+                .filter(sticker_file::allowed_at.is_null())
+                .filter(sticker_file::hide_marked_at.is_null())
+                .group_by(sticker::sticker_set_id)
+                .select((sticker::sticker_set_id, diesel::dsl::count_star()))
+                .into_boxed();
+            if let Some(set_id) = set_id {
+                query = query.filter(sticker::sticker_set_id.eq(set_id));
+            }
+            Ok(query.load(conn)?)
+        })
+        .await
+    }
+
+    #[tracing::instrument(skip(self), err(Debug))]
     pub async fn scored_and_allowed_for_set_id(&self, set_id: String) -> Result<(i64, bool), DatabaseError> {
         self.exec(move |conn| {
             let stickers = || {

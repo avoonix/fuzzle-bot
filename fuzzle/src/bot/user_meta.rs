@@ -65,6 +65,5 @@ pub async fn get_or_create_user(user_id: UserId, config: Arc<Config>, database: 
         }
     };
 
-    // TODO: check if user is banned?
     Ok(user)
 }

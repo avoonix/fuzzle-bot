@@ -6,7 +6,6 @@ pub enum FileKind {
     Image,
     Tgs,
     Unknown,
-    // TODO: parse other file types (video, tgs)
 }
 
 impl From<&str> for FileKind {

@@ -442,7 +442,6 @@ impl<E: Env> ImportService<E> {
         let set = match self.telegram.get_sticker_set(&job.target).await {
             Ok(set) => set,
             Err(e) if e.is_sticker_set_invalid() => {
-                // TODO: due to case sensitivity, this might not actually delete the set
                 self.database.delete_sticker_set(&set_id).await?;
                 return Ok(());
             }
@@ -500,7 +499,6 @@ impl<E: Env> ImportService<E> {
             .await?
             .is_some_and(|set| set.telegram_pack_id.is_none())
         {
-            // TODO: also periodically check if the owner is still the same (one user could delete a pack and another could create a new one with the same name)
             let numeric_set_id = match job.telegram_pack_id {
                 Some(id) => Some(id),
                 None => self
@@ -541,15 +539,11 @@ impl<E: Env> ImportService<E> {
             let Some(s) = set.stickers.iter().find(|s| s.file_unique_id == *saved.id) else {
                 continue;
             };
-            let emoji = s
-                .emoji
-                .as_ref()
-                .map(|e| Emoji::new_from_string_single(e).to_string_without_variant());
+            let emoji = s.emoji.as_ref().map(Emoji::new_from_string_single);
             if emoji != saved.emoji {
                 changed = true;
             }
             if s.file_id != saved.telegram_file_identifier || emoji != saved.emoji {
-                // TODO: might be updated too frequently
                 self.database
                     .update_sticker(saved.id.clone(), s.file_id.clone(), emoji)
                     .await?;
@@ -642,7 +636,6 @@ impl<E: Env> ImportService<E> {
         sticker: telegram::Sticker,
         added_by_user_id: UserId,
     ) -> Result<(), BotError> {
-        // TODO: should be internal error
         let set_id = sticker.set_name.clone().ok_or(UserError::StickerNotPartOfSet)?.into();
         let sticker_id = StickerId::from(&sticker.file_unique_id);
 
@@ -656,7 +649,7 @@ impl<E: Env> ImportService<E> {
         }
 
         if self.database.is_sticker_set_banned(&set_id).await? {
-            return Err(UserError::StickerSetBanned.into()); // TODO: handle this even further up?
+            return Err(UserError::StickerSetBanned.into());
         }
 
         // sticker is not in database; ensure that the set exists before inserting the sticker
@@ -666,7 +659,7 @@ impl<E: Env> ImportService<E> {
         tracing::info!("sticker not in database");
 
         if self.database.is_sticker_banned(&sticker_id).await? {
-            return Err(UserError::StickerBanned.into()); // TODO: handle this even further up?
+            return Err(UserError::StickerBanned.into());
         }
 
         let file_id = match self.save_sticker(&sticker, &set_id).await {
@@ -775,7 +768,11 @@ impl<E: Env> ImportService<E> {
             tracing::warn!(%file_id, "file unavailable, waiting for a new file id from the next refetch");
             return Ok(self.database.set_file_unavailable(file_id.to_string(), true).await?);
         };
-        let turn = self.inference_turn.lock().await;
+        let turn = self
+            .inference_turn
+            .lock()
+            .instrument(tracing::info_span!("wait_inference_turn"))
+            .await;
 
         if !self
             .edge
@@ -789,8 +786,12 @@ impl<E: Env> ImportService<E> {
             self.edge.write_points(vec![file_id.to_string()]).await?;
         }
         let vector = self.inference.image(model, buf.into()).await?;
-        let _after = self.after_turn.lock().await;
         drop(turn);
+        let _after = self
+            .after_turn
+            .lock()
+            .instrument(tracing::info_span!("wait_after_turn"))
+            .await;
         let score = (model.id == embedding_models::SIGLIP2_SO400M.id)
             .then(|| self.model.moderation_score(&vector))
             .flatten();
@@ -855,7 +856,11 @@ impl<E: Env> ImportService<E> {
             tracing::warn!(sticker_id = target, "banned sticker's file unavailable");
             return Ok(self.database.set_banned_file_unavailable(target.to_owned()).await?);
         };
-        let _turn = self.inference_turn.lock().await;
+        let _turn = self
+            .inference_turn
+            .lock()
+            .instrument(tracing::info_span!("wait_inference_turn"))
+            .await;
         if self.has_banned_vector(name.clone(), model).await? {
             return Ok(());
         }
@@ -932,7 +937,11 @@ impl<E: Env> ImportService<E> {
         job: &Job,
         model: &'static EmbeddingModel,
     ) -> Result<(), InternalError> {
-        let _turn = self.inference_turn.lock().await;
+        let _turn = self
+            .inference_turn
+            .lock()
+            .instrument(tracing::info_span!("wait_inference_turn"))
+            .await;
         let batch = std::iter::once(job.target.clone())
             .chain(others.iter().map(|(_, name)| name.clone()))
             .collect_vec();
@@ -987,8 +996,20 @@ impl<E: Env> ImportService<E> {
             .await?
             .unwrap_or(0)
             .max(banned + live);
-        let rule = if banned as f64 > size as f64 * self.config.set_ban_share {
+        let over_share = |count: i64| count as f64 > size as f64 * self.config.set_ban_share;
+        let doubted = match self.model.moderation_thresholds().1 {
+            Some(visible) => self
+                .database
+                .doubted_per_set(visible, Some(sticker_set_id.to_string()))
+                .await?
+                .first()
+                .map_or(0, |(_, count)| *count),
+            None => 0,
+        };
+        let rule = if over_share(banned) {
             "half"
+        } else if over_share(banned + doubted) {
+            "half_hidden"
         } else {
             let (scored_live, allowed) = self
                 .database
@@ -1128,7 +1149,13 @@ impl<E: Env> ImportService<E> {
         }
         let today = self.now().date().and_time(chrono::NaiveTime::MIN);
         metrics::gauge!("fuzzle_moderation_bans_today").set(self.database.classifier_bans_since(today).await? as f64);
-        Ok(self.database.apply_hidden(visible, hide).await?)
+        self.database.apply_hidden(visible, hide).await?;
+        if let Some(visible) = visible {
+            for (set_id, _) in self.database.doubted_per_set(visible, None).await? {
+                self.possibly_auto_ban_set(&StickerSetId::from(set_id)).await?;
+            }
+        }
+        Ok(())
     }
 
     pub async fn unban_sticker(&self, sticker_id: &StickerId) -> Result<(), InternalError> {

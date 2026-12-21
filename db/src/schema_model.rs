@@ -3,7 +3,7 @@ use std::fmt::Debug;
 
 use telegram::{ChatId, TelegramFileId, UserId};
 
-use crate::{BanReason, Category, StickerFileId, StickerId, StickerSetId};
+use crate::{BanReason, Category, Emoji, StickerFileId, StickerId, StickerSetId};
 
 use super::{DialogState, ModerationTaskDetails, ModerationTaskStatus, StickerType, StringVec, UserSettings, schema};
 
@@ -72,19 +72,8 @@ pub struct Sticker {
     pub sticker_set_id: StickerSetId,
     pub telegram_file_identifier: TelegramFileId,
     pub sticker_file_id: StickerFileId,
-    pub emoji: Option<String>, // TODO: custom `Emoji` type?
+    pub emoji: Option<Emoji>,
     pub created_at: chrono::NaiveDateTime,
-}
-
-#[derive(Queryable, Selectable, Debug, Clone)]
-#[diesel(table_name = schema::sticker_user)]
-#[diesel(check_for_backend(diesel::sqlite::Sqlite))]
-#[diesel(primary_key(sticker_id, user_id))]
-pub struct StickerUser {
-    pub sticker_id: StickerId,
-    pub user_id: UserId,
-    pub is_favorite: bool,
-    pub last_used: chrono::NaiveDateTime,
 }
 
 #[derive(Queryable, Selectable, Debug, Clone)]

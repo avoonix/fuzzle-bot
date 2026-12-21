@@ -19,9 +19,9 @@ use crate::tags::suggest_tags;
 use crate::text::{Markdown, Text};
 use crate::util::create_tag_id;
 use db::Category;
+use db::StickerId;
 use db::{BanReason, ContinuousTag, Priority};
 use db::{DialogState, TagCreator};
-use db::{Emoji, StickerId};
 
 use tracing::Instrument;
 
@@ -233,8 +233,6 @@ pub async fn callback_handler<E: Env>(q: CallbackQuery, request_context: Request
 
             create_tag(&state, &request_context).await?;
 
-            // TODO: notify admin (async here)
-
             request_context
                 .telegram
                 .answer_callback_query(&q.id)
@@ -270,8 +268,7 @@ pub async fn callback_handler<E: Env>(q: CallbackQuery, request_context: Request
                 Some(user_id),
             )
             .await?;
-            _ = request_context.telegram.answer_callback_query(&q.id).await; // TODO: should i just ignore the error?
-            Ok(())
+            answer_callback_query(request_context, q, None, None, None).await
         }
         CallbackData::RemoveAlias(alias) => {
             let mut state = request_context.tag_creator()?;
@@ -486,8 +483,7 @@ pub async fn callback_handler<E: Env>(q: CallbackQuery, request_context: Request
         CallbackData::ExitDialog => {
             exit_mode(request_context.clone(), true).await?;
 
-            _ = request_context.telegram.answer_callback_query(&q.id).await; // TODO: should i just ignore the error?
-            Ok(())
+            answer_callback_query(request_context, q, None, None, None).await
         }
         CallbackData::FeatureOverview => {
             request_context
@@ -499,8 +495,7 @@ pub async fn callback_handler<E: Env>(q: CallbackQuery, request_context: Request
                 .reply_markup(Keyboard::embedding())
                 .await?;
 
-            _ = request_context.telegram.answer_callback_query(&q.id).await?; // TODO: should i just ignore the error?
-            Ok(())
+            answer_callback_query(request_context, q, None, None, None).await
         }
         CallbackData::DownloadSticker { sticker_id } => download_sticker(sticker_id, q, request_context).await,
         CallbackData::OwnerPage { sticker_id } => owner_page(sticker_id, q, request_context).await,
@@ -580,8 +575,10 @@ pub async fn callback_handler<E: Env>(q: CallbackQuery, request_context: Request
             }
             request_context.telegram.answer_callback_query(&q.id).await?;
 
-            let user_stats = request_context.database.get_user_stats(user_id).await?;
-            // TODO: allow each user to view their own stats
+            let user_stats = request_context
+                .database
+                .get_user_stats(user_id, request_context.telegram.env().clock().now().naive_utc())
+                .await?;
 
             request_context
                 .telegram
@@ -606,45 +603,19 @@ pub async fn callback_handler<E: Env>(q: CallbackQuery, request_context: Request
             )
             .await
         }
-        CallbackData::RemoveLinkedUser => {
-            let mut state = request_context.tag_creator()?;
-            state.linked_user = None;
-            request_context
-                .database
-                .update_dialog_state(request_context.user.id, &DialogState::TagCreator(state.clone()))
-                .await?;
-            answer_callback_query(request_context, q, None, Some(Keyboard::tag_creator(&state)), None).await
-        }
+        CallbackData::RemoveLinkedUser => edit_tag_creator(request_context, q, |state| state.linked_user = None).await,
         CallbackData::LinkSelf => {
-            let mut state = request_context.tag_creator()?;
             if q.from.username.is_none() {
                 return Err(UserError::UserWithoutUsername.into());
             }
-            state.linked_user = Some(request_context.user.id);
-            request_context
-                .database
-                .update_dialog_state(request_context.user.id, &DialogState::TagCreator(state.clone()))
-                .await?;
-            answer_callback_query(request_context, q, None, Some(Keyboard::tag_creator(&state)), None).await
+            let user = request_context.user.id;
+            edit_tag_creator(request_context, q, |state| state.linked_user = Some(user)).await
         }
         CallbackData::RemoveLinkedChannel => {
-            // TODO: method tag_creator_state() that returns Result<TagCreator, UserError>?
-            let mut state = request_context.tag_creator()?;
-            state.linked_channel = None; // TODO: this is the same as above, just one line changed
-            request_context
-                .database
-                .update_dialog_state(request_context.user.id, &DialogState::TagCreator(state.clone()))
-                .await?;
-            answer_callback_query(request_context, q, None, Some(Keyboard::tag_creator(&state)), None).await
+            edit_tag_creator(request_context, q, |state| state.linked_channel = None).await
         }
         CallbackData::SetCategory(category) => {
-            let mut state = request_context.tag_creator()?;
-            state.category = category; // TODO: this is the same as above, just one line changed
-            request_context
-                .database
-                .update_dialog_state(request_context.user.id, &DialogState::TagCreator(state.clone()))
-                .await?;
-            answer_callback_query(request_context, q, None, Some(Keyboard::tag_creator(&state)), None).await
+            edit_tag_creator(request_context, q, |state| state.category = category).await
         }
         CallbackData::TagListAction { moderation_task_id, action } => {
             tag_list_action(moderation_task_id, action, q, request_context).await
@@ -838,11 +809,10 @@ async fn toggle_recommend_sticker<E: Env>(
         )
         .await?;
 
-    let sticker_user = request_context
+    let is_favorited = request_context
         .database
-        .get_sticker_user(&sticker_id, request_context.user.id)
+        .is_favorite(&sticker_id, request_context.user.id)
         .await?;
-    let is_favorited = sticker_user.is_some_and(|su| su.is_favorite); // TODO: duplicated code
 
     answer_callback_query(
         request_context.clone(),
@@ -915,17 +885,16 @@ pub async fn sticker_explore_keyboard<E: Env>(
         .await?
         .ok_or_else(|| not_found(format!("sticker {sticker_id}")))?;
     let set_count = request_context.database.get_sets_containing_file(&file.id).await?.len();
-    let sticker_user = request_context
+    let is_favorited = request_context
         .database
-        .get_sticker_user(sticker_id, request_context.user.id)
+        .is_favorite(sticker_id, request_context.user.id)
         .await?;
-    let is_favorited = sticker_user.is_some_and(|su| su.is_favorite);
     Ok(Keyboard::sticker_explore_page(
         sticker_id,
         set_count,
         file.created_at,
         is_favorited,
-        sticker.emoji.map(Emoji::new_from_string_single),
+        sticker.emoji,
         request_context.telegram.env().clock().now().naive_utc(),
     ))
 }
@@ -1087,10 +1056,23 @@ async fn answer_callback_query<E: Env>(
     }
 }
 
+async fn edit_tag_creator<E: Env>(
+    request_context: RequestContext<E>,
+    q: CallbackQuery,
+    edit: impl FnOnce(&mut TagCreator),
+) -> Result<(), BotError> {
+    let mut state = request_context.tag_creator()?;
+    edit(&mut state);
+    request_context
+        .database
+        .update_dialog_state(request_context.user.id, &DialogState::TagCreator(state.clone()))
+        .await?;
+    answer_callback_query(request_context, q, None, Some(Keyboard::tag_creator(&state)), None).await
+}
+
 const EXAMPLES_REQUIRED: usize = 2;
 
 async fn create_tag<E: Env>(state: &TagCreator, request_context: &RequestContext<E>) -> Result<(), BotError> {
-    // TODO: check if valid
     if state.example_sticker_id.len() < EXAMPLES_REQUIRED {
         return Err(UserError::ValidationError(format!(
             "You have to provide at least {EXAMPLES_REQUIRED} example stickers, just send them here"

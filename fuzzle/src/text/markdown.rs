@@ -19,7 +19,6 @@ impl Markdown {
     where
         T: Into<String>,
     {
-        // TODO: should error if the message is above 4096 characters long (telegram message limit)
         Self(content.into())
     }
 

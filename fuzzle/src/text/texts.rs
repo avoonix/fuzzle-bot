@@ -51,7 +51,6 @@ Current Order: {order}
     }
 
     #[must_use]
-    /// TODO: remove after testing
     pub fn switch_pm_text(random: u64) -> String {
         match random % 3 {
             0 => "Beep :3",
@@ -101,7 +100,6 @@ Current Order: {order}
 
     #[must_use]
     pub fn general_user_stats(stats: AggregatedUserStats) -> Markdown {
-        // TODO: add aggregate stats (eg total number of unique users)
         Markdown::new(format!("👥 *User Stats*\n\nUnique sticker owners: {}", stats.unique_sticker_owners))
     }
 
@@ -302,16 +300,8 @@ Taggings per set \\(24 hours\\):
 
     #[must_use]
     pub fn get_continuous_tag_mode_text(add_tags: &[String], remove_tags: &[String]) -> Markdown {
-        let add_tags = if !add_tags.is_empty() {
-            add_tags.iter().map(|tag| format!("`{}`", escape(tag))).join(", ")
-        } else {
-            "none".to_string()
-        }; // TODO: better join with ` and `
-        let remove_tags = if !remove_tags.is_empty() {
-            remove_tags.iter().map(|tag| format!("`{}`", escape(tag))).join(", ")
-        } else {
-            "none".to_string()
-        }; // TODO: better join with ` and `
+        let add_tags = tag_list(add_tags);
+        let remove_tags = tag_list(remove_tags);
         Markdown::new(format!(
             "You are in Continuous Tag Mode\\.
 Tags that will be added:
@@ -324,28 +314,14 @@ Send stickers to apply these changes to them\\."
 
     #[must_use]
     pub fn untagged_set(set_name: &StickerSetId, tags: &[String], count: usize) -> Markdown {
-        let tags = tags.iter().map(|t| escape(t)).join(", ");
         let set = format_set_as_markdown_link(set_name, set_name);
-        Markdown::new(format!("Removed {tags} from set {set} \\({count} taggings changed\\)"))
+        Markdown::new(format!("Removed {} from set {set} \\({count} taggings changed\\)", tag_list(tags)))
     }
 
     #[must_use]
     pub fn tagged_set(set_name: &StickerSetId, tags: &[String], count: usize) -> Markdown {
         let set = format_set_as_markdown_link(set_name, set_name);
-        let tags = tags
-            .iter()
-            .with_position()
-            .map(|(position, tag)| {
-                let tag = format!("\"{}\"", escape(tag));
-                match position {
-                    itertools::Position { is_first: true, is_last: true } => format!("tag {tag}"),
-                    itertools::Position { is_first: true, is_last: false } => format!("tags {tag}"),
-                    itertools::Position { is_first: false, is_last: false } => tag,
-                    itertools::Position { is_first: false, is_last: true } => format!("and {tag}"),
-                }
-            })
-            .join(", ");
-        Markdown::new(format!("Added {tags} for set {set} \\({count} taggings changed\\)"))
+        Markdown::new(format!("Added {} to set {set} \\({count} taggings changed\\)", tag_list(tags)))
     }
 
     #[must_use]
@@ -373,5 +349,14 @@ fn db_tag_text(tag: Option<Tag>, now: NaiveDateTime) -> String {
         tag.category.to_human_name(),
         escape(&format_relative_time(tag.created_at, now)),
         escape(&now.format("%Y-%m-%d %H:%M:%S").to_string())
-    ) // TODO: more values
+    )
+}
+
+fn tag_list(tags: &[String]) -> String {
+    let tags = tags.iter().map(|tag| format!("`{}`", escape(tag))).collect_vec();
+    match tags.split_last() {
+        None => "none".to_owned(),
+        Some((last, [])) => last.clone(),
+        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+    }
 }

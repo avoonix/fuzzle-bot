@@ -54,13 +54,17 @@ impl TagManagerService {
     }
 
     #[must_use]
-    pub fn get_inverse_implications(&self, tag: &str) -> Option<Vec<String>> {
+    pub fn implied_by(&self, tag: &str) -> Vec<String> {
         self.snapshot
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .implied_by
             .get(tag)
             .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .chain([tag.to_owned()])
+            .collect()
     }
 
     #[must_use]

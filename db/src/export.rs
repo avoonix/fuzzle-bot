@@ -38,8 +38,6 @@ pub async fn export_database<F: Future<Output = ()>>(
     database: Database,
     mut progress: impl FnMut(&'static str) -> F,
 ) -> Result<ExportedData, DatabaseError> {
-    // TODO: flag to include or exlude user data (eg who added the tag)
-
     progress("reading sets").await;
     info!("Querying sets->stickers");
     let contains = database.export_set_contains_sticker_relationship().await?;

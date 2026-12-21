@@ -275,7 +275,10 @@ async fn handle_shared_chat<E: Env>(
         return Err(UserError::ChannelWithoutUsername.into());
     };
     state.linked_channel = Some(shared_chat.chat_id);
-    // TODO: ensure username is saved in database
+    request_context
+        .database
+        .add_username_details(username, db::UsernameKind::Channel, shared_chat.chat_id)
+        .await?;
     let state = state;
     request_context
         .database
@@ -284,11 +287,7 @@ async fn handle_shared_chat<E: Env>(
 
     request_context
         .telegram
-        .send_markdown(
-            msg.chat.id,
-            // TODO: better message
-            Markdown::escaped(format!("https://t.me/{}", username)),
-        )
+        .send_markdown(msg.chat.id, Markdown::escaped(format!("Linked channel https://t.me/{username}")))
         .disable_link_preview()
         .reply_markup(Keyboard::tag_creator(&state))
         .await?;
@@ -304,10 +303,13 @@ async fn handle_shared_users<E: Env>(
     let mut state = request_context.tag_creator()?;
     let user = shared_chat.users.first().ok_or_else(|| not_found("shared user"))?;
     let Some(ref username) = user.username else {
-        return Err(UserError::ChannelWithoutUsername.into());
+        return Err(UserError::UserWithoutUsername.into());
     };
     state.linked_user = Some(user.user_id);
-    // TODO: ensure username is saved in database
+    request_context
+        .database
+        .add_username_details(username, db::UsernameKind::User, user.user_id.private_chat())
+        .await?;
     let state = state;
     request_context
         .database
@@ -316,11 +318,7 @@ async fn handle_shared_users<E: Env>(
 
     request_context
         .telegram
-        .send_markdown(
-            msg.chat.id,
-            // TODO: better message
-            Markdown::escaped(format!("https://t.me/{}", username)),
-        )
+        .send_markdown(msg.chat.id, Markdown::escaped(format!("Linked user https://t.me/{username}")))
         .disable_link_preview()
         .reply_markup(Keyboard::tag_creator(&state))
         .await?;
@@ -364,14 +362,11 @@ async fn handle_sticker_message<E: Env>(
     request_context: RequestContext<E>,
     msg: Message,
 ) -> Result<(), BotError> {
-    // TODO: tell the user how many tags exist for the set/sticker already
     request_context
         .services
         .import
         .import_individual_sticker_and_queue_set(sticker.clone(), request_context.user_id())
         .await?;
-    // TODO: notify user that the set can't be added
-    // TODO: make return value indicate if the set is new or not -> message admin + tell user that set is new
 
     let sticker_id = StickerId::from(&sticker.file_unique_id);
     match request_context.dialog_state() {
@@ -402,11 +397,10 @@ async fn handle_sticker_message<E: Env>(
                 .get_sticker_by_id(&sticker_id)
                 .await?
                 .ok_or_else(|| not_found(format!("sticker {sticker_id}")))?;
-            let sticker_user = request_context
+            let is_favorited = request_context
                 .database
-                .get_sticker_user(&sticker.id, request_context.user.id)
+                .is_favorite(&sticker.id, request_context.user.id)
                 .await?;
-            let is_favorited = sticker_user.is_some_and(|su| su.is_favorite); // TODO: duplicated code
 
             request_context
                 .telegram
@@ -441,7 +435,7 @@ async fn handle_sticker_message<E: Env>(
 
             request_context
                 .telegram
-                .send_markdown(msg.chat.id, Markdown::escaped("UwU")) // TODO: change message
+                .send_markdown(msg.chat.id, Markdown::escaped("Use this sticker as an example for the new tag?"))
                 .reply_markup(Keyboard::tag_creator_sticker(&tag_creator, &sticker))
                 .allow_sending_without_reply(true)
                 .reply_to_message_id(msg.message_id)
@@ -456,7 +450,6 @@ async fn handle_sticker_message<E: Env>(
 
 #[tracing::instrument(skip(request_context, msg, sticker), fields(sticker_id = sticker.file_unique_id))]
 async fn handle_sticker_1<E: Env>(
-    // TODO: rename
     msg: Message,
     sticker: &Sticker,
     request_context: RequestContext<E>,

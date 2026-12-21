@@ -149,5 +149,3 @@ pub async fn determine_canonical_sticker_and_merge(
         .await?;
     Ok(())
 }
-
-// TODO: when creating stickers: check if sticker hash is in merged stickers; if it is, change the hash (and check again in loop)

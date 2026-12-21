@@ -58,8 +58,7 @@ impl Database {
     }
 
     #[tracing::instrument(skip(self), err(Debug))]
-    pub async fn get_admin_stats(&self) -> Result<AdminStats, DatabaseError> {
-        let now = chrono::Utc::now().naive_utc(); // TODO: pass time as parameter?
+    pub async fn get_admin_stats(&self, now: chrono::NaiveDateTime) -> Result<AdminStats, DatabaseError> {
         self.exec(move |conn| {
             let number_of_sets_fetched_in_24_hours: i64 = sticker_set::table
                 .select(count_star())
@@ -80,8 +79,10 @@ impl Database {
     }
 
     #[tracing::instrument(skip(self), err(Debug))]
-    pub async fn get_user_tagging_stats_24_hours(&self) -> Result<HashMap<Option<UserId>, UserStats>, DatabaseError> {
-        let now = chrono::Utc::now().naive_utc(); // TODO: pass time as parameter?
+    pub async fn get_user_tagging_stats_24_hours(
+        &self,
+        now: chrono::NaiveDateTime,
+    ) -> Result<HashMap<Option<UserId>, UserStats>, DatabaseError> {
         self.exec(move |conn| {
             let added_result: Vec<(Option<UserId>, i64)> = sticker_file_tag_vote::table
                 .group_by(sticker_file_tag_vote::user_id)
@@ -210,8 +211,11 @@ impl Database {
     }
 
     #[tracing::instrument(skip(self), err(Debug))]
-    pub async fn get_user_stats(&self, user_id: UserId) -> Result<FullUserStats, DatabaseError> {
-        let now = chrono::Utc::now().naive_utc();
+    pub async fn get_user_stats(
+        &self,
+        user_id: UserId,
+        now: chrono::NaiveDateTime,
+    ) -> Result<FullUserStats, DatabaseError> {
         let time_24_hours_ago = now - chrono::Duration::hours(24);
 
         let added_result = self.get_added_tag_counts_sum(user_id, None).await?;

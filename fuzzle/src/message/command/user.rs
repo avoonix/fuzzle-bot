@@ -184,7 +184,7 @@ impl RegularCommand {
                     .reply_to_message_id(msg.message_id)
                     .allow_sending_without_reply(true)
                     .await?;
-            } // TODO: this kind of reply markup can be used to have users check the correctness of tags
+            }
         }
 
         Ok(())
@@ -219,7 +219,6 @@ async fn sticker_recommender_mode<E: Env>(msg: Message, request_context: Request
         )
         .reply_markup(KeyboardMarkup::new(
             vec![
-                // TODO: move to keyboard struct
                 vec![KeyboardButton::new("/stickerrecommendermode")],
                 vec![KeyboardButton::new("/random"), KeyboardButton::new("/autosuggest")],
                 vec![KeyboardButton::new("/cancel")],
@@ -297,11 +296,10 @@ pub async fn send_sticker_with_tag_input<E: Env>(
                 tagging_keyboard(&request_context, &sticker.id, request_context.is_continuous_tag_state()).await?
             }
             DialogState::StickerRecommender { positive_sticker_id, negative_sticker_id } => {
-                let sticker_user = request_context
+                let is_favorited = request_context
                     .database
-                    .get_sticker_user(&sticker.id, request_context.user.id)
+                    .is_favorite(&sticker.id, request_context.user.id)
                     .await?;
-                let is_favorited = sticker_user.is_some_and(|su| su.is_favorite);
 
                 Keyboard::recommender(&sticker.id, &positive_sticker_id, &negative_sticker_id, is_favorited)
             }

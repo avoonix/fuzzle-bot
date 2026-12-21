@@ -16,17 +16,12 @@ use maud::{DOCTYPE, Markup, PreEscaped, html};
 use search::Like;
 use serde::Deserialize;
 
-use super::OptionalAuthenticatedUser;
+const PAGE_SIZE: i64 = 300;
 
 #[get("/")]
-pub async fn index(
-    req: HttpRequest,
-    data: Data<AppState>,
-
-    OptionalAuthenticatedUser { auth_data: _ }: OptionalAuthenticatedUser,
-) -> Result<Markup, BotError> {
+pub async fn index(req: HttpRequest, data: Data<AppState>) -> Result<Markup, BotError> {
     let host = format!("{}", req.uri());
-    let title = "fuzzle bot";
+    let title = &data.config.bot_display_name;
     let desc = "Hi there";
     let lang = "en";
     let stats = data.database.get_stats().await?;
@@ -36,7 +31,7 @@ pub async fn index(
     let content = html! {
         div class="main-page" {
             h1 {
-                "FuzzleBot"
+                (data.config.bot_display_name)
             }
             p {
                 "Furry Telegram Sticker Collector"
@@ -167,7 +162,7 @@ pub fn sticker_set_list_item(set_id: &StickerSetId) -> Markup {
                                     (set_id)
                                 }
                                 small {
-                                    "Sticker Set" // TODO: number of stickers
+                                    "Sticker Set"
                                 }
                             }
                         }
@@ -188,7 +183,9 @@ async fn sticker_set(
         .ok_or_else(|| crate::bot::not_found(format!("sticker set {set_id}")))?;
     set.last_fetched
         .ok_or_else(|| crate::bot::not_found(format!("fetched sticker set {set_id}")))?;
-    let stickers = data.database.get_all_stickers_in_set(&set_id).await?;
+    let stickers = data
+        .without_blacklisted(data.database.get_all_stickers_in_set(&set_id).await?)
+        .await?;
     let overlapping_sets = data
         .database
         .get_overlapping_sets(&set_id)
@@ -203,7 +200,7 @@ async fn sticker_set(
     let tags = data.database.get_all_sticker_set_tag_counts(&set_id).await?;
 
     let host = format!("{}", req.uri());
-    let title = "fuzzle bot";
+    let title = &data.config.bot_display_name;
     let desc = "Hi there";
     let lang = "en";
     let set_title = set.title_or_id();
@@ -297,7 +294,12 @@ async fn sticker_page(
         .get_sticker_file_by_sticker_id(&sticker_id)
         .await?
         .ok_or_else(|| crate::bot::not_found(format!("file of sticker {sticker_id}")))?;
-    let set_stickers = data.database.get_all_stickers_in_set(&set.id).await?;
+    if !data.blacklisted_files(vec![file.id.clone()]).await?.is_empty() {
+        return Err(crate::bot::not_found(format!("sticker {sticker_id}")).into());
+    }
+    let set_stickers = data
+        .without_blacklisted(data.database.get_all_stickers_in_set(&set.id).await?)
+        .await?;
     let tags = data.database.get_sticker_tags_by_file_id(&file.id).await?;
     let sticker_type = match file.sticker_type {
         db::StickerType::Animated => "yes (vector/tgs)",
@@ -324,10 +326,10 @@ async fn sticker_page(
             .find_like(like, vec![], blacklist, vec![], 20, 0)
             .await?
     };
-    let emoji = sticker.emoji.clone().map(Emoji::new_from_string_single);
+    let emoji = sticker.emoji.clone();
 
     let host = format!("{}", req.uri());
-    let title = "fuzzle bot";
+    let title = &data.config.bot_display_name;
     let desc = "Hi there";
     let lang = "en";
     let set_title = set.title_or_id();
@@ -464,7 +466,6 @@ fn head(title: &str, desc: &str, url: &str) -> Markup {
             link rel="stylesheet" href="/assets/css/normalize.css";
             link rel="stylesheet" href="/assets/css/main.css";
             meta name="theme-color" content="#fafafa";
-            meta name="robots" content="noindex"; // TODO: remove
             meta name="rating" content="adult";
         }
     }
@@ -541,12 +542,11 @@ mod strings {
 #[get("/tag/{tagId}")]
 async fn tag_page(tag_id: Path<String>, data: Data<AppState>, req: HttpRequest) -> Result<impl Responder, BotError> {
     let tag_id = tag_id.into_inner();
-    // TODO: show the tag type
     let stickers = data
         .services
         .edge
-        .find_stickers(vec![tag_id.clone()], vec![], vec![], 100, 0, Order::LatestFirst)
-        .await?; // TODO: use default blacklist
+        .find_stickers(vec![tag_id.clone()], data.config.default_blacklist.clone(), vec![], 100, 0, Order::LatestFirst)
+        .await?;
     let emojis = data
         .lift_service
         .suggest_emojis_for_tag(tag_id.clone())?
@@ -555,7 +555,7 @@ async fn tag_page(tag_id: Path<String>, data: Data<AppState>, req: HttpRequest) 
         .collect_vec();
 
     let host = format!("{}", req.uri());
-    let title = "fuzzle bot";
+    let title = &data.config.bot_display_name;
     let desc = "Hi there";
     let lang = "en";
 
@@ -597,7 +597,14 @@ async fn emoji_page(emoji: Path<String>, data: Data<AppState>, req: HttpRequest)
     let stickers = data
         .services
         .edge
-        .find_stickers(vec![], vec![], vec![emoji.to_string_without_variant()], 100, 0, Order::LatestFirst)
+        .find_stickers(
+            vec![],
+            data.config.default_blacklist.clone(),
+            vec![emoji.to_string_without_variant()],
+            100,
+            0,
+            Order::LatestFirst,
+        )
         .await?;
     let tags = data
         .lift_service
@@ -607,7 +614,7 @@ async fn emoji_page(emoji: Path<String>, data: Data<AppState>, req: HttpRequest)
         .collect_vec();
 
     let host = format!("{}", req.uri());
-    let title = "fuzzle bot";
+    let title = &data.config.bot_display_name;
     let desc = "Hi there";
     let lang = "en";
 
@@ -654,13 +661,15 @@ async fn sticker_set_timeline_page(
     req: HttpRequest,
 ) -> Result<impl Responder, BotError> {
     let set_id = set_id.into_inner();
-    let set = data // TODO: set is not required
+    let set = data
         .database
         .get_sticker_set_by_id(&set_id)
         .await?
         .ok_or_else(|| crate::bot::not_found(format!("sticker set {set_id}")))?;
     let now = chrono::Utc::now().naive_utc();
-    let stickers = data.database.get_all_stickers_in_set(&set_id).await?;
+    let stickers = data
+        .without_blacklisted(data.database.get_all_stickers_in_set(&set_id).await?)
+        .await?;
     let groups = group_by_time(stickers, |sticker| sticker.created_at, |at| format_relative_time(at, now))
         .map(|(_, groups)| groups)
         .unwrap_or_default();
@@ -680,7 +689,7 @@ async fn sticker_set_timeline_page(
         .collect_vec();
 
     let host = format!("{}", req.uri());
-    let title = "fuzzle bot";
+    let title = &data.config.bot_display_name;
     let desc = "Hi there";
     let lang = "en";
     let set_title = set.title_or_id();
@@ -777,13 +786,13 @@ pub fn infinite_scroll_trigger(url: impl Into<String>, swap_target: impl Into<St
 #[get("/timeline/stickers")]
 async fn sticker_timeline_page(data: Data<AppState>, req: HttpRequest) -> Result<impl Responder, BotError> {
     let host = format!("{}", req.uri());
-    let title = "fuzzle bot";
+    let title = &data.config.bot_display_name;
     let desc = "Hi there";
     let lang = "en";
 
     let stickers = data
         .database
-        .get_latest_stickers(100, chrono::Utc::now().naive_utc())
+        .get_latest_stickers(100, chrono::Utc::now().naive_utc(), data.config.default_blacklist.clone())
         .await?;
     let Some((after, groups)) =
         group_by_time(stickers, |sticker| sticker.created_at, |at| at.format("%B %-d, %Y ~%l %P").to_string())
@@ -807,14 +816,16 @@ async fn sticker_timeline_page(data: Data<AppState>, req: HttpRequest) -> Result
     Ok(page(&host, title, desc, lang, content))
 }
 
-#[get("/fragment/timeline/stickers/{after}")]
+#[get("/timeline/stickers/{after}")]
 async fn sticker_timeline_page_fragment(after: Path<i64>, data: Data<AppState>) -> Result<impl Responder, BotError> {
     let after = after.into_inner();
     let after = DateTime::from_timestamp(after, 0)
         .ok_or_else(|| crate::bot::not_found(format!("time {after}")))?
         .naive_utc();
-    // TODO: fragments should be served with noindex header
-    let stickers = data.database.get_latest_stickers(100, after).await?;
+    let stickers = data
+        .database
+        .get_latest_stickers(100, after, data.config.default_blacklist.clone())
+        .await?;
     let Some((after, groups)) =
         group_by_time(stickers, |sticker| sticker.created_at, |at| at.format("%B %-d, %Y ~%l %P").to_string())
     else {
@@ -837,13 +848,13 @@ async fn sticker_timeline_page_fragment(after: Path<i64>, data: Data<AppState>) 
 
 #[get("/emojis")]
 async fn emojis_page(data: Data<AppState>, req: HttpRequest) -> Result<impl Responder, BotError> {
-    let emojis = data.database.get_most_used_emojis(300, 0).await?;
+    let emojis = data.database.get_most_used_emojis(PAGE_SIZE, 0).await?;
     if emojis.is_empty() {
         return Ok(html! {""});
     }
 
     let host = format!("{}", req.uri());
-    let title = "fuzzle bot";
+    let title = &data.config.bot_display_name;
     let desc = "Hi there";
     let lang = "en";
 
@@ -865,11 +876,10 @@ async fn emojis_page(data: Data<AppState>, req: HttpRequest) -> Result<impl Resp
     Ok(page(&host, title, desc, lang, content))
 }
 
-#[get("/fragment/emojis/{page}")]
+#[get("/emojis/{page}")]
 async fn emojis_page_fragment(page: Path<i64>, data: Data<AppState>) -> Result<impl Responder, BotError> {
     let page = page.into_inner();
-    let offset = page * 300; // TODO: higher limit, constant
-    let emojis = data.database.get_most_used_emojis(300, offset).await?;
+    let emojis = data.database.get_most_used_emojis(PAGE_SIZE, page * PAGE_SIZE).await?;
     if emojis.is_empty() {
         return Ok(html! {""});
     }
@@ -904,7 +914,7 @@ async fn set_timeline_page(data: Data<AppState>, req: HttpRequest) -> Result<imp
         .collect_vec();
 
     let host = format!("{}", req.uri());
-    let title = "fuzzle bot";
+    let title = &data.config.bot_display_name;
     let desc = "Hi there";
     let lang = "en";
 
@@ -920,13 +930,12 @@ async fn set_timeline_page(data: Data<AppState>, req: HttpRequest) -> Result<imp
     Ok(page(&host, title, desc, lang, content))
 }
 
-#[get("/fragment/timeline/sets/{after}")]
+#[get("/timeline/sets/{after}")]
 async fn set_timeline_page_fragment(after: Path<i64>, data: Data<AppState>) -> Result<impl Responder, BotError> {
     let after = after.into_inner();
     let after = DateTime::from_timestamp(after, 0)
         .ok_or_else(|| crate::bot::not_found(format!("time {after}")))?
         .naive_utc();
-    // TODO: fragments should be served with noindex header
     let sets = data.database.get_latest_sticker_sets(100, after).await?;
     let Some((after, groups)) = group_by_time(sets, |set| set.created_at, |at| at.format("%B %-d, %Y").to_string())
     else {
@@ -952,13 +961,13 @@ async fn set_timeline_page_fragment(after: Path<i64>, data: Data<AppState>) -> R
 
 #[get("/tags")]
 async fn tags_page(data: Data<AppState>, req: HttpRequest) -> Result<impl Responder, BotError> {
-    let tags = data.database.get_popular_tags(300, 0).await?;
+    let tags = data.database.get_popular_tags(PAGE_SIZE, 0).await?;
     if tags.is_empty() {
         return Ok(html! {""});
     }
 
     let host = format!("{}", req.uri());
-    let title = "fuzzle bot";
+    let title = &data.config.bot_display_name;
     let desc = "Hi there";
     let lang = "en";
 
@@ -980,11 +989,10 @@ async fn tags_page(data: Data<AppState>, req: HttpRequest) -> Result<impl Respon
     Ok(page(&host, title, desc, lang, content))
 }
 
-#[get("/fragment/tags/{page}")]
+#[get("/tags/{page}")]
 async fn tags_page_fragment(page: Path<i64>, data: Data<AppState>) -> Result<impl Responder, BotError> {
     let page = page.into_inner();
-    let offset = page * 100; // TODO: higher limit, constant
-    let tags = data.database.get_popular_tags(300, offset).await?;
+    let tags = data.database.get_popular_tags(PAGE_SIZE, page * PAGE_SIZE).await?;
     if tags.is_empty() {
         return Ok(html! {""});
     }

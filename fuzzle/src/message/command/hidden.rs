@@ -4,6 +4,7 @@ use crate::callback::tagging_keyboard;
 use crate::callback::{exit_mode, sticker_explore_keyboard};
 use crate::services::EdgeService;
 use env::{Clock as _, Env, Rng as _};
+use std::collections::HashSet;
 use std::str::FromStr;
 
 use crate::inline::{SetOperation, TagKind};
@@ -14,7 +15,6 @@ use crate::util::{create_sticker_set_id, create_tag_id, set_name_literal, sticke
 use db::Priority;
 use db::{ContinuousTag, Database, DialogState, Order, ReportReason, Sticker, TagCreator};
 use db::{StickerFileId, StickerId, StickerSetId};
-use futures::future::try_join_all;
 use itertools::Itertools;
 use nom::bytes::complete::take_while1;
 use nom::character::complete::{i64, multispace1};
@@ -90,12 +90,10 @@ async fn set_editor_keyboard<E: Env>(
 ) -> Result<InlineKeyboardMarkup, InternalError> {
     match request_context.dialog_state() {
         DialogState::StickerRecommender { positive_sticker_id, negative_sticker_id } => {
-            // TODO: refactor is_favorited
-            let sticker_user = request_context
+            let is_favorited = request_context
                 .database
-                .get_sticker_user(sticker_id, request_context.user.id)
+                .is_favorite(sticker_id, request_context.user.id)
                 .await?;
-            let is_favorited = sticker_user.is_some_and(|su| su.is_favorite);
 
             Ok(Keyboard::recommender(sticker_id, &positive_sticker_id, &negative_sticker_id, is_favorited))
         }
@@ -290,7 +288,7 @@ async fn tag_sticker<E: Env>(
         }
         request_context
             .telegram
-            .send_sticker(msg.chat.id, sticker.telegram_file_identifier) // TODO: fetch
+            .send_sticker(msg.chat.id, sticker.telegram_file_identifier)
             // file id
             // from
             // database
@@ -347,12 +345,10 @@ async fn create_set<E: Env>(
             &set_title,
             InputSticker::new(
                 sticker.telegram_file_identifier.clone(),
-                match sticker_file.sticker_type {
-                    db::StickerType::Animated => StickerFormat::Animated,
-                    db::StickerType::Video => StickerFormat::Video,
-                    db::StickerType::Static => StickerFormat::Static,
-                },
-                sticker.emoji.unwrap_or_else(|| "😊".to_string()),
+                sticker_format(sticker_file.sticker_type),
+                sticker
+                    .emoji
+                    .map_or_else(|| "😊".to_owned(), |emoji| emoji.to_string_without_variant()),
                 &tags,
             ),
         )
@@ -377,7 +373,6 @@ async fn create_set<E: Env>(
         .telegram
         .send_markdown(
             msg.chat.id,
-            // TODO: proper text
             Markdown::escaped(format!("Created sticker set: https://t.me/addstickers/{}", set_id)),
         )
         .await?;
@@ -389,6 +384,14 @@ async fn create_set<E: Env>(
         .allow_sending_without_reply(true)
         .await?;
     Ok(())
+}
+
+const fn sticker_format(sticker_type: db::StickerType) -> StickerFormat {
+    match sticker_type {
+        db::StickerType::Animated => StickerFormat::Animated,
+        db::StickerType::Video => StickerFormat::Video,
+        db::StickerType::Static => StickerFormat::Static,
+    }
 }
 
 async fn add_sticker<E: Env>(
@@ -410,6 +413,11 @@ async fn add_sticker<E: Env>(
         .into_iter()
         .take(20)
         .collect_vec();
+    let sticker_file = request_context
+        .database
+        .get_sticker_file_by_sticker_id(&sticker_id)
+        .await?
+        .ok_or_else(|| not_found(format!("file of sticker {sticker_id}")))?;
     let set_id: StickerSetId = set_id.into();
 
     request_context
@@ -419,8 +427,10 @@ async fn add_sticker<E: Env>(
             set_id.to_string(),
             InputSticker::new(
                 sticker.telegram_file_identifier.clone(),
-                StickerFormat::Static, // TODO: store format?
-                sticker.emoji.unwrap_or_else(|| "😊".to_string()),
+                sticker_format(sticker_file.sticker_type),
+                sticker
+                    .emoji
+                    .map_or_else(|| "😊".to_owned(), |emoji| emoji.to_string_without_variant()),
                 &tags,
             ),
         )
@@ -436,7 +446,6 @@ async fn add_sticker<E: Env>(
         .telegram
         .send_markdown(
             msg.chat.id,
-            // TODO: proper text
             Markdown::escaped(format!(
                 "Added the sticker to set: https://t.me/addstickers/{}\n\nThe set should update within an hour",
                 set_id
@@ -484,7 +493,6 @@ async fn remove_sticker<E: Env>(
         .telegram
         .send_markdown(
             msg.chat.id,
-            // TODO: proper text
             Markdown::escaped(format!(
                 "Removed the sticker from the set: https://t.me/addstickers/{}\n\nThe set should update within an hour",
                 set_id
@@ -512,8 +520,7 @@ async fn user_info<E: Env>(user_id: i64, msg: Message, request_context: RequestC
     let user_id = UserId::try_from(user_id)?;
     let set_count = request_context.database.get_owned_sticker_set_count(user_id).await?;
     if set_count == 0 {
-        return Err(anyhow::anyhow!("user is not a set owner").into());
-        // TODO: user error?
+        return Err(UserError::ValidationError("This user doesn't own any sets".to_owned()).into());
     }
     let owner_username = request_context
         .database
@@ -546,8 +553,6 @@ async fn suggest_sticker<E: Env>(
     edge: &EdgeService<E>,
     seed: i32,
 ) -> Result<Sticker, BotError> {
-    // TODO: limit stickers to only ones tagged by the current user?
-    // TODO: also use excluded tags to find stickers and exclude those
     let stickers_already_tagged = edge
         .find_stickers(tag_state.add_tags.clone(), tag_state.remove_tags.clone(), vec![], 50, 0, Order::Random { seed })
         .await?;
@@ -559,32 +564,24 @@ async fn suggest_sticker<E: Env>(
         .map(|sticker| sticker.sticker_file_id)
         .collect_vec();
     // last 30 elements as negative examples, only if they are not tagged with all add_tags tags
-    let negative_examples = try_join_all(
-        tag_state
-            .already_recommended_sticker_file_ids
-            .clone()
-            .into_iter()
-            .rev()
-            .take(30)
-            .map(|file_id| {
-                let database = &database;
-                let tag_state = &tag_state;
-                async move {
-                    // TODO: single query instead of 30 separate ones
-                    let sticker_tags = database.get_sticker_tags_by_file_id(&file_id).await?;
-                    for add_tag in &tag_state.add_tags {
-                        if !sticker_tags.contains(add_tag) {
-                            return Ok::<_, InternalError>(Some(file_id));
-                        }
-                    }
-                    Ok::<_, InternalError>(None)
-                }
-            }),
-    )
-    .await?
-    .into_iter()
-    .filter_map(|tag| tag)
+    let recent = (tag_state
+        .already_recommended_sticker_file_ids
+        .iter()
+        .rev()
+        .take(30)
+        .cloned())
     .collect_vec();
+    let mut with_all_tags: HashSet<StickerFileId> = recent.iter().cloned().collect();
+    for tag in &tag_state.add_tags {
+        let tagged = database
+            .files_tagged_with_any(recent.clone(), vec![tag.clone()])
+            .await?;
+        with_all_tags.retain(|file| tagged.contains(file));
+    }
+    let negative_examples = recent
+        .into_iter()
+        .filter(|file| !with_all_tags.contains(file))
+        .collect_vec();
     let like = Like::Stickers {
         positive: sticker_file_ids.iter().map(ToString::to_string).collect(),
         negative: negative_examples.iter().map(ToString::to_string).collect(),
@@ -638,7 +635,6 @@ fn get_tag_implications_including_self<E: Env>(
     tags: &[String],
     request_context: RequestContext<E>,
 ) -> Result<Option<Vec<String>>, InternalError> {
-    // TODO: change return type?
     let tags = tags
         .iter()
         .map(|tag| request_context.tag_manager.get_implications_including_self(tag))
@@ -769,10 +765,7 @@ async fn set_tag_operation<E: Env>(
     };
     request_context
         .telegram
-        .send_markdown(
-            msg.chat.id,
-            message, // TODO: do not escape the `` -> tags should be inline code
-        )
+        .send_markdown(msg.chat.id, message)
         .reply_to_message_id(msg.message_id)
         .allow_sending_without_reply(true)
         .reply_markup(Keyboard::make_set_keyboard(set_name))
@@ -788,7 +781,6 @@ pub async fn set_tag_id<E: Env>(
     linked_user_id: Option<UserId>,
 ) -> Result<(), BotError> {
     let tag_id = create_tag_id(&tag_id);
-    // TODO: validate with parser (and trim whitespace before)
     let (state_changed, mut tag_creator) = match request_context.dialog_state() {
         DialogState::TagCreator(tag_creator) => (false, (tag_creator)),
         _ => (
@@ -814,10 +806,10 @@ pub async fn set_tag_id<E: Env>(
             .database
             .get_username(db::UsernameKind::User, linked_user_id.private_chat())
             .await?;
-        if username.is_some() {
-            tag_creator.linked_user = Some(linked_user_id);
+        if username.is_none() {
+            return Err(UserError::UserWithoutUsername.into());
         }
-        // TODO: error if no username found?
+        tag_creator.linked_user = Some(linked_user_id);
     }
 
     let new_dialog_state = DialogState::TagCreator(tag_creator.clone());
@@ -861,7 +853,9 @@ pub async fn set_tag_id<E: Env>(
         .telegram
         .send_markdown(
             chat_id,
-            Markdown::escaped("tag creator text"), // TODO: better text, from Text struct
+            Markdown::escaped(format!(
+                "Creating the tag {}",
+                tag_creator.tag_id)),
         )
         .reply_markup(Keyboard::tag_creator(&tag_creator))
         .await?;

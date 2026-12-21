@@ -33,9 +33,6 @@ pub fn setup_public_server(
                     lift_service: lift_service.clone(),
                     services: services.clone(),
                 }))
-                .service(service::login)
-                .service(service::login_webapp)
-                .service(service::logout)
                 .service(service::favicon)
                 .service(service::asset_folder)
                 .service(service::sticker_files)
@@ -49,11 +46,17 @@ pub fn setup_public_server(
                 .service(page::emoji_page)
                 .service(page::sticker_set_timeline_page)
                 .service(page::sticker_timeline_page)
-                .service(page::sticker_timeline_page_fragment)
-                .service((page::emojis_page, page::emojis_page_fragment))
-                .service((page::set_timeline_page, page::set_timeline_page_fragment))
-                .service((page::tags_page, page::tags_page_fragment))
-                // TODO: assets should be the default route
+                .service(page::emojis_page)
+                .service(page::set_timeline_page)
+                .service(page::tags_page)
+                .service(
+                    web::scope("/fragment")
+                        .wrap(middleware::DefaultHeaders::new().add(("X-Robots-Tag", "noindex")))
+                        .service(page::sticker_timeline_page_fragment)
+                        .service(page::emojis_page_fragment)
+                        .service(page::set_timeline_page_fragment)
+                        .service(page::tags_page_fragment),
+                )
                 .default_service(route().to(page::not_found))
                 .wrap(middleware::Compress::default())
         })
