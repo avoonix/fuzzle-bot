@@ -32,7 +32,8 @@ use db::{
 
 const BACKFILL_QUEUED: i64 = 1_000;
 const TAG_BATCH: i64 = 32;
-const EMBEDS_IN_FLIGHT: usize = 4;
+const EMBEDS_IN_FLIGHT: usize = 7;
+const INFERENCES_AT_ONCE: usize = 4;
 const VECTOR_WAIT_SECONDS: u64 = 8;
 
 #[derive(Clone)]
@@ -47,7 +48,7 @@ pub struct ImportService<E: Env> {
     pub(super) model: ModelService<E>,
     embeds: Arc<tokio::sync::Mutex<task::JoinSet<Result<EmbedStep, DatabaseError>>>>,
     taken: Arc<std::sync::Mutex<HashSet<i64>>>,
-    inference_turn: Arc<tokio::sync::Mutex<()>>,
+    inference_turns: Arc<tokio::sync::Semaphore>,
     after_turn: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -91,7 +92,7 @@ impl<E: Env> ImportService<E> {
             model,
             embeds: Arc::default(),
             taken: Arc::default(),
-            inference_turn: Arc::default(),
+            inference_turns: Arc::new(tokio::sync::Semaphore::new(INFERENCES_AT_ONCE)),
             after_turn: Arc::default(),
         }
     }
@@ -726,6 +727,14 @@ impl<E: Env> ImportService<E> {
         Ok(canonical_file_hash)
     }
 
+    async fn inference_turn(&self) -> tokio::sync::SemaphorePermit<'_> {
+        self.inference_turns
+            .acquire()
+            .instrument(tracing::info_span!("wait_inference_turn"))
+            .await
+            .expect("the semaphore is never closed")
+    }
+
     async fn rescore_set(&self, set: &str) -> Result<(), InternalError> {
         let files = self
             .database
@@ -768,11 +777,7 @@ impl<E: Env> ImportService<E> {
             tracing::warn!(%file_id, "file unavailable, waiting for a new file id from the next refetch");
             return Ok(self.database.set_file_unavailable(file_id.to_string(), true).await?);
         };
-        let turn = self
-            .inference_turn
-            .lock()
-            .instrument(tracing::info_span!("wait_inference_turn"))
-            .await;
+        let turn = self.inference_turn().await;
 
         if !self
             .edge
@@ -856,11 +861,7 @@ impl<E: Env> ImportService<E> {
             tracing::warn!(sticker_id = target, "banned sticker's file unavailable");
             return Ok(self.database.set_banned_file_unavailable(target.to_owned()).await?);
         };
-        let _turn = self
-            .inference_turn
-            .lock()
-            .instrument(tracing::info_span!("wait_inference_turn"))
-            .await;
+        let _turn = self.inference_turn().await;
         if self.has_banned_vector(name.clone(), model).await? {
             return Ok(());
         }
@@ -937,11 +938,7 @@ impl<E: Env> ImportService<E> {
         job: &Job,
         model: &'static EmbeddingModel,
     ) -> Result<(), InternalError> {
-        let _turn = self
-            .inference_turn
-            .lock()
-            .instrument(tracing::info_span!("wait_inference_turn"))
-            .await;
+        let _turn = self.inference_turn().await;
         let batch = std::iter::once(job.target.clone())
             .chain(others.iter().map(|(_, name)| name.clone()))
             .collect_vec();

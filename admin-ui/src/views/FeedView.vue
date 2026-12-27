@@ -23,7 +23,7 @@ interface Item {
   added: boolean
 }
 
-type Pick = 'near_miss' | 'disagreement'
+type Pick = 'near_miss' | 'disagreement' | 'bulk_allowed'
 // ban, visible and hide
 type Thresholds = [number | null, number | null, number | null]
 
@@ -49,6 +49,8 @@ const PARALLEL = 3
 const AFTER = 5
 const OPEN = 10
 const SHOWN = 100
+const KEPT = 4000
+const BATCH = 20
 const STEP = 0.05
 const OFFSETS = [-2, -1, 0, 1, 2]
 const reasons = ['banned by hand', 'banned by the old rule', 'ban confirmed', 'banned by the model']
@@ -56,10 +58,11 @@ const feeds = [
   { title: 'Banned stickers', value: 'banned' },
   { title: 'New stickers', value: 'new' },
   { title: 'Newly banned stickers', value: 'newly_banned' },
+  { title: 'Bulk approvals', value: 'bulk_allowed' },
   { title: 'One set', value: 'set' },
 ]
 
-const feed = ref<'banned' | 'new' | 'newly_banned' | 'set'>('banned')
+const feed = ref<'banned' | 'new' | 'newly_banned' | 'bulk_allowed' | 'set'>('banned')
 const setName = ref('')
 const setInfo = ref<SetInfo>()
 const queue = ref<Item[]>([])
@@ -193,7 +196,8 @@ const load = async (started: number) => {
       : await post('/api/feed/next', { feed: feed.value, before: before.value ?? null, exclude: onPage() })
     if (started !== generation) return true
     if (!file && !item) exhausted.value = true
-    if (!file && item && feed.value !== 'banned') before.value = [item.at, item.sticker]
+    if (!file && item && feed.value !== 'banned')
+      before.value = [item.at, feed.value === 'bulk_allowed' ? item.file : item.sticker]
     if (item && !onPage().includes(item.file)) place({ ...item, added: !!file })
     return true
   } catch {
@@ -218,19 +222,22 @@ const fill = () => {
   }
 }
 
-const save = () => localStorage.setItem(STORE, JSON.stringify(decided.value.filter((d) => d.submitted)))
+const save = () => localStorage.setItem(STORE, JSON.stringify(decided.value.filter((d) => d.submitted).slice(-KEPT)))
 
 const submit = async (list: Decided[] = open.value) => {
   if (!list.length) return
   list.forEach((d) => (d.submitted = true))
   const files = new Set(list.map((d) => d.item.file))
   undoable.value = undoable.value.filter((u) => u.decision === 'skip' || !files.has(u.item.file))
-  try {
-    await post('/api/feed/confirm', { decisions: list.map((d) => [d.item.file, d.decision]) })
-    save()
-  } catch {
-    list.forEach((d) => (d.submitted = false))
+  for (let i = 0; i < list.length; i += BATCH) {
+    const batch = list.slice(i, i + BATCH)
+    try {
+      await post('/api/feed/confirm', { decisions: batch.map((d) => [d.item.file, d.decision]) })
+    } catch {
+      batch.forEach((d) => (d.submitted = false))
+    }
   }
+  save()
 }
 
 const similar = async (item: Item, side: 'banned' | 'live') => {
@@ -253,7 +260,13 @@ const decide = (decision: Decision | 'skip') => {
   if (decision !== 'skip') {
     decided.value.push({ item, decision, submitted: false })
     const modelSaid = says(item) ? modelBans(item) : undefined
-    if (feed.value !== 'set' && decision !== 'hide' && modelSaid !== undefined && modelSaid !== (decision === 'ban'))
+    if (
+      feed.value !== 'set' &&
+      feed.value !== 'bulk_allowed' &&
+      decision !== 'hide' &&
+      modelSaid !== undefined &&
+      modelSaid !== (decision === 'ban')
+    )
       similar(item, modelSaid ? 'banned' : 'live')
     const older = (['allow', 'ban'] as Decision[]).flatMap((side) => {
       const list = open.value.filter((o) => sideOf(o.decision) === side)

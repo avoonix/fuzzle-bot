@@ -25,6 +25,7 @@ pub enum Feed {
     Banned,
     New,
     NewlyBanned,
+    BulkAllowed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -32,6 +33,7 @@ pub enum Feed {
 pub enum FeedPick {
     NearMiss,
     Disagreement,
+    BulkAllowed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -148,9 +150,17 @@ impl<E: Env> ImportService<E> {
             Feed::Banned => self.database.feed_banned(exclude).await?,
             Feed::New => self.database.feed_new(before, exclude).await?,
             Feed::NewlyBanned => self.database.feed_newly_banned(before, exclude).await?,
+            Feed::BulkAllowed => {
+                self.database
+                    .feed_bulk_allowed(before.map(|(_, file)| file), exclude)
+                    .await?
+            }
         };
         match row {
-            Some(row) => Ok(Some(self.feed_item(row, None).await?)),
+            Some(row) => {
+                let pick = (feed == Feed::BulkAllowed).then_some(FeedPick::BulkAllowed);
+                Ok(Some(self.feed_item(row, pick).await?))
+            }
             None => Ok(None),
         }
     }

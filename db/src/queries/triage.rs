@@ -200,6 +200,34 @@ impl Database {
     }
 
     #[tracing::instrument(skip(self, exclude), err(Debug))]
+    pub async fn feed_bulk_allowed(
+        &self,
+        after: Option<String>,
+        exclude: Vec<String>,
+    ) -> Result<Option<FeedRow>, DatabaseError> {
+        let json = serde_json::to_string(&exclude)?;
+        self.exec(move |conn| {
+            Ok(sql_query(concat!(
+                "WITH c AS (
+                     SELECT f.id AS file, s.id AS sticker, s.sticker_set_id AS \"set\", 0 AS banned, NULL AS reason, s.created_at AS at
+                     FROM sticker_file f CROSS JOIN sticker s ON s.id = (SELECT min(id) FROM sticker WHERE sticker_file_id = f.id)
+                     WHERE (f.moderation_score, f.id) < (coalesce((SELECT moderation_score FROM sticker_file WHERE id = ?1), 2), ?1)
+                         AND f.allowed_at IS NOT NULL AND f.allowed_by_user_id IS NULL
+                         AND f.id NOT IN (SELECT value FROM json_each(?2))
+                     ORDER BY f.moderation_score DESC, f.id DESC LIMIT 1
+                 ) SELECT ",
+                feed_columns!(),
+                " FROM c"
+            ))
+            .bind::<Text, _>(after.unwrap_or_default())
+            .bind::<Text, _>(json)
+            .get_result(conn)
+            .optional()?)
+        })
+        .await
+    }
+
+    #[tracing::instrument(skip(self, exclude), err(Debug))]
     pub async fn feed_new(
         &self,
         before: Option<(String, String)>,
