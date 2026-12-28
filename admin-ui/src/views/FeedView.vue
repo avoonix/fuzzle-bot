@@ -23,7 +23,8 @@ interface Item {
   added: boolean
 }
 
-type Pick = 'near_miss' | 'disagreement' | 'bulk_allowed'
+type Ranked = 'extreme' | 'almost_banned'
+type Pick = 'near_miss' | 'disagreement' | Ranked
 // ban, visible and hide
 type Thresholds = [number | null, number | null, number | null]
 
@@ -58,15 +59,18 @@ const feeds = [
   { title: 'Banned stickers', value: 'banned' },
   { title: 'New stickers', value: 'new' },
   { title: 'Newly banned stickers', value: 'newly_banned' },
-  { title: 'Bulk approvals', value: 'bulk_allowed' },
+  { title: 'Most extreme', value: 'extreme' },
+  { title: 'Almost banned', value: 'almost_banned' },
   { title: 'One set', value: 'set' },
 ]
 
-const feed = ref<'banned' | 'new' | 'newly_banned' | 'bulk_allowed' | 'set'>('banned')
+const feed = ref<'banned' | 'new' | 'newly_banned' | Ranked | 'set'>('banned')
+const rankedFeed = () => (feed.value === 'extreme' || feed.value === 'almost_banned' ? feed.value : undefined)
 const setName = ref('')
 const setInfo = ref<SetInfo>()
 const queue = ref<Item[]>([])
 const toAdd = ref<string[]>([])
+const ranked = ref<string[]>([])
 const undoable = ref<{ item: Item; decision: Decision | 'skip' }[]>([])
 const decided = ref<Decided[]>(JSON.parse(localStorage.getItem(STORE) ?? '[]'))
 const hideAsBan = ref(true)
@@ -189,16 +193,16 @@ const place = (item: Item) => {
 }
 
 const load = async (started: number) => {
-  const file = toAdd.value.shift()
+  const add = toAdd.value.shift()
+  const file = add ?? ranked.value.shift()
   try {
     const item: Item | null = file
       ? await request(`/api/feed/item/${encodeURIComponent(file)}`)
       : await post('/api/feed/next', { feed: feed.value, before: before.value ?? null, exclude: onPage() })
     if (started !== generation) return true
     if (!file && !item) exhausted.value = true
-    if (!file && item && feed.value !== 'banned')
-      before.value = [item.at, feed.value === 'bulk_allowed' ? item.file : item.sticker]
-    if (item && !onPage().includes(item.file)) place({ ...item, added: !!file })
+    if (!file && item && feed.value !== 'banned') before.value = [item.at, item.sticker]
+    if (item && !onPage().includes(item.file)) place({ ...item, added: !!add, pick: rankedFeed() ?? item.pick })
     return true
   } catch {
     // the error is shown; the next key tries again
@@ -212,7 +216,8 @@ const fill = () => {
   const parallel = feed.value === 'banned' ? PARALLEL : 1
   while (
     running.value < parallel &&
-    (toAdd.value.length > 0 || (queue.value.length + running.value < AHEAD && !exhausted.value))
+    (toAdd.value.length > 0 ||
+      (queue.value.length + running.value < AHEAD && (ranked.value.length > 0 || !exhausted.value)))
   ) {
     running.value++
     load(started).then((ok) => {
@@ -262,7 +267,7 @@ const decide = (decision: Decision | 'skip') => {
     const modelSaid = says(item) ? modelBans(item) : undefined
     if (
       feed.value !== 'set' &&
-      feed.value !== 'bulk_allowed' &&
+      !rankedFeed() &&
       decision !== 'hide' &&
       modelSaid !== undefined &&
       modelSaid !== (decision === 'ban')
@@ -311,8 +316,9 @@ const reset = () => {
   generation++
   queue.value = []
   toAdd.value = []
+  ranked.value = []
   before.value = undefined
-  exhausted.value = feed.value === 'set'
+  exhausted.value = feed.value === 'set' || !!rankedFeed()
   setInfo.value = undefined
 }
 
@@ -331,6 +337,20 @@ const openSet = async () => {
   }
 }
 
+const openRanked = async (name: Ranked) => {
+  reset()
+  const started = generation
+  try {
+    const files: string[] = await request(`/api/feed/ranked/${name}`)
+    if (started !== generation) return
+    const done = new Set(decided.value.filter((d) => d.item.pick === name).map((d) => d.item.file))
+    ranked.value = files.filter((file) => !done.has(file))
+    fill()
+  } catch {
+    // the error is shown
+  }
+}
+
 const showSet = (set: string) => {
   setName.value = set
   if (feed.value === 'set') openSet()
@@ -339,6 +359,8 @@ const showSet = (set: string) => {
 
 watch(feed, () => {
   if (feed.value === 'set') return openSet()
+  const name = rankedFeed()
+  if (name) return openRanked(name)
   reset()
   fill()
 })

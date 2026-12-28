@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use env::{Body, Env, Request, Transport};
@@ -34,6 +35,17 @@ impl<E: Env> ExternalTelegramService<E> {
     pub async fn list_discovered_sticker_packs(&self, offset: usize, limit: usize) -> Option<StickerPacksResponse> {
         self.call(&format!("/stickers/packs?offset={offset}&limit={limit}"), None)
             .await
+    }
+
+    #[tracing::instrument(skip_all, fields(count = verdicts.len()))]
+    pub async fn send_verdicts(&self, verdicts: &[(String, f64)]) -> bool {
+        let verdicts: BTreeMap<_, _> = verdicts.iter().map(|(set, share)| (set, share)).collect();
+        let Ok(body) = serde_json::to_vec(&serde_json::json!({ "verdicts": verdicts })) else {
+            return false;
+        };
+        self.call::<serde::de::IgnoredAny>("/stickers/verdicts", Some(Body::json(body.into())))
+            .await
+            .is_some()
     }
 
     async fn call<T: DeserializeOwned>(&self, path: &str, body: Option<Body>) -> Option<T> {

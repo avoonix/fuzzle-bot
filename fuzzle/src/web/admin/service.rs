@@ -12,7 +12,7 @@ use itertools::Itertools;
 use serde::Deserialize;
 
 use crate::{
-    services::{Decision, Feed, PreviewKind, PreviewSettings, Side, TagFeed},
+    services::{Decision, Feed, PreviewKind, PreviewSettings, RankedFeed, Side, TagFeed},
     sticker::fetch_sticker_file,
     web::shared::{AppState, thumbnail_cache_control_header},
 };
@@ -101,6 +101,12 @@ struct SetQuery {
 #[tracing::instrument(skip(data))]
 async fn feed_set(Query(query): Query<SetQuery>, data: Data<AppState>) -> Result<impl Responder, BotError> {
     Ok(Json(data.services.import.feed_set(&query.name).await?))
+}
+
+#[actix_web::get("/api/feed/ranked/{feed}")]
+#[tracing::instrument(skip(data))]
+async fn feed_ranked(feed: Path<RankedFeed>, data: Data<AppState>) -> Result<impl Responder, BotError> {
+    Ok(Json(data.services.import.feed_ranked(feed.into_inner()).await?))
 }
 
 #[actix_web::post("/api/feed/{file}/similar")]

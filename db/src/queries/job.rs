@@ -26,10 +26,11 @@ pub enum JobKind {
     EmbedBanned = 4,
     Dedupe = 5,
     RescoreSet = 6,
+    EmbedPicture = 7,
 }
 
 impl JobKind {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Fetch,
         Self::Embed,
         Self::EdgePoint,
@@ -37,6 +38,7 @@ impl JobKind {
         Self::EmbedBanned,
         Self::Dedupe,
         Self::RescoreSet,
+        Self::EmbedPicture,
     ];
 
     #[must_use]
@@ -49,6 +51,7 @@ impl JobKind {
             Self::EmbedBanned => "embed_banned",
             Self::Dedupe => "dedupe",
             Self::RescoreSet => "rescore_set",
+            Self::EmbedPicture => "embed_picture",
         }
     }
 }

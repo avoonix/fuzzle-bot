@@ -139,6 +139,11 @@ pub fn start_periodic_tasks(
     });
 
     if services_clone.telegram.is_configured() {
+        let (services, database) = (services_clone.clone(), database_clone.clone());
+        spawn_every("periodic_send_verdicts", Duration::from_hours(1), move || {
+            let (services, database) = (services.clone(), database.clone());
+            async move { send_verdicts(&services, &database).await }
+        });
         let services = services_clone;
         let database = database_clone.clone();
         tokio::spawn(async move {
@@ -239,6 +244,20 @@ pub async fn discover_step<E: Env>(services: &Services<E>, database: &Database) 
     let (next, wait) = next_discovery_page(offset, handled);
     database.set_discovery_offset(next).await?;
     Ok(wait)
+}
+
+const VERDICT_PAGE: usize = 2_000;
+
+#[tracing::instrument(skip(services, database))]
+pub async fn send_verdicts<E: Env>(services: &Services<E>, database: &Database) -> Result<bool, InternalError> {
+    let (_, visible) = services.model.moderation_thresholds();
+    let verdicts = database.set_verdicts(visible.unwrap_or(f32::INFINITY)).await?;
+    for page in verdicts.chunks(VERDICT_PAGE) {
+        if !services.telegram.send_verdicts(page).await {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 const fn next_discovery_page(offset: usize, handled: Option<usize>) -> (usize, bool) {

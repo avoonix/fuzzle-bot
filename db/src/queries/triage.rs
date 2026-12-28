@@ -200,34 +200,6 @@ impl Database {
     }
 
     #[tracing::instrument(skip(self, exclude), err(Debug))]
-    pub async fn feed_bulk_allowed(
-        &self,
-        after: Option<String>,
-        exclude: Vec<String>,
-    ) -> Result<Option<FeedRow>, DatabaseError> {
-        let json = serde_json::to_string(&exclude)?;
-        self.exec(move |conn| {
-            Ok(sql_query(concat!(
-                "WITH c AS (
-                     SELECT f.id AS file, s.id AS sticker, s.sticker_set_id AS \"set\", 0 AS banned, NULL AS reason, s.created_at AS at
-                     FROM sticker_file f CROSS JOIN sticker s ON s.id = (SELECT min(id) FROM sticker WHERE sticker_file_id = f.id)
-                     WHERE (f.moderation_score, f.id) < (coalesce((SELECT moderation_score FROM sticker_file WHERE id = ?1), 2), ?1)
-                         AND f.allowed_at IS NOT NULL AND f.allowed_by_user_id IS NULL
-                         AND f.id NOT IN (SELECT value FROM json_each(?2))
-                     ORDER BY f.moderation_score DESC, f.id DESC LIMIT 1
-                 ) SELECT ",
-                feed_columns!(),
-                " FROM c"
-            ))
-            .bind::<Text, _>(after.unwrap_or_default())
-            .bind::<Text, _>(json)
-            .get_result(conn)
-            .optional()?)
-        })
-        .await
-    }
-
-    #[tracing::instrument(skip(self, exclude), err(Debug))]
     pub async fn feed_new(
         &self,
         before: Option<(String, String)>,
@@ -496,6 +468,45 @@ impl Database {
                 )
             };
             Ok(query.bind::<Float, _>(visible).bind::<Text, _>(json).get_result::<Name>(conn).optional()?.map(|row| row.name))
+        })
+        .await
+    }
+}
+
+impl Database {
+    #[tracing::instrument(skip(self), err(Debug))]
+    pub async fn feed_extreme(&self, ban: f32, limit: i64) -> Result<Vec<String>, DatabaseError> {
+        self.exec(move |conn| {
+            let rows: Vec<Name> = sql_query(
+                "SELECT name FROM (
+                     SELECT f.id AS name, f.moderation_score AS wrong FROM sticker_file f
+                     WHERE f.moderation_score >= ?1 AND f.allowed_at IS NOT NULL AND NOT f.file_unavailable
+                       AND EXISTS (SELECT 1 FROM sticker WHERE sticker_file_id = f.id)
+                     UNION SELECT f.id, 1 - f.moderation_score FROM banned_sticker b CROSS JOIN sticker_file f ON f.id = b.sticker_file_id
+                     WHERE f.moderation_score < ?1 AND b.ban_reason IN (0, 2) AND NOT b.file_unavailable
+                 ) ORDER BY wrong DESC, name LIMIT ?2",
+            )
+            .bind::<Float, _>(ban)
+            .bind::<BigInt, _>(limit)
+            .load(conn)?;
+            Ok(rows.into_iter().map(|row| row.name).collect())
+        })
+        .await
+    }
+
+    #[tracing::instrument(skip(self), err(Debug))]
+    pub async fn feed_almost_banned(&self, ban: f32, limit: i64) -> Result<Vec<String>, DatabaseError> {
+        self.exec(move |conn| {
+            Ok(sticker_file::table
+                .filter(sticker_file::moderation_score.lt(ban))
+                .filter(sticker_file::allowed_at.is_null())
+                .filter(sticker_file::hide_marked_at.is_null())
+                .filter(sticker_file::file_unavailable.eq(false))
+                .filter(diesel::dsl::exists(sticker::table.filter(sticker::sticker_file_id.eq(sticker_file::id))))
+                .order_by(sticker_file::moderation_score.desc())
+                .limit(limit)
+                .select(sticker_file::id)
+                .load(conn)?)
         })
         .await
     }

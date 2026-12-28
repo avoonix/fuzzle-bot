@@ -1,6 +1,7 @@
 use env::{Clock, Env, Rng};
 use std::{
     collections::{BTreeSet, HashSet},
+    pin::pin,
     sync::{Arc, PoisonError},
     time::Duration,
 };
@@ -9,7 +10,7 @@ use chrono::{NaiveDateTime, TimeDelta};
 use itertools::Itertools;
 use regex::Regex;
 use search::{Collection, models::EmbeddingModel};
-use telegram::{TelegramFileId, UserId};
+use telegram::{PhotoSize, TelegramFileId, UserId};
 use tokio::task;
 use tracing::Instrument;
 
@@ -34,7 +35,8 @@ const BACKFILL_QUEUED: i64 = 1_000;
 const TAG_BATCH: i64 = 32;
 const EMBEDS_IN_FLIGHT: usize = 7;
 const INFERENCES_AT_ONCE: usize = 4;
-const VECTOR_WAIT_SECONDS: u64 = 8;
+const VECTOR_WAIT: Duration = Duration::from_secs(8);
+const PICTURE_WAIT: Duration = Duration::from_secs(30);
 
 #[derive(Clone)]
 pub struct ImportService<E: Env> {
@@ -50,6 +52,7 @@ pub struct ImportService<E: Env> {
     taken: Arc<std::sync::Mutex<HashSet<i64>>>,
     inference_turns: Arc<tokio::sync::Semaphore>,
     after_turn: Arc<tokio::sync::Mutex<()>>,
+    embedded: Arc<tokio::sync::Notify>,
 }
 
 struct Taken(Arc<std::sync::Mutex<HashSet<i64>>>, Vec<i64>);
@@ -94,6 +97,7 @@ impl<E: Env> ImportService<E> {
             taken: Arc::default(),
             inference_turns: Arc::new(tokio::sync::Semaphore::new(INFERENCES_AT_ONCE)),
             after_turn: Arc::default(),
+            embedded: Arc::default(),
         }
     }
 
@@ -133,41 +137,57 @@ impl<E: Env> ImportService<E> {
         priority: Priority,
         user_id: Option<UserId>,
     ) -> Result<Vec<StickerFileId>, InternalError> {
-        let model = &embedding_models::SIMILARITY;
-        for second in 0..=VECTOR_WAIT_SECONDS {
-            let names = files.iter().map(ToString::to_string).collect_vec();
-            let with_vector: HashSet<String> = self
-                .edge
-                .index()
-                .run(HashSet::new(), move |edge| {
-                    let mut found = HashSet::new();
-                    for name in names {
-                        if edge.has_vector(Collection::Stickers, &name, model)? {
-                            found.insert(name);
-                        }
-                    }
-                    Ok(found)
-                })
-                .await?;
-            let missing = files
-                .iter()
-                .filter(|file| !with_vector.contains(&file.to_string()))
-                .collect_vec();
-            if missing.is_empty() || second == VECTOR_WAIT_SECONDS || !self.inference.is_configured() {
-                return Ok(files
-                    .iter()
-                    .filter(|file| with_vector.contains(&file.to_string()))
-                    .cloned()
-                    .collect());
-            }
-            if second == 0 {
-                for file in missing {
-                    self.queue_embed(file, model, priority, user_id).await?;
-                }
-            }
-            self.env.clock().sleep(Duration::from_secs(1)).await;
+        let names = files.iter().map(ToString::to_string).collect_vec();
+        let missing = self
+            .embed_and_wait(JobKind::Embed, names, priority, user_id, VECTOR_WAIT)
+            .await?;
+        Ok(files
+            .iter()
+            .filter(|file| !missing.contains(&file.to_string()))
+            .cloned()
+            .collect())
+    }
+
+    pub async fn embed_picture(&self, photo: &PhotoSize, user_id: UserId) -> Result<bool, InternalError> {
+        let target = format!("{}:{}", photo.file_unique_id, photo.file_id.0);
+        let missing = self
+            .embed_and_wait(JobKind::EmbedPicture, vec![target], Priority::Person, Some(user_id), PICTURE_WAIT)
+            .await?;
+        Ok(missing.is_empty())
+    }
+
+    #[tracing::instrument(skip(self), err(Debug))]
+    async fn embed_and_wait(
+        &self,
+        kind: JobKind,
+        targets: Vec<String>,
+        priority: Priority,
+        user_id: Option<UserId>,
+        timeout: Duration,
+    ) -> Result<Vec<String>, InternalError> {
+        let mut missing = self.edge.without_vector(kind, targets).await?;
+        if missing.is_empty() || !self.inference.is_configured() {
+            return Ok(missing);
         }
-        Ok(vec![])
+        for target in &missing {
+            self.database
+                .queue_job(kind, target.clone(), embedding_models::SIMILARITY.id, priority, user_id, None, self.now())
+                .await?;
+        }
+        let mut deadline = pin!(self.env.clock().sleep(timeout));
+        loop {
+            let mut embedded = pin!(self.embedded.notified());
+            embedded.as_mut().enable();
+            missing = self.edge.without_vector(kind, missing).await?;
+            if missing.is_empty() {
+                return Ok(missing);
+            }
+            tokio::select! {
+                biased;
+                () = embedded => {}
+                () = &mut deadline => return Ok(missing),
+            }
+        }
     }
 
     async fn queue_embeds(
@@ -345,6 +365,7 @@ impl<E: Env> ImportService<E> {
                         JobKind::EmbedBanned,
                         JobKind::EmbedTag,
                         JobKind::RescoreSet,
+                        JobKind::EmbedPicture,
                     ],
                     &models,
                     &skip,
@@ -400,6 +421,7 @@ impl<E: Env> ImportService<E> {
                 JobKind::EmbedBanned => self.embed_banned(&job.target, model).await,
                 JobKind::EmbedTag => self.embed_tags(batch, &job, model).await,
                 JobKind::RescoreSet => self.rescore_set(&job.target).await,
+                JobKind::EmbedPicture => self.embed_picture_job(&job.target, model).await,
                 _ => self.embed_file(&job.target, model, job.priority).await,
             }
         };
@@ -806,6 +828,7 @@ impl<E: Env> ImportService<E> {
             .index()
             .run((), move |edge| edge.write_vectors(Collection::Stickers, &name, vectors))
             .await?;
+        self.embedded.notify_waiters();
         if model.id == embedding_models::SIGLIP2_SO400M.id {
             self.database
                 .queue_set_rescores(vec![file_id.to_string()], model.id, priority)
@@ -837,6 +860,22 @@ impl<E: Env> ImportService<E> {
         if scored {
             self.possibly_auto_ban_set(&sticker.sticker_set_id).await?;
         }
+        Ok(())
+    }
+
+    async fn embed_picture_job(&self, target: &str, model: &'static EmbeddingModel) -> Result<(), InternalError> {
+        let Some((picture_id, file_id)) = target.split_once(':') else {
+            return Ok(());
+        };
+        let source = Some(TelegramFileId(file_id.to_owned()));
+        let Some(buf) = self.pixels_for_embedding(source, model).await? else {
+            return Ok(());
+        };
+        let turn = self.inference_turn().await;
+        let vector = self.inference.image(model, buf.into()).await?;
+        drop(turn);
+        self.edge.add_picture_vector(picture_id.to_owned(), vector);
+        self.embedded.notify_waiters();
         Ok(())
     }
 

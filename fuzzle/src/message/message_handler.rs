@@ -7,7 +7,6 @@ use crate::callback::tagging_keyboard;
 use crate::{
     bot::{BotError, RequestContext, TelegramExt, UserError},
     embedding_models,
-    sticker::fetch_sticker_file,
     text::{Markdown, Text},
     util::parse_emoji,
 };
@@ -340,15 +339,19 @@ async fn handle_photo_message<E: Env>(
     request_context: RequestContext<E>,
     msg: Message,
 ) -> Result<(), BotError> {
-    let (file, _) = fetch_sticker_file(photo.file_id.clone(), &request_context.telegram).await?;
-    request_context
+    let embedded = request_context
         .services
-        .edge
-        .embed_picture(photo.file_unique_id.clone(), file)
+        .import
+        .embed_picture(photo, request_context.user.id)
         .await?;
+    let text = if embedded {
+        "Stickers that look like this picture:"
+    } else {
+        "I'm not done with this picture yet, try the button in a few minutes:"
+    };
     request_context
         .telegram
-        .send_markdown(msg.chat.id, Markdown::escaped("Stickers that look like this picture:"))
+        .send_markdown(msg.chat.id, Markdown::escaped(text))
         .reply_markup(Keyboard::picture(&photo.file_unique_id))
         .allow_sending_without_reply(true)
         .reply_to_message_id(msg.message_id)

@@ -84,6 +84,7 @@ pub fn setup_admin_server(
                 .service(service::feed_next)
                 .service(service::feed_item)
                 .service(service::feed_set)
+                .service(service::feed_ranked)
                 .service(service::feed_similar)
                 .service(service::feed_confirm)
                 .service(service::model_preview)

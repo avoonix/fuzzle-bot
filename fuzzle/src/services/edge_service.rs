@@ -138,20 +138,40 @@ impl<E: Env> EdgeService<E> {
         Ok(Like::Text(vector))
     }
 
-    pub async fn embed_picture(&self, picture_id: String, file: Vec<u8>) -> Result<(), InternalError> {
-        let model = &embedding_models::SIMILARITY;
-        let pixels = env::blocking(move || search::inference::pixels(model, &file)).await??;
-        let vector = self.inference.image(model, pixels.into()).await?;
+    pub fn add_picture_vector(&self, picture_id: String, vector: Vec<f32>) {
         self.picture_vectors
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(picture_id, vector, PICTURE_VECTORS);
-        Ok(())
     }
 
     pub fn picture_like(&self, picture_id: &str) -> Option<Like> {
         let vectors = self.picture_vectors.lock().unwrap_or_else(PoisonError::into_inner);
         vectors.vectors.get(picture_id).cloned().map(Like::Text)
+    }
+
+    pub async fn without_vector(&self, kind: JobKind, names: Vec<String>) -> Result<Vec<String>, InternalError> {
+        if kind == JobKind::EmbedPicture {
+            return Ok(names
+                .into_iter()
+                .filter(|name| {
+                    name.split_once(':')
+                        .is_none_or(|(picture_id, _)| self.picture_like(picture_id).is_none())
+                })
+                .collect());
+        }
+        Ok(self
+            .edge
+            .run(names.clone(), move |edge| {
+                let mut missing = vec![];
+                for name in names {
+                    if !edge.has_vector(Collection::Stickers, &name, &embedding_models::SIMILARITY)? {
+                        missing.push(name);
+                    }
+                }
+                Ok(missing)
+            })
+            .await?)
     }
 
     fn query(

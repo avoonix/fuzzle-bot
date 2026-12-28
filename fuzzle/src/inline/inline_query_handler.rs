@@ -2,13 +2,14 @@ use crate::background_tasks::TagManagerService;
 use crate::bot::RequestContext;
 use crate::bot::not_found;
 use crate::bot::{BotError, UserError};
+use crate::embedding_models;
 use crate::inline::{InlineQueryData, SetOperation};
 use crate::message::StartParameter;
 use crate::services::EdgeService;
 use crate::sticker::recommend;
 use crate::text::{Markdown, Text, escape};
 use crate::util::{create_tag_id, format_relative_time, group_by_time};
-use db::{Database, Priority, Sticker};
+use db::{Database, JobKind, Priority, Sticker};
 use db::{DialogState, ReportReason, User, min_max};
 use db::{Emoji, StickerId, StickerSetId};
 use env::{Clock as _, Env, Rng as _};
@@ -467,11 +468,20 @@ pub async fn inline_query_handler<E: Env>(q: InlineQuery, request_context: Reque
             search_stickers(current_offset, tags, emoji, Some(like), q, request_context).await
         }
         InlineQueryData::SearchLikePicture { picture_id, tags, emoji } => {
-            let like = request_context
-                .services
-                .edge
-                .picture_like(&picture_id)
-                .ok_or(UserError::PictureExpired)?;
+            let Some(like) = request_context.services.edge.picture_like(&picture_id) else {
+                let waiting = request_context
+                    .database
+                    .waiting_targets(JobKind::EmbedPicture, embedding_models::SIMILARITY.id)
+                    .await?
+                    .iter()
+                    .any(|target| target.split_once(':').is_some_and(|(id, _)| id == picture_id));
+                return Err(if waiting {
+                    UserError::VectorNotFound
+                } else {
+                    UserError::PictureExpired
+                }
+                .into());
+            };
             search_stickers(current_offset, tags, emoji, Some(like), q, request_context).await
         }
         InlineQueryData::SearchTagsForBlacklist { tags } => {

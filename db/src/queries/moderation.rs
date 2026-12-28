@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::BanReason;
 use crate::Label;
+use crate::sql_query;
 use chrono::NaiveDateTime;
 use diesel::dsl::exists;
 use diesel::prelude::*;
@@ -271,6 +272,32 @@ impl Database {
             let allowed =
                 diesel::select(exists(stickers().filter(sticker_file::allowed_at.is_not_null()))).get_result(conn)?;
             Ok((scored, allowed))
+        })
+        .await
+    }
+
+    #[tracing::instrument(skip(self), err(Debug))]
+    pub async fn set_verdicts(&self, visible: f32) -> Result<Vec<(String, f64)>, DatabaseError> {
+        #[derive(QueryableByName)]
+        struct Verdict {
+            #[diesel(sql_type = diesel::sql_types::Text)]
+            id: String,
+            #[diesel(sql_type = diesel::sql_types::Double)]
+            bad_share: f64,
+        }
+        self.exec(move |conn| {
+            let verdicts: Vec<Verdict> = sql_query(
+                "SELECT id, avg(bad) AS bad_share FROM (
+                     SELECT s.sticker_set_id AS id, f.allowed_at IS NULL AND f.moderation_score >= ?1 AS bad
+                     FROM sticker s JOIN sticker_file f ON f.id = s.sticker_file_id
+                     WHERE f.hide_marked_at IS NULL AND (f.allowed_at IS NOT NULL OR f.moderation_score IS NOT NULL)
+                     UNION ALL SELECT sticker_set_id, 1 FROM banned_sticker
+                 ) WHERE id NOT IN (SELECT id FROM removed_set) GROUP BY id
+                 UNION ALL SELECT id, 1.0 FROM removed_set",
+            )
+            .bind::<diesel::sql_types::Float, _>(visible)
+            .load(conn)?;
+            Ok(verdicts.into_iter().map(|v| (v.id, v.bad_share)).collect())
         })
         .await
     }

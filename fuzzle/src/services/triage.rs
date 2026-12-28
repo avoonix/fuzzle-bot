@@ -16,6 +16,7 @@ const SIMILAR_CANDIDATES: usize = 100;
 const NEAR_MISS_SEEDS: usize = 3;
 const NEAR_MISS_CANDIDATES: usize = 5;
 const DISAGREEMENT_DRAWS: usize = 3;
+const RANKED: i64 = 5000;
 const PREVIEW: usize = 50;
 const PREVIEW_CANDIDATES: i64 = 500;
 
@@ -25,7 +26,13 @@ pub enum Feed {
     Banned,
     New,
     NewlyBanned,
-    BulkAllowed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RankedFeed {
+    Extreme,
+    AlmostBanned,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -33,7 +40,6 @@ pub enum Feed {
 pub enum FeedPick {
     NearMiss,
     Disagreement,
-    BulkAllowed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -150,19 +156,21 @@ impl<E: Env> ImportService<E> {
             Feed::Banned => self.database.feed_banned(exclude).await?,
             Feed::New => self.database.feed_new(before, exclude).await?,
             Feed::NewlyBanned => self.database.feed_newly_banned(before, exclude).await?,
-            Feed::BulkAllowed => {
-                self.database
-                    .feed_bulk_allowed(before.map(|(_, file)| file), exclude)
-                    .await?
-            }
         };
         match row {
-            Some(row) => {
-                let pick = (feed == Feed::BulkAllowed).then_some(FeedPick::BulkAllowed);
-                Ok(Some(self.feed_item(row, pick).await?))
-            }
+            Some(row) => Ok(Some(self.feed_item(row, None).await?)),
             None => Ok(None),
         }
+    }
+
+    pub async fn feed_ranked(&self, feed: RankedFeed) -> Result<Vec<String>, InternalError> {
+        let (Some(ban), _) = self.model.moderation_thresholds() else {
+            return Ok(vec![]);
+        };
+        Ok(match feed {
+            RankedFeed::Extreme => self.database.feed_extreme(ban, RANKED).await?,
+            RankedFeed::AlmostBanned => self.database.feed_almost_banned(ban, RANKED).await?,
+        })
     }
 
     pub async fn feed_set(&self, input: &str) -> Result<SetFeed, InternalError> {
