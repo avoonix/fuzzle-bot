@@ -762,6 +762,17 @@ impl Database {
         .await
     }
 
+    #[tracing::instrument(skip(self), err(Debug))]
+    pub async fn add_banned_sticker(&self, banned: BannedSticker) -> Result<(), DatabaseError> {
+        self.exec_write(move |conn| {
+            diesel::insert_or_ignore_into(banned_sticker::table)
+                .values(banned)
+                .execute(conn)?;
+            Ok(())
+        })
+        .await
+    }
+
     fn check_removed_sticker(
         sticker_file_id: &StickerFileId,
         conn: &mut SqliteConnection,

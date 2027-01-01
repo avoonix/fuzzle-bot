@@ -27,8 +27,8 @@ use crate::{
 };
 
 use db::{
-    BanReason, Database, DatabaseError, Emoji, Job, JobKind, MAX_ATTEMPTS, Priority, StickerFileId, StickerId,
-    StickerSetId, StickerType, retry_delay,
+    BanReason, BannedSticker, Database, DatabaseError, Emoji, Job, JobKind, MAX_ATTEMPTS, Priority, StickerFileId,
+    StickerId, StickerSetId, StickerType, retry_delay,
 };
 
 const BACKFILL_QUEUED: i64 = 1_000;
@@ -198,6 +198,15 @@ impl<E: Env> ImportService<E> {
     ) -> Result<(), DatabaseError> {
         for model in embedding_models::edge_models() {
             self.queue_embed(file_id, model, priority, user_id).await?;
+        }
+        Ok(())
+    }
+
+    async fn queue_banned_embeds(&self, sticker_id: &StickerId, priority: Priority) -> Result<(), DatabaseError> {
+        for model in embedding_models::edge_models() {
+            self.database
+                .queue_job(JobKind::EmbedBanned, sticker_id.to_string(), model.id, priority, None, None, self.now())
+                .await?;
         }
         Ok(())
     }
@@ -554,9 +563,24 @@ impl<E: Env> ImportService<E> {
         for i in (1..new.len()).rev() {
             new.swap(i, usize::try_from(self.env.rng().next_u64() % (i as u64 + 1)).expect("below i + 1"));
         }
+        let (sample, rest) = match job.priority {
+            Priority::Person => (Priority::New, Priority::New),
+            Priority::New => (Priority::Maintenance, Priority::Backfill),
+            other => (other, other),
+        };
+        let mut sampled = i64::try_from(saved_stickers.len())?;
         for sticker in new {
+            if self
+                .database
+                .is_sticker_banned(&StickerId::from(&sticker.file_unique_id))
+                .await?
+            {
+                continue;
+            }
             changed = true;
-            self.import_new_sticker(sticker, &set_id, job).await?;
+            let in_sample = sampled < self.config.set_early_ban_min_scored;
+            let priority = if in_sample { sample } else { rest };
+            sampled += i64::from(self.import_new_sticker(sticker, &set_id, priority, job.user_id).await?);
         }
         for saved in &saved_stickers {
             let Some(s) = set.stickers.iter().find(|s| s.file_unique_id == *saved.id) else {
@@ -582,9 +606,9 @@ impl<E: Env> ImportService<E> {
                 Some(file) if file.thumbnail_file_id.is_some() || s.thumbnail.is_none() => {}
                 Some(_) => {
                     tracing::info!(set_id = %saved.sticker_set_id, "found previously non-imported thumbnail");
-                    self.import_new_sticker(s, &set_id, job).await?;
+                    self.import_new_sticker(s, &set_id, rest, job.user_id).await?;
                 }
-                None => self.import_new_sticker(s, &set_id, job).await?,
+                None => _ = self.import_new_sticker(s, &set_id, rest, job.user_id).await?,
             }
         }
 
@@ -613,7 +637,7 @@ impl<E: Env> ImportService<E> {
             match self.missing_vectors(model, files.clone()).await {
                 Ok(missing) => {
                     for file_id in missing {
-                        self.queue_embed(&file_id, model, job.priority, job.user_id).await?;
+                        self.queue_embed(&file_id, model, rest, job.user_id).await?;
                     }
                 }
                 Err(error) => tracing::warn!(%error, model = model.id, "skipping the check for files without a vector"),
@@ -628,10 +652,14 @@ impl<E: Env> ImportService<E> {
         &self,
         sticker: &telegram::Sticker,
         set_id: &StickerSetId,
-        job: &Job,
-    ) -> Result<(), InternalError> {
+        priority: Priority,
+        user_id: Option<UserId>,
+    ) -> Result<bool, InternalError> {
         match self.save_sticker(sticker, set_id).await {
-            Ok(file_id) => self.queue_embeds(&file_id, job.priority, job.user_id).await?,
+            Ok(file_id) => {
+                self.queue_embeds(&file_id, priority, user_id).await?;
+                return Ok(true);
+            }
             Err(InternalError::Telegram(e)) if e.is_wrong_file_id() => {
                 tracing::warn!("invalid file_id for a sticker, continuing")
             }
@@ -640,7 +668,7 @@ impl<E: Env> ImportService<E> {
             }
             Err(other) => return Err(other),
         }
-        Ok(())
+        Ok(false)
     }
 
     // steps:
@@ -704,13 +732,6 @@ impl<E: Env> ImportService<E> {
         sticker: &telegram::Sticker,
         set_name: &StickerSetId,
     ) -> Result<StickerFileId, InternalError> {
-        if self
-            .database
-            .is_sticker_banned(&StickerId::from(&sticker.file_unique_id))
-            .await?
-        {
-            return Err(DatabaseError::TryingToInsertRemovedSticker.into());
-        }
         let emoji = sticker.emoji.as_ref().map(Emoji::new_from_string_single);
 
         let (buf, _) = fetch_sticker_file(sticker.file_id.clone(), &self.telegram).await?;
@@ -718,12 +739,21 @@ impl<E: Env> ImportService<E> {
         let file_hash = env::blocking(move || thread_span.in_scope(|| calculate_sticker_file_hash(buf))).await??;
 
         let canonical_file_hash = self.database.find_canonical_sticker_file_id(&file_hash).await?;
-        if self
+        if let Some(banned) = self
             .database
             .get_banned_sticker_by_sticker_file_id(&canonical_file_hash)
             .await?
-            .is_some()
         {
+            let copy = BannedSticker {
+                id: StickerId::from(&sticker.file_unique_id),
+                sticker_set_id: set_name.clone(),
+                telegram_file_identifier: sticker.file_id.clone(),
+                thumbnail_file_id: sticker.thumbnail.as_ref().map(|t| t.file_id.clone()),
+                ..banned
+            };
+            let id = copy.id.clone();
+            self.database.add_banned_sticker(copy).await?;
+            self.queue_banned_embeds(&id, Priority::Backfill).await?;
             return Err(DatabaseError::TryingToInsertRemovedSticker.into());
         }
 
@@ -1100,19 +1130,7 @@ impl<E: Env> ImportService<E> {
         }
         let banned = self.database.ban_file(file_id, ban_reason, self.now()).await?;
         for (sticker_id, _) in &banned {
-            for model in embedding_models::edge_models() {
-                self.database
-                    .queue_job(
-                        JobKind::EmbedBanned,
-                        sticker_id.to_string(),
-                        model.id,
-                        Priority::Person,
-                        None,
-                        None,
-                        self.now(),
-                    )
-                    .await?;
-            }
+            self.queue_banned_embeds(sticker_id, Priority::Person).await?;
         }
         for model in embedding_models::edge_models() {
             if !banned.is_empty()

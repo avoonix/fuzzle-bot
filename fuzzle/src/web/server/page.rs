@@ -311,7 +311,7 @@ async fn sticker_page(
     let found = data
         .services
         .import
-        .wait_for_vectors(std::slice::from_ref(&file), Priority::Discovery, None)
+        .wait_for_vectors(std::slice::from_ref(&file), Priority::New, None)
         .await?;
     let similar_embedding = if found.is_empty() {
         None

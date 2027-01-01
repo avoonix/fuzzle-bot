@@ -60,7 +60,7 @@ impl JobKind {
 #[repr(i32)]
 pub enum Priority {
     Person = 1,
-    Discovery = 2,
+    New = 2,
     Maintenance = 3,
     Backfill = 4,
 }
@@ -69,7 +69,7 @@ impl Priority {
     const fn from_i64(value: i64) -> Self {
         match value {
             1 => Self::Person,
-            2 => Self::Discovery,
+            2 => Self::New,
             3 => Self::Maintenance,
             _ => Self::Backfill,
         }
@@ -152,7 +152,7 @@ impl Database {
             sql_query(
                 "INSERT INTO job (kind, target, model, priority, user_id, telegram_pack_id, not_before, created_at, turn)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7,
-                    CASE WHEN ?4 = 1 THEN (SELECT count(*) FROM job e WHERE e.kind = ?1 AND e.priority = 1 AND e.user_id IS ?5) ELSE 0 END)
+                    CASE WHEN ?4 = 1 OR ?5 IS NOT NULL THEN (SELECT count(*) FROM job e WHERE e.kind = ?1 AND e.priority = ?4 AND e.user_id IS ?5) ELSE 0 END)
                  ON CONFLICT (kind, target, model) DO UPDATE SET
                     user_id = CASE WHEN excluded.priority < job.priority THEN excluded.user_id ELSE job.user_id END,
                     turn = CASE WHEN excluded.priority < job.priority THEN excluded.turn ELSE job.turn END,

@@ -379,7 +379,7 @@ pub(super) fn load_closure<'a>(
 
 pub(super) fn queue_rescores(conn: &mut SqliteConnection, files: &[String], rule: &PublicRule) -> QueryResult<()> {
     rule.rescore_model
-        .map_or(Ok(()), |model| super::job::queue_set_rescores(conn, files, model, super::job::Priority::Discovery))
+        .map_or(Ok(()), |model| super::job::queue_set_rescores(conn, files, model, super::job::Priority::New))
 }
 
 pub(super) fn refresh_public_tags(conn: &mut SqliteConnection, files: &[String], rule: &PublicRule) -> QueryResult<()> {

@@ -18,7 +18,7 @@ pub struct StickerFile {
     pub sticker_type: StickerType,
 }
 
-#[derive(Queryable, QueryableByName, Selectable, Debug, Clone)]
+#[derive(Queryable, QueryableByName, Selectable, Insertable, Debug, Clone)]
 #[diesel(table_name = schema::banned_sticker)]
 #[diesel(check_for_backend(diesel::sqlite::Sqlite))]
 pub struct BannedSticker {

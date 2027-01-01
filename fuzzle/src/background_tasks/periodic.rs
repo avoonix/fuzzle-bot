@@ -234,7 +234,7 @@ pub async fn discover_step<E: Env>(services: &Services<E>, database: &Database) 
                 if existing.is_none() && !database.is_sticker_set_banned(&pack.short_name).await? {
                     services
                         .import
-                        .queue_fetch(&pack.short_name, Priority::Discovery, None, pack.telegram_pack_id)
+                        .queue_fetch(&pack.short_name, Priority::New, None, pack.telegram_pack_id)
                         .await?;
                 }
             }
